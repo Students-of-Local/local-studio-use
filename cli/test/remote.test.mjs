@@ -646,6 +646,102 @@ test("serve --public-url: register, approve with the passcode, use only the tick
 	}
 });
 
+test("serve --public-url: Gemini dynamic client registration and OAuth code exchange", async () => {
+	const port = await freePort();
+	const base = `http://127.0.0.1:${port}`;
+	const home = join(root, "oauth-gemini-home");
+	mkdirSync(home, { recursive: true });
+	const oenv = { ...env, HOME: home };
+	const run = (args) => {
+		const r = spawnSync(process.execPath, [cli, ...args], { env: oenv, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
+		return { code: r.status, out: `${r.stdout}${r.stderr}` };
+	};
+	assert.equal(run(["token", "passcode"]).code, 0);
+	const srv = spawn(process.execPath, [cli, "serve", "--port", String(port), "--public-url", base], { env: oenv });
+	try {
+		await new Promise((resolve, reject) => {
+			let out = "";
+			srv.stdout.on("data", (d) => {
+				out += d;
+				if (/OAuth on/.test(out)) resolve();
+			});
+			srv.on("exit", (code) => reject(new Error(`serve exited ${code}: ${out}`)));
+			setTimeout(() => reject(new Error(`serve didn't start: ${out}`)), 15_000);
+		});
+
+		const register = (uris) => fetch(`${base}/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Gemini", redirect_uris: uris }) });
+		assert.equal((await register(["https://vertexaisearch.cloud.google.com/oauth-redirect"])).status, 201, "Gemini Enterprise callback");
+		assert.equal((await register(["https://vertexaisearch.cloud.google.com/other"])).status, 400, "vertexaisearch codes go only to its documented callback");
+		assert.equal((await register(["https://evil.googleusercontent.com/r/abc"])).status, 400, "arbitrary googleusercontent hosts are refused");
+		assert.equal((await register(["https://gemini.google.com/oauth/callback"])).status, 201, "gemini.google.com callback");
+		assert.equal(
+			(await register(Array.from({ length: 11 }, (_, i) => `https://oauth-redirect.googleusercontent.com/r/${i}`))).status,
+			400,
+			"more than 10 redirect URIs are still refused",
+		);
+
+		const geminiUris = [
+			"https://oauth-redirect.googleusercontent.com/r/proj-1",
+			"https://oauth-redirect.googleusercontent.com/a/proj-1",
+			"https://oauth-redirect-sandbox.googleusercontent.com/r/proj-1",
+			"https://oauth-redirect-sandbox.googleusercontent.com/a/proj-1",
+			"https://oauth-redirect-test.googleusercontent.com/r/proj-1",
+			"https://oauth-redirect-test.googleusercontent.com/a/proj-1",
+		];
+		const geminiReg = await fetch(`${base}/register`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				client_name: "Google",
+				redirect_uris: geminiUris,
+				grant_types: ["authorization_code", "refresh_token"],
+				response_types: ["code"],
+				token_endpoint_auth_method: "client_secret_basic",
+			}),
+		});
+		assert.equal(geminiReg.status, 201, "Gemini dynamic registration with 6 Google redirect URIs succeeds");
+		const client = await geminiReg.json();
+		assert.equal(client.token_endpoint_auth_method, "client_secret_basic");
+		assert.match(client.client_secret, /^tks_/);
+
+		const callback = geminiUris[0];
+		const verifier = randomBytes(32).toString("base64url");
+		const challenge = createHash("sha256").update(verifier).digest("base64url");
+		const q = new URLSearchParams({ response_type: "code", client_id: client.client_id, redirect_uri: callback, code_challenge: challenge, code_challenge_method: "S256", state: "g1", resource: `${base}/mcp` });
+		const consent = await (await fetch(`${base}/authorize?${q}`)).text();
+		const signed = /name="request" value="([^"]+)"/.exec(consent)[1];
+		const codeToApprove = /TK-[A-Z0-9]{4}-[A-Z0-9]{4}/.exec(run(["token", "approval-code"]).out)?.[0];
+		const ok = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", signed], ["passcode", codeToApprove], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		assert.equal(ok.status, 302);
+		const back = new URL(ok.headers.get("location"));
+		assert.equal(back.origin + back.pathname, callback);
+		const authCode = back.searchParams.get("code");
+		const basic = Buffer.from(`${encodeURIComponent(client.client_id)}:${encodeURIComponent(client.client_secret)}`).toString("base64");
+		const tokenRes = await fetch(`${base}/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${basic}` },
+			body: new URLSearchParams({ grant_type: "authorization_code", code: authCode, redirect_uri: callback, code_verifier: verifier, resource: `${base}/mcp` }),
+		});
+		assert.equal(tokenRes.status, 200);
+		const grant = await tokenRes.json();
+		assert.match(grant.access_token, /^tko_/);
+		assert.equal(grant.scope, "browser.read");
+
+		const mcp = new Client({ name: "gemini-oauth-test", version: "0.0.0" });
+		await mcp.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${grant.access_token}` } } }));
+		const names = (await mcp.listTools()).tools.map((t) => t.name);
+		assert.ok(names.includes("read_page"));
+		await mcp.close();
+	} finally {
+		srv.kill();
+	}
+});
+
 // Issue #96: a CLI command holding oauth.json.lock must not freeze serve. The request path waits
 // for the lock with a timer, so other requests keep being answered, and the waiting one finishes
 // once the lock is released (or answers 503 if it never is).

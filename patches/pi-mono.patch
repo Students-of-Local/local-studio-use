@@ -54,7 +54,7 @@ index f87f462c2..b5a502c58 100644
  	stopReason: StopReason;
  	errorMessage?: string;
 diff --git a/packages/web-ui/src/ChatPanel.ts b/packages/web-ui/src/ChatPanel.ts
-index 2c76c391d..73792853a 100644
+index 2c76c391d..1ed0d7fd0 100644
 --- a/packages/web-ui/src/ChatPanel.ts
 +++ b/packages/web-ui/src/ChatPanel.ts
 @@ -2,7 +2,7 @@ import { Badge } from "@mariozechner/mini-lit/dist/Badge.js";
@@ -66,12 +66,14 @@ index 2c76c391d..73792853a 100644
  import type { AgentInterface } from "./components/AgentInterface.js";
  import { ArtifactsRuntimeProvider } from "./components/sandbox/ArtifactsRuntimeProvider.js";
  import { AttachmentsRuntimeProvider } from "./components/sandbox/AttachmentsRuntimeProvider.js";
-@@ -23,6 +23,21 @@ export class ChatPanel extends LitElement {
+@@ -23,6 +23,28 @@ export class ChatPanel extends LitElement {
  	@state() private artifactCount = 0;
  	@state() private showArtifactsPanel = false;
  	@state() private windowWidth = 0;
 +	/** The floating "Artifacts" pill over the chat. An app that shows artifacts elsewhere turns it off. */
 +	@state() public showArtifactsPill = true;
++	/** Whether creating an artifact automatically opens the artifacts panel. */
++	@state() public autoOpenArtifacts = false;
 +	/** Called when the number of artifacts changes. */
 +	public onArtifactsCountChange?: (count: number) => void;
 +
@@ -85,10 +87,15 @@ index 2c76c391d..73792853a 100644
 +		this.showArtifactsPanel = true;
 +		this.requestUpdate();
 +	}
++
++	/** Show the artifacts panel focused on a specific artifact. */
++	openArtifact(filename: string): void {
++		this.artifactsPanel?.openArtifact(filename);
++	}
  
  	private resizeHandler = () => {
  		this.windowWidth = window.innerWidth;
-@@ -58,6 +73,7 @@ export class ChatPanel extends LitElement {
+@@ -58,6 +80,7 @@ export class ChatPanel extends LitElement {
  		config?: {
  			onApiKeyRequired?: (provider: string) => Promise<boolean>;
  			onBeforeSend?: () => void | Promise<void>;
@@ -96,7 +103,7 @@ index 2c76c391d..73792853a 100644
  			onCostClick?: () => void;
  			onModelSelect?: () => void;
  			sandboxUrlProvider?: () => string;
-@@ -81,6 +97,7 @@ export class ChatPanel extends LitElement {
+@@ -81,6 +104,7 @@ export class ChatPanel extends LitElement {
  		this.agentInterface.onApiKeyRequired = config?.onApiKeyRequired;
  		this.agentInterface.onModelSelect = config?.onModelSelect;
  		this.agentInterface.onBeforeSend = config?.onBeforeSend;
@@ -104,15 +111,19 @@ index 2c76c391d..73792853a 100644
  		this.agentInterface.onCostClick = config?.onCostClick;
  
  		// Set up artifacts panel
-@@ -123,6 +140,7 @@ export class ChatPanel extends LitElement {
- 			if (this.hasArtifacts && created) {
+@@ -120,9 +144,10 @@ export class ChatPanel extends LitElement {
+ 			const created = count > this.artifactCount;
+ 			this.hasArtifacts = count > 0;
+ 			this.artifactCount = count;
+-			if (this.hasArtifacts && created) {
++			if (this.autoOpenArtifacts && this.hasArtifacts && created) {
  				this.showArtifactsPanel = true;
  			}
 +			this.onArtifactsCountChange?.(count);
  			this.requestUpdate();
  		};
  
-@@ -152,6 +170,7 @@ export class ChatPanel extends LitElement {
+@@ -152,6 +177,7 @@ export class ChatPanel extends LitElement {
  
  		this.hasArtifacts = this.artifactsPanel.artifacts.size > 0;
  		this.artifactCount = this.artifactsPanel.artifacts.size;
@@ -120,7 +131,7 @@ index 2c76c391d..73792853a 100644
  
  		this.requestUpdate();
  	}
-@@ -179,7 +198,7 @@ export class ChatPanel extends LitElement {
+@@ -179,7 +205,7 @@ export class ChatPanel extends LitElement {
  
  					<!-- Floating pill when artifacts exist and panel is collapsed -->
  					${
@@ -272,10 +283,6 @@ index b8f6550ec..81a8566e6 100644
  		const session = this.session;
  		if (!session) throw new Error("No session set on AgentInterface");
 -		if (!session.state.model) throw new Error("No model set on AgentInterface");
--
--		// Check if API key exists for the provider (only needed in direct mode)
--		const provider = session.state.model.provider;
--		const apiKey = await getAppStorage().providerKeys.get(provider);
 +		// The queue this send belongs to; a later session switch must not move it to another chat.
 +		const queue = this._queue;
 +		// An editor send takes its text out of the editor at once, so a second Enter in the
@@ -310,18 +317,21 @@ index b8f6550ec..81a8566e6 100644
 +			throw new Error("No model set on AgentInterface");
 +		}
  
--		// If no API key, prompt for it
--		if (!apiKey) {
--			if (!this.onApiKeyRequired) {
--				console.error("No API key configured and no onApiKeyRequired handler set");
--				return;
+-		// Check if API key exists for the provider (only needed in direct mode)
+-		const provider = session.state.model.provider;
+-		const apiKey = await getAppStorage().providerKeys.get(provider);
 +		this._starting = true;
 +		let started = false;
 +		try {
 +			// Check if API key exists for the provider (only needed in direct mode)
 +			const provider = session.state.model.provider;
 +			const apiKey = await getAppStorage().providerKeys.get(provider);
-+
+ 
+-		// If no API key, prompt for it
+-		if (!apiKey) {
+-			if (!this.onApiKeyRequired) {
+-				console.error("No API key configured and no onApiKeyRequired handler set");
+-				return;
 +			// If no API key, prompt for it
 +			if (!apiKey) {
 +				if (!this.onApiKeyRequired) {
@@ -1330,7 +1340,7 @@ index 71620552e..7a0727bba 100644
  
  							<!-- Layout -->
 diff --git a/packages/web-ui/src/index.ts b/packages/web-ui/src/index.ts
-index 48284c742..99417ae32 100644
+index 48284c742..b4a63d58a 100644
 --- a/packages/web-ui/src/index.ts
 +++ b/packages/web-ui/src/index.ts
 @@ -10,7 +10,13 @@ export { ConsoleBlock } from "./components/ConsoleBlock.js";
@@ -1372,7 +1382,7 @@ index 48284c742..99417ae32 100644
  export { PersistentStorageDialog } from "./dialogs/PersistentStorageDialog.js";
  export { ProvidersModelsTab } from "./dialogs/ProvidersModelsTab.js";
  export { SessionListDialog } from "./dialogs/SessionListDialog.js";
-@@ -93,7 +106,13 @@ export type {
+@@ -93,7 +107,13 @@ export type {
  // Artifacts
  export { ArtifactElement } from "./tools/artifacts/ArtifactElement.js";
  export { ArtifactPill } from "./tools/artifacts/ArtifactPill.js";
@@ -1387,6 +1397,37 @@ index 48284c742..99417ae32 100644
  export { ArtifactsToolRenderer } from "./tools/artifacts/artifacts-tool-renderer.js";
  export { HtmlArtifact } from "./tools/artifacts/HtmlArtifact.js";
  export { ImageArtifact } from "./tools/artifacts/ImageArtifact.js";
+diff --git a/packages/web-ui/src/tools/artifacts/ArtifactPill.ts b/packages/web-ui/src/tools/artifacts/ArtifactPill.ts
+index 13078fcdf..17cc82920 100644
+--- a/packages/web-ui/src/tools/artifacts/ArtifactPill.ts
++++ b/packages/web-ui/src/tools/artifacts/ArtifactPill.ts
+@@ -12,12 +12,26 @@ export function ArtifactPill(filename: string, artifactsPanel?: ArtifactsPanel):
+ 		artifactsPanel.openArtifact(filename);
+ 	};
+ 
++	const handleKeyDown = (e: KeyboardEvent) => {
++		if (!artifactsPanel) return;
++		if (e.key === "Enter" || e.key === " ") {
++			e.preventDefault();
++			e.stopPropagation();
++			artifactsPanel.openArtifact(filename);
++		}
++	};
++
+ 	return html`
+ 		<span
++			role=${artifactsPanel ? "button" : ""}
++			tabindex=${artifactsPanel ? "0" : ""}
++			title=${artifactsPanel ? `Open ${filename}` : ""}
++			data-artifact-open=${filename}
+ 			class="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-muted/50 border border-border rounded ${
+ 				artifactsPanel ? "cursor-pointer hover:bg-muted transition-colors" : ""
+ 			}"
+ 			@click=${artifactsPanel ? handleClick : null}
++			@keydown=${artifactsPanel ? handleKeyDown : null}
+ 		>
+ 			${icon(FileCode2, "sm")}
+ 			<span class="text-foreground">${filename}</span>
 diff --git a/packages/web-ui/src/tools/artifacts/DocxArtifact.ts b/packages/web-ui/src/tools/artifacts/DocxArtifact.ts
 index 0d9e22c43..3814fd387 100644
 --- a/packages/web-ui/src/tools/artifacts/DocxArtifact.ts
@@ -1482,7 +1523,7 @@ index e139c2a45..48b469e42 100644
  			pdf = await this.currentLoadingTask.promise;
  			this.currentLoadingTask = null;
 diff --git a/packages/web-ui/src/tools/artifacts/artifacts.ts b/packages/web-ui/src/tools/artifacts/artifacts.ts
-index 0a5474a7a..05f41d16d 100644
+index 0a5474a7a..adc7c8acd 100644
 --- a/packages/web-ui/src/tools/artifacts/artifacts.ts
 +++ b/packages/web-ui/src/tools/artifacts/artifacts.ts
 @@ -30,6 +30,16 @@ import { PdfArtifact } from "./PdfArtifact.js";
