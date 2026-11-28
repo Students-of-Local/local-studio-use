@@ -189,12 +189,31 @@ test("errors and stops stay visible as their own blocks", () => {
 test("artifact and tool result messages never render on their own; keys are stable as the log grows", () => {
 	const base = [{ role: "user", content: "x" }, assistant([call("a", "repl", { title: "x", code: "" })]), result("a", "repl", {})];
 	const first = groupTranscript(base).blocks.map((b) => b.key);
-	const grown = groupTranscript([
+	const grownResult = groupTranscript([
 		...base,
 		{ role: "artifact", action: "create", filename: "a.md" },
+		{ role: "artifact", action: "delete", filename: "old.md" },
 		assistant([call("b", "repl", { title: "y", code: "" })]),
-	]).blocks.map((b) => b.key);
-	assert.deepEqual(grown, first);
+	]);
+	assert.deepEqual(grownResult.blocks.map((b) => b.key), first);
+	const steps = grownResult.blocks[1].steps;
+	const art = steps.find((s) => s.kind === "artifact");
+	assert.deepEqual(art, { kind: "artifact", key: "artifact:3", action: "create", filename: "a.md" });
+	assert.equal(steps.filter((s) => s.kind === "artifact").length, 1, "delete artifact messages do not render an open button");
+});
+
+test("a long step list keeps REPL-created artifact buttons visible in time order", () => {
+	const msgs = [
+		assistant([call("r0", "repl", { title: "before", code: "" })]),
+		{ role: "artifact", action: "create", filename: "report.html" },
+	];
+	for (let i = 1; i < 10; i++) msgs.push(assistant([call(`r${i}`, "repl", { title: `step ${i}`, code: "" })]));
+	const { blocks } = groupTranscript(msgs);
+	const rows = stepRows(blocks[0].steps, false);
+	assert.deepEqual(
+		rows.map((r) => (r.kind === "step" ? (r.step.kind === "artifact" ? r.step.filename : r.step.call.id) : `+${r.count}`)),
+		["+1", "report.html", "+4", "r5", "r6", "r7", "r8", "r9"],
+	);
 });
 
 test("row labels: the REPL title, the page title, the artifact file", () => {

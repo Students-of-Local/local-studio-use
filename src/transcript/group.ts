@@ -19,6 +19,8 @@ export interface TMessage {
 	toolName?: string;
 	isError?: boolean;
 	details?: unknown;
+	action?: string;
+	filename?: string;
 }
 
 export interface TUsage {
@@ -55,7 +57,8 @@ export type Step =
 			showSkills: boolean;
 	  }
 	| { kind: "thought"; key: string; thinking: string; usage?: TUsage }
-	| { kind: "nav"; key: string; message: TMessage; showSkills: boolean };
+	| { kind: "nav"; key: string; message: TMessage; showSkills: boolean }
+	| { kind: "artifact"; key: string; action: "create" | "update"; filename: string };
 
 export type Block =
 	| { kind: "message"; key: string; message: TMessage }
@@ -125,6 +128,15 @@ export function groupTranscript(messages: readonly TMessage[], opts: GroupOption
 	messages.forEach((m, index) => {
 		switch (m.role) {
 			case "artifact":
+				if ((m.action === "create" || m.action === "update") && typeof m.filename === "string" && m.filename) {
+					openSteps(`steps:${index}`).push({
+						kind: "artifact",
+						key: `artifact:${index}`,
+						action: m.action,
+						filename: m.filename,
+					});
+				}
+				return;
 			case "toolResult":
 				return;
 			case "navigation":
@@ -187,7 +199,7 @@ export function groupTranscript(messages: readonly TMessage[], opts: GroupOption
 
 		// Per-step usage goes on the message's last row (shown on hover), never as its own line.
 		if (m.usage) {
-			if (lastStep && lastStep.kind !== "nav") lastStep.usage = m.usage;
+			if (lastStep && lastStep.kind !== "nav" && lastStep.kind !== "artifact") lastStep.usage = m.usage;
 			else if (lastText) lastText.usage = m.usage;
 		}
 		if (m.stopReason === "error") {
@@ -358,7 +370,7 @@ export function stepRows(steps: readonly Step[], showAll: boolean): StepRow[] {
 	const cut = !showAll && steps.length > COLLAPSE_OVER ? steps.length - VISIBLE_TAIL : 0;
 	const rows: StepRow[] = [];
 	steps.forEach((step, i) => {
-		if (i >= cut || (step.kind === "tool" && FULL_CARD_TOOLS.has(step.call.name))) {
+		if (i >= cut || step.kind === "artifact" || (step.kind === "tool" && FULL_CARD_TOOLS.has(step.call.name))) {
 			rows.push({ kind: "step", step });
 			return;
 		}

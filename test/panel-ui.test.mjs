@@ -397,3 +397,16 @@ test("sending from the panel with another session's tab in front leaves that tab
 	assert.ok(fake.table()["bridge-claude-shop"].tabIds.includes(t), "T stays in the bridge session");
 	assert.ok(!fake.table()["saved-chat"].tabIds.includes(t), "and the panel's chat did not take it");
 });
+
+test("creating an artifact does not auto-open the artifacts panel, and inline artifact controls open it on click", () => {
+	const patch = readFileSync(new URL("../patches/pi-mono.patch", import.meta.url), "utf8");
+	const chatPanel = patch.slice(patch.indexOf("b/packages/web-ui/src/ChatPanel.ts"), patch.indexOf("b/packages/web-ui/src/components/AgentInterface.ts"));
+	assert.match(chatPanel, /\+\s*@state\(\) public autoOpenArtifacts = false;/);
+	assert.match(chatPanel, /\+\s*if \(this\.autoOpenArtifacts && this\.hasArtifacts && created\)/);
+	assert.match(chatPanel, /\+\s*openArtifact\(filename: string\): void/);
+	const sidepanel = readFileSync(new URL("../src/sidepanel.ts", import.meta.url), "utf8");
+	assert.match(sidepanel, /chatPanel\.autoOpenArtifacts = false;/);
+	assert.match(sidepanel, /setArtifactOpener\(\(filename\) => chatPanel\?\.openArtifact\(filename\)\);/);
+	const render = readFileSync(new URL("../src/transcript/render.ts", import.meta.url), "utf8");
+	assert.match(render, /data-artifact-open=\$\{step\.filename\}/);
+});

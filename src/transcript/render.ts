@@ -17,6 +17,7 @@ import {
 	ChevronRight,
 	CircleAlert,
 	Code,
+	FileCode2,
 	FileText,
 	Globe,
 	Loader2,
@@ -199,6 +200,21 @@ export class StepList extends LitElement {
 				${step.showSkills && nav.url ? html`<tk-site-skills .url=${nav.url}></tk-site-skills>` : nothing}
 			`;
 		}
+		if (step.kind === "artifact") {
+			return html`<li class="py-1">
+				<button
+					type="button"
+					data-artifact-open=${step.filename}
+					title=${`Open ${step.filename}`}
+					class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-foreground bg-card hover:bg-muted border border-border rounded-md transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+					@click=${() => openArtifactHandler?.(step.filename)}
+				>
+					<span class="inline-flex shrink-0 text-primary">${icon(FileCode2, "xs")}</span>
+					<span class="text-muted-foreground">${step.action === "create" ? "Created" : "Updated"}</span>
+					<span class="truncate max-w-[16rem]">${step.filename}</span>
+				</button>
+			</li>`;
+		}
 		// Output cards (artifacts) stay whole: the card is how the user opens what was made.
 		if (FULL_CARD_TOOLS.has(step.call.name)) return html`<li class="py-1">${this.toolCard(step)}</li>`;
 
@@ -311,6 +327,11 @@ function renderBlock(
 /** The transcript renderer Local Studio installs with setTranscriptRenderer. */
 /** The site of the last page change in the stable list, so the live message continues the count. */
 let stableLastSite: string | undefined;
+let openArtifactHandler: ((filename: string) => void) | undefined;
+
+export function setArtifactOpener(opener: ((filename: string) => void) | undefined): void {
+	openArtifactHandler = opener;
+}
 
 export const localStudioTranscript: TranscriptRenderer = {
 	items(messages, ctx) {

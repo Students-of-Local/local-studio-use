@@ -36,6 +36,7 @@ const NOT_CONTACTED = new Map([
 	["z.ai", [LINK, ["src/models/key-pages.ts"]]],
 	["claude.ai", ["a sign-in redirect the browser follows", ["cli/src/oauth.ts"]]],
 	["claude.com", ["a sign-in redirect the browser follows", ["cli/src/oauth.ts"]]],
+	["vertexaisearch.cloud.google.com", ["a sign-in redirect the browser follows", ["cli/src/oauth.ts"]]],
 	["dash.cloudflare.com", [LINK, ["cli/src/relay-setup.ts"]]],
 	["developers.cloudflare.com", [LINK, ["cli/src/remote-state.ts"]]],
 	["developers.openai.com", [LINK, ["src/subscriptions/constants.ts"]]],

@@ -28,6 +28,7 @@ const CODE_TTL = 300;
 const REQUEST_TTL = 600;
 const MAX_CLIENTS = 100;
 const MAX_TOKENS = 10_000;
+const MAX_REDIRECT_URIS = 10;
 /**
  * Spent refresh tokens a grant may hold for replay detection: a month at two refreshes an hour.
  * A grant past it ends (its evidence is never dropped while it lives).
@@ -36,11 +37,23 @@ const MAX_SPENT_PER_GRANT = 1500;
 const REUSE_GRACE = 60;
 
 /** Web connectors' documented callbacks, matched exactly. Loopback http is for native clients (RFC 8252). */
-export const DEFAULT_REDIRECTS = ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback", "https://chatgpt.com/connector_platform_oauth_redirect"];
+export const DEFAULT_REDIRECTS = [
+	"https://claude.ai/api/mcp/auth_callback",
+	"https://claude.com/api/mcp/auth_callback",
+	"https://chatgpt.com/connector_platform_oauth_redirect",
+	"https://vertexaisearch.cloud.google.com/oauth-redirect",
+];
 /** ChatGPT's per-connector callbacks, used when a server doesn't send iss. */
 const CHATGPT_CALLBACK_PREFIX = "https://chatgpt.com/connector/oauth/";
-/** Hosts whose callback path isn't documented (grok.com): any path on them, like --redirect-host. */
-export const DEFAULT_REDIRECT_HOSTS = ["grok.com", "x.ai"];
+/** Hosts whose callback path varies or isn't documented (grok.com, Gemini): any path on them, like --redirect-host. */
+export const DEFAULT_REDIRECT_HOSTS = [
+	"grok.com",
+	"x.ai",
+	"gemini.google.com",
+	"oauth-redirect.googleusercontent.com",
+	"oauth-redirect-sandbox.googleusercontent.com",
+	"oauth-redirect-test.googleusercontent.com",
+];
 
 /** Checked on the consent page unless the owner unticks them. browser.script and threads.read must be ticked by hand. */
 // Never computer use: that is ticked by hand, on the page where the person approves the assistant.
@@ -500,13 +513,13 @@ export async function registerClient(config: OAuthConfig, body: unknown, source 
 	limits.registrations.push({ at: time, source });
 	const request = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
 	const uris = request.redirect_uris;
-	if (!Array.isArray(uris) || uris.length < 1 || uris.length > 5 || !uris.every((u) => typeof u === "string")) {
-		throw new OAuthError(400, "invalid_client_metadata", "redirect_uris is required (1 to 5 URIs).");
+	if (!Array.isArray(uris) || uris.length < 1 || uris.length > MAX_REDIRECT_URIS || !uris.every((u) => typeof u === "string")) {
+		throw new OAuthError(400, "invalid_client_metadata", `redirect_uris is required (1 to ${MAX_REDIRECT_URIS} URIs).`);
 	}
 	const redirectUris = uris as string[];
 	for (const uri of redirectUris) {
 		if (!redirectAllowed(config, uri)) {
-			throw new OAuthError(400, "invalid_redirect_uri", `Redirect URIs must be a known connector callback (claude.ai, ChatGPT), https on ${[...DEFAULT_REDIRECT_HOSTS, ...config.redirectHosts].join(", ")}, or http on localhost.`);
+			throw new OAuthError(400, "invalid_redirect_uri", `Redirect URIs must be a known connector callback (claude.ai, ChatGPT, Gemini), https on ${[...DEFAULT_REDIRECT_HOSTS, ...config.redirectHosts].join(", ")}, or http on localhost.`);
 		}
 	}
 	const method = (request.token_endpoint_auth_method ?? "none") as AuthMethod;
@@ -602,7 +615,7 @@ export function validateAuthorize(config: OAuthConfig, params: URLSearchParams):
 	if (params.get("response_type") !== "code") return fail("unsupported_response_type", "Only response_type=code is supported.");
 	const challenge = params.get("code_challenge") ?? "";
 	if (params.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return fail("invalid_request", "PKCE with code_challenge_method=S256 is required.");
-	const resource = params.get("resource") ?? resourceUrl(config);
+	const resource = params.get("resource") || resourceUrl(config);
 	if (resource.replace(/\/$/, "") !== resourceUrl(config)) return fail("invalid_target", "This server issues tokens only for its own MCP endpoint.");
 	const request: AuthorizeRequest = { client_id: clientId, redirect_uri: redirectUri, state: params.get("state") ?? undefined, code_challenge: challenge, resource: resourceUrl(config), exp: now() + REQUEST_TTL };
 	return details(state, request);
@@ -719,8 +732,8 @@ export async function approveAuthorize(config: OAuthConfig, form: URLSearchParam
 function authenticateClient(state: State, params: URLSearchParams, authorization: string | undefined): Client {
 	let id = params.get("client_id") ?? "";
 	let secret = params.get("client_secret") ?? undefined;
-	if (authorization?.startsWith("Basic ")) {
-		const decoded = Buffer.from(authorization.slice(6), "base64").toString("utf8");
+	if (authorization && /^Basic\s+/i.test(authorization)) {
+		const decoded = Buffer.from(authorization.replace(/^Basic\s+/i, ""), "base64").toString("utf8");
 		const split = decoded.indexOf(":");
 		if (split > 0) {
 			try {

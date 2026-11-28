@@ -1004,6 +1004,85 @@ test("act x/y from a screenshot still lands after Chrome stops and restarts the 
 	});
 });
 
+test("creating an artifact never auto-opens the panel, and clicking its inline link opens it", async () => {
+	const site = createServer((_req, res) => {
+		res.writeHead(200, { "content-type": "text/html" });
+		res.end(QUESTION_PAGE);
+	});
+	await withPanelBrowser(site, async ({ evaluate, until, runPanel }) => {
+		const stub = await stubModelServer((_body, turn) => {
+			if (turn === 0) {
+				return {
+					toolCalls: [
+						{
+							name: "artifacts",
+							arguments: { command: "create", filename: "summary.md", content: "# Summary\nHello from tool" },
+						},
+					],
+				};
+			}
+			if (turn === 1) {
+				return {
+					toolCalls: [
+						{
+							name: "repl",
+							arguments: { title: "Save notes artifact", code: `await createOrUpdateArtifact("notes.md", "# Notes\\nHello from REPL");` },
+						},
+					],
+				};
+			}
+			return { text: "Both artifacts are ready." };
+		});
+		try {
+			const targetId = await runPanel(stub, "Create two artifacts");
+			await until(() => evaluate(targetId, `document.body.innerText.includes("Both artifacts are ready.")`), 40_000, "the reply").catch((err) => {
+				throw new Error(`${err.message}\nwhat the model saw: ${JSON.stringify(stub.requests.map(lastToolResult))}`);
+			});
+			const state = await evaluate(
+				targetId,
+				`(() => {
+					const panel = document.querySelector("artifacts-panel");
+					const toolChip = document.querySelector('[data-artifact-open="summary.md"]');
+					const replChip = document.querySelector('[data-artifact-open="notes.md"]');
+					return {
+						collapsed: panel?.collapsed,
+						count: panel?.artifacts?.size ?? 0,
+						hasToolChip: !!toolChip,
+						hasReplChip: !!replChip,
+						panelHidden: panel?.firstElementChild?.classList.contains("hidden") ?? false,
+					};
+				})()`,
+			);
+			assert.equal(state.count, 2, "both artifacts were created");
+			assert.equal(state.collapsed, true, "creating artifacts must not auto-open the artifacts panel");
+			assert.equal(state.panelHidden, true, "the artifacts panel stays hidden until clicked");
+			assert.equal(state.hasToolChip, true, "artifacts tool call renders a clickable pill");
+			assert.equal(state.hasReplChip, true, "REPL createOrUpdateArtifact renders a clickable button");
+
+			await evaluate(targetId, `document.querySelector('[data-artifact-open="notes.md"]').click()`);
+			await until(() => evaluate(targetId, `document.querySelector("artifacts-panel")?.collapsed === false`), 5_000, "clicking the REPL artifact button opens the panel");
+			assert.equal(
+				await evaluate(targetId, `document.querySelector('artifacts-panel button[data-filename="notes.md"]')?.className.includes("border-primary")`),
+				true,
+				"notes.md is the active artifact tab",
+			);
+
+			await evaluate(targetId, `document.querySelector('artifacts-panel button[title="Close artifacts"]')?.click()`);
+			await until(() => evaluate(targetId, `document.querySelector("artifacts-panel")?.collapsed === true`), 5_000, "closing the panel");
+
+			await evaluate(targetId, `document.querySelector('[data-artifact-open="summary.md"]').click()`);
+			await until(() => evaluate(targetId, `document.querySelector("artifacts-panel")?.collapsed === false`), 5_000, "clicking the tool artifact pill opens the panel");
+			assert.equal(
+				await evaluate(targetId, `document.querySelector('artifacts-panel button[data-filename="summary.md"]')?.className.includes("border-primary")`),
+				true,
+				"summary.md is the active artifact tab",
+			);
+		} finally {
+			await stub.close();
+		}
+	});
+});
+
 // Compaction (src/models/compactor.ts) in the real panel: a long chat on a small model goes on until the guard would
 // drop its earliest turns; they are summarized instead, the transcript shows the marker, and after a reload the next
 // request still starts from the stored notes, with no new summary and the latest question whole.

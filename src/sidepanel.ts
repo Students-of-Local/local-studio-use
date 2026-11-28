@@ -141,7 +141,7 @@ import { offerCards, watchLinks } from "./links/panel.js";
 import { RUNS_MESSAGE } from "./runs/log.js";
 import { runsView, runsWaiting, watchRuns } from "./runs/panel.js";
 import { siteChangeCards, watchSiteChanges } from "./site-edits/panel.js";
-import { localStudioTranscript } from "./transcript/render.js";
+import { localStudioTranscript, setArtifactOpener } from "./transcript/render.js";
 import { starters } from "./tutorials.js";
 import "./dictation/DictationButton.js";
 import { BUSY_BEAT_PREFIX, reserveRun } from "./update/gate.js";
@@ -1788,10 +1788,12 @@ async function initApp() {
 	await storage.settings.set("proxy.enabled", false);
 
 	performance.mark("panel:skills");
-	// Create ChatPanel. Artifacts open from the header button and from their tool cards, not a pill over the chat.
+	// Create ChatPanel. Artifacts never auto-open; they open from their inline chip/card or the header button.
 	chatPanel = new ChatPanel();
 	chatPanel.showArtifactsPill = false;
+	chatPanel.autoOpenArtifacts = false;
 	chatPanel.onArtifactsCountChange = () => renderApp();
+	setArtifactOpener((filename) => chatPanel?.openArtifact(filename));
 
 	// Handle test steps
 	if (await testSteps()) {
