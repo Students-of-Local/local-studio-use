@@ -4,6 +4,7 @@
  * changes the active tab except `tabs.show`.
  */
 
+import { annotateImage, computeAnnotationBoxes } from "../browser/annotate.js";
 import { CaptureError } from "../browser/capture.js";
 import { captures } from "../browser/capture-chrome.js";
 import {
@@ -1022,14 +1023,32 @@ export const handlers: Record<string, Handler> = {
 	screenshot: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		const clip = params.clip as { x: number; y: number; width: number; height: number } | undefined;
-		const shot = await captureScreenshot(tabId, {
+		const fullPage = params.fullPage === true;
+		const shotPromise = captureScreenshot(tabId, {
 			maxWidth: num(params, "maxWidth"),
-			fullPage: params.fullPage === true,
+			fullPage,
 			clip,
 			format: str(params, "format") === "png" ? "png" : "jpeg",
 			quality: num(params, "quality"),
 		});
-		return shot;
+		if (params.annotate !== true) return shotPromise;
+		let annotationError: string | undefined;
+		const [shot, snap] = await Promise.all([
+			shotPromise,
+			snapshot(tabId, {
+				filter: "interactive",
+				maxNodes: 150,
+				maxTextChars: 0,
+				skip: skipFor(ctx, tabId),
+			}).catch((err: unknown) => {
+				annotationError = err instanceof Error ? err.message : String(err);
+				return undefined;
+			}),
+		]);
+		if (!snap) return { ...shot, annotations: [], ...(annotationError ? { annotationError } : {}) };
+		const { boxes, annotations } = computeAnnotationBoxes(snap.nodes, snap.viewport, shot, { fullPage, clip });
+		const annotated = await annotateImage(shot, boxes);
+		return { ...shot, ...annotated, annotations };
 	},
 
 	"screencast.start": async (ctx, params) => {

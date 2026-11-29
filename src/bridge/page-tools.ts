@@ -19,7 +19,14 @@
  */
 
 import { fitChanges } from "./fit-changes.js";
-import { formatNodes, formatSnapshot, type SnapNode, type Snapshot } from "./format.js";
+import {
+	formatAnnotationsLegend,
+	formatNodes,
+	formatSnapshot,
+	type ScreenshotAnnotation,
+	type SnapNode,
+	type Snapshot,
+} from "./format.js";
 
 /** A JSON Schema. Plain objects, not TypeBox: the CLI bundles this module and doesn't install TypeBox. */
 export type JsonSchema = Record<string, unknown>;
@@ -140,7 +147,7 @@ hover {ref}
 scroll {dy} or {edge:"top"|"bottom"} or {ref}
 drag {from:{x,y}, to:{x,y}}
 wait {text|selector|urlIncludes, timeoutMs?} or {ms}: instead of reading again and again
-screenshot {fullPage?}: for layout and canvas; read_page is cheaper for text
+screenshot {fullPage?, annotate?}: for layout and canvas (annotate draws ref boxes); read_page is cheaper for text
 steps {steps:[{click:{ref:"e3"}},{type:"hi"},{press:"Enter"}], screenshot?}: up to 40 input steps, stops at the first failure`,
 		parameters: Type.Object({
 			action: oneOf(ACT_ACTIONS),
@@ -165,6 +172,7 @@ steps {steps:[{click:{ref:"e3"}},{type:"hi"},{press:"Enter"}], screenshot?}: up 
 			ms: num(),
 			timeoutMs: num(),
 			fullPage: Type.Optional(Type.Boolean()),
+			annotate: Type.Optional(Type.Boolean()),
 			steps: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
 			screenshot: Type.Optional(Type.Boolean()),
 		}),
@@ -353,14 +361,21 @@ interface Shot {
 	mimeType: string;
 	width: number;
 	height: number;
+	annotations?: ScreenshotAnnotation[];
+	annotationError?: string;
 }
 
 const SHOT_NOTE = "Give act x/y in this image's pixels; they are mapped to the page for you.";
 
 function shotContent(shot: Shot): PageContent[] {
+	const legend = shot.annotationError
+		? `\n\nAnnotation skipped: ${shot.annotationError}`
+		: shot.annotations
+			? formatAnnotationsLegend(shot.annotations)
+			: "";
 	return [
 		{ type: "image", data: shot.data, mimeType: shot.mimeType },
-		{ type: "text", text: `${shot.width}x${shot.height} screenshot. ${SHOT_NOTE}` },
+		{ type: "text", text: `${shot.width}x${shot.height} screenshot. ${SHOT_NOTE}${legend}` },
 	];
 }
 

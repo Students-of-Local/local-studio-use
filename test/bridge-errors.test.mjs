@@ -29,6 +29,8 @@ test("classify gives each expected failure its code, with no stack in the messag
 		["Invalid regular expression: /(/i: Unterminated group", "bad_params"],
 		["Navigation to https://x.invalid/ failed: net::ERR_NAME_NOT_RESOLVED", "navigation_failed"],
 		["Cannot run scripts on chrome://x: browser-internal pages are protected.", "permission_denied"],
+		["Cannot run scripts on https://chromewebstore.google.com/detail/x: Chrome blocks extensions on the Chrome Web Store.", "permission_denied"],
+		["Cannot control https://chromewebstore.google.com/detail/x: Chrome blocks extensions on the Chrome Web Store. Navigate to a website first.", "permission_denied"],
 		["Screenshot timed out after 20 s: the browser did not paint this background tab.", "timeout"],
 	];
 	for (const [text, code] of cases) {

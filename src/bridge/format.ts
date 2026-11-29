@@ -62,3 +62,24 @@ export function formatSnapshot(snap: Snapshot, actWith = "click/type/fill/scroll
 	if (snap.text) parts.push("", "Text:", snap.text);
 	return parts.join("\n");
 }
+
+export interface ScreenshotAnnotation {
+	ref: string;
+	role: string;
+	name: string;
+	/** Center in screenshot pixels (matching click/hover/drag coordinates). */
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+/** Compact legend appended to an annotated screenshot's text note so the model can act by ref at once. */
+export function formatAnnotationsLegend(annotations: readonly ScreenshotAnnotation[]): string {
+	if (annotations.length === 0) return "";
+	const lines = annotations.map((a) => {
+		const label = a.name ? ` ${JSON.stringify(oneLine(a.name).slice(0, 80))}` : "";
+		return `${a.ref} ${a.role}${label} (${a.x}, ${a.y})`;
+	});
+	return `\n\nAnnotated elements (${annotations.length}, use ref with click/fill/type):\n${lines.join("\n")}`;
+}
