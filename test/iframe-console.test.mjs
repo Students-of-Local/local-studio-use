@@ -37,9 +37,9 @@ test("cross-origin iframe console capture awaits replay, tracks Page.frameNaviga
 				sessionId: "sid-pre",
 				targetInfo: { targetId: "t-pre", type: "iframe", url: "https://widget.example/boot?secret=123" },
 			});
-			// Duplicate attachment for the same targetId must be ignored (no duplicate Runtime.enable).
+			// Exact duplicate delivery of the same sessionId must be ignored (no duplicate Runtime.enable).
 			emit({ tabId }, "Target.attachedToTarget", {
-				sessionId: "sid-pre-dup",
+				sessionId: "sid-pre",
 				targetInfo: { targetId: "t-pre", type: "iframe", url: "https://widget.example/boot?secret=123" },
 			});
 		}
@@ -69,11 +69,12 @@ test("cross-origin iframe console capture awaits replay, tracks Page.frameNaviga
 		1,
 		"Runtime.enable sent once for sid-pre",
 	);
-	assert.equal(enabledSessions.includes("sid-pre-dup"), false, "duplicate targetId session not enabled");
 	const pre = first.entries.find((e) => e.text === "pre-existing boot log");
 	assert.ok(pre, "pre-existing iframe console replay captured on first console.read");
 	assert.equal(pre.frame, "https://widget.example", "origin stripped of path and query");
-	assert.equal(pre.frameAncestors, undefined, "internal frameAncestors not leaked to caller");
+	assert.equal("ancestorUrls" in pre, false, "internal ancestorUrls not leaked to caller");
+	assert.equal("frameUrl" in pre, false, "internal frameUrl not leaked to caller");
+	assert.equal("targetId" in pre, false, "internal targetId not leaked to caller");
 
 	// Dynamically inserted iframe starting at about:blank, then committing via realistic Chromium Page.frameNavigated
 	// (with parentId set and id === targetId). Must NOT enable Runtime while still about:blank.
@@ -175,4 +176,36 @@ test("cross-origin iframe console capture awaits replay, tracks Page.frameNaviga
 	assert.equal(texts.includes("nested secret inside guarded"), false, "nested child of guarded iframe filtered");
 	assert.equal(texts.includes("orphan secret"), false, "orphaned child log dropped fail-closed");
 	assert.ok(texts.includes("top still alive"), "top document capture survives child detach");
+
+	// Replacement sessionId for an existing targetId supersedes the old session without old detach wiping it.
+	const { getIframeChildren, primeIframeAutoAttach, readConsole } = await import("../src/browser/cdp.ts");
+	emit({ tabId }, "Target.attachedToTarget", {
+		sessionId: "sid-pre-v2",
+		targetInfo: { targetId: "t-pre", type: "iframe", url: "https://widget.example/v2" },
+	});
+	emit({ tabId }, "Target.detachedFromTarget", { sessionId: "sid-pre" });
+	assert.equal(
+		getIframeChildren(tabId).some(([tid, c]) => tid === "t-pre" && c.sessionId === "sid-pre-v2"),
+		true,
+		"replacement session survives stale session detach",
+	);
+
+	// Unfiltered readConsole fails closed on framed entries.
+	const topOnly = readConsole(tabId, false);
+	assert.equal(
+		topOnly.some((e) => e.frame !== undefined),
+		false,
+		"readConsole omits framed entries when no allowFrame policy is supplied",
+	);
+
+	// After debugger detach stops capture, frames.ts priming must NOT restart OOPIF Runtime.enable.
+	const beforeDetachCount = enabledSessions.length;
+	for (const fn of chrome.debugger.onDetach.listeners) fn({ tabId }, "target_closed");
+	await primeIframeAutoAttach(tabId);
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(
+		enabledSessions.length,
+		beforeDetachCount,
+		"frames.ts priming after debugger detach does not restart OOPIF Runtime.enable",
+	);
 });

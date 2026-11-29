@@ -108,3 +108,56 @@ test("multi-stream OOPIF replay keeps chronological order, trims oldest globally
 	assert.equal("targetId" in out[0], false);
 	assert.equal(out[1].text, "top-1");
 });
+
+test("per-stream replay windows isolate OOPIF cutoff and markReplayed, and readFiltered fails closed on incomplete framed records", async () => {
+	const b = new ConsoleBuffer();
+	// Top stream had a gap replay, setting markReplayed=true for top only.
+	b.startReplay(1000, true);
+	b.add({ level: "log", text: "top-gap", timestamp: 900, contextId: 1 });
+	b.add({
+		level: "log",
+		text: "oof-cleared",
+		timestamp: 1200,
+		contextId: 2,
+		targetId: "t-1",
+		frameUrl: "https://a.example/x",
+	});
+	// Clear advances cutoff to 1500.
+	b.read(true, 1500);
+	// Re-enabling the OOPIF later without a gap replays history up to 2000: cleared entry <= 1500 is dropped,
+	// newer history (1600) is kept WITHOUT inheriting top's stale markReplayed=true.
+	b.startReplay(2000, false, "t-1");
+	b.add({
+		level: "log",
+		text: "oof-cleared",
+		timestamp: 1200,
+		contextId: 2,
+		targetId: "t-1",
+		frameUrl: "https://a.example/x",
+	});
+	b.add({
+		level: "log",
+		text: "oof-fresh",
+		timestamp: 1600,
+		contextId: 2,
+		targetId: "t-1",
+		frameUrl: "https://a.example/x",
+	});
+	// Malformed framed record with targetId but empty frameUrl must fail closed in readFiltered and read(..., false).
+	b.add({ level: "log", text: "malformed-framed", timestamp: 1700, contextId: 3, targetId: "t-bad", frameUrl: "" });
+	b.add({ level: "log", text: "top-live", timestamp: 1800, contextId: 1 });
+
+	const topOnly = b.read(false, 2500, false);
+	assert.deepEqual(
+		topOnly.map((e) => e.text),
+		["top-live"],
+	);
+	const filtered = await b.readFiltered(false, 2500, () => true);
+	assert.deepEqual(
+		filtered.map((e) => ({ text: e.text, replayed: e.replayed })),
+		[
+			{ text: "oof-fresh", replayed: undefined },
+			{ text: "top-live", replayed: undefined },
+		],
+	);
+});

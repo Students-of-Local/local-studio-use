@@ -99,8 +99,8 @@ export interface Missed {
 	tags: Set<string>;
 }
 
-async function prime(tabId: number): Promise<void> {
-	await primeIframeAutoAttach(tabId);
+async function prime(tabId: number, rule: FrameRule): Promise<void> {
+	await primeIframeAutoAttach(tabId, async (url) => (await rule(url)) === undefined);
 }
 
 /** A short, stable tag for a frame id. */
@@ -136,7 +136,7 @@ export async function crossOriginFrames(
 	rule: FrameRule = FRAMES_CLOSED,
 ): Promise<PageFrame[] & { missed?: Missed }> {
 	const end = Date.now() + FRAMES_MS;
-	await prime(tabId);
+	await prime(tabId, rule);
 	// Announcements arrive just after auto-attach turns on: wait until every frame the browser
 	// knows of is accounted for, briefly.
 	const expected = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null))?.length ?? 0;

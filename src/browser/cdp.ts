@@ -1068,6 +1068,7 @@ interface IframeSession {
 }
 
 const consoleBuffers = new Map<number, ConsoleBuffer>();
+const activeConsoleTabs = new Set<number>();
 const consoleFrameAllow = new Map<number, ConsoleFrameAllow>();
 const networkBuffers = new Map<number, Map<string, NetworkEntry>>();
 /** Single owner of out-of-process iframe sessions per tab (sessionId -> IframeSession). */
@@ -1091,29 +1092,62 @@ export function getIframeChildren(tabId: number): Array<[string, IframeChild]> {
 /**
  * Turn on flattened iframe-only `Target.setAutoAttach` once per debugger session so `frames.ts` and
  * console capture share one child-session registry without detaching each other's sessions.
+ * When `allowNested` is passed (by `frames.ts`), also re-enables nested auto-attach on tracked
+ * sessions whose web ancestors are currently allowed without touching `Runtime`.
  */
-export async function primeIframeAutoAttach(tabId: number): Promise<void> {
+export async function primeIframeAutoAttach(tabId: number, allowNested?: ConsoleFrameAllow): Promise<void> {
 	installCaptureListener();
-	if (primedIframeTabs.has(tabId)) return;
-	const existing = primingIframeTabs.get(tabId);
-	if (existing) {
-		await existing;
-		return;
+	if (!primedIframeTabs.has(tabId)) {
+		const existing = primingIframeTabs.get(tabId);
+		if (existing) {
+			await existing;
+		} else {
+			let run!: Promise<void>;
+			run = (async () => {
+				// A worker that restarted lost the sessions while the browser kept auto-attach on: off and on
+				// again so every live iframe is announced to this worker once. Omit `filter` when disabling so
+				// Chromium always turns auto-attach off and re-announces existing OOPIFs on the next call.
+				await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).catch(() => undefined);
+				iframeSessions.delete(tabId);
+				await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH);
+				if (primingIframeTabs.get(tabId) === run) primedIframeTabs.add(tabId);
+			})().finally(() => {
+				if (primingIframeTabs.get(tabId) === run) primingIframeTabs.delete(tabId);
+			});
+			primingIframeTabs.set(tabId, run);
+			await run;
+		}
 	}
-	let run!: Promise<void>;
-	run = (async () => {
-		// A worker that restarted lost the sessions while the browser kept auto-attach on: off and on
-		// again so every live iframe is announced to this worker once. Omit `filter` when disabling so
-		// Chromium always turns auto-attach off and re-announces existing OOPIFs on the next call.
-		await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).catch(() => undefined);
-		iframeSessions.delete(tabId);
-		await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH);
-		if (primingIframeTabs.get(tabId) === run) primedIframeTabs.add(tabId);
-	})().finally(() => {
-		if (primingIframeTabs.get(tabId) === run) primingIframeTabs.delete(tabId);
-	});
-	primingIframeTabs.set(tabId, run);
-	await run;
+	if (allowNested) {
+		const map = iframeSessions.get(tabId);
+		if (!map) return;
+		const ordered = [...map.keys()].sort((a, b) => iframeDepth(map, a) - iframeDepth(map, b));
+		for (const sid of ordered) {
+			const entry = map.get(sid);
+			if (!entry || entry.autoAttachActive) continue;
+			const chain = getIframeUrlChain(tabId, sid);
+			if (!chain) continue;
+			let barred = false;
+			for (const url of chain) {
+				if (!isWebFrameUrl(url)) continue;
+				try {
+					if (!(await allowNested(url))) {
+						barred = true;
+						break;
+					}
+				} catch {
+					barred = true;
+					break;
+				}
+			}
+			if (barred || iframeSessions.get(tabId)?.get(sid) !== entry || entry.autoAttachActive) continue;
+			const ok = await cdpSendSession(tabId, sid, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+				() => true,
+				() => false,
+			);
+			if (ok) entry.autoAttachActive = true;
+		}
+	}
 }
 
 /**
@@ -1188,6 +1222,7 @@ function reconcileIframeSession(tabId: number, sessionId: string, forceReplay: b
 	if (!entry) return Promise.resolve();
 	const run = entry.op
 		.then(async () => {
+			if (!activeConsoleTabs.has(tabId)) return;
 			const cur = iframeSessions.get(tabId)?.get(sessionId);
 			if (!cur) return;
 			// Ensure parent session finished its own URL resolution / guard check before evaluating child.
@@ -1199,48 +1234,82 @@ function reconcileIframeSession(tabId: number, sessionId: string, forceReplay: b
 			const chain = getIframeUrlChain(tabId, sessionId);
 			const allow = consoleFrameAllow.get(tabId);
 			let allowed = Boolean(chain && allow);
-			if (allowed && chain && allow) {
+			let policyDenied = false;
+			if (chain && allow) {
 				for (const url of chain) {
 					if (!isWebFrameUrl(url)) {
 						allowed = false;
-						break;
+						continue;
 					}
 					try {
 						if (!(await allow(url))) {
 							allowed = false;
+							policyDenied = true;
 							break;
 						}
 					} catch {
 						allowed = false;
+						policyDenied = true;
 						break;
 					}
 				}
 			}
+			if (!activeConsoleTabs.has(tabId) || iframeSessions.get(tabId)?.get(sessionId) !== cur) return;
 			if (!allowed) {
 				if (cur.runtimeActive) {
-					await cdpSendSession(tabId, sessionId, "Runtime.disable").catch(() => undefined);
-					cur.runtimeActive = false;
-				}
-				// If a web URL is actively barred by policy, stop auto-attaching grandchildren beneath it.
-				if (cur.autoAttachActive && allow && chain?.some((u) => isWebFrameUrl(u))) {
-					await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).catch(
-						() => undefined,
+					const ok = await cdpSendSession(tabId, sessionId, "Runtime.disable").then(
+						() => true,
+						() => false,
 					);
-					cur.autoAttachActive = false;
+					if (ok) cur.runtimeActive = false;
+				}
+				// Stop auto-attaching grandchildren only when a web URL in the chain is actively barred by policy
+				// (not on unresolved/sandboxed non-web intermediates like about:blank or about:srcdoc).
+				if (cur.autoAttachActive && policyDenied) {
+					const ok = await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).then(
+						() => true,
+						() => false,
+					);
+					if (ok) cur.autoAttachActive = false;
 				}
 				return;
 			}
+			// Re-verify policy and ancestor chain did not change while awaiting async `allow(url)`.
+			if (consoleFrameAllow.get(tabId) !== allow) return;
+			const latestChain = getIframeUrlChain(tabId, sessionId);
+			if (
+				!chain ||
+				!latestChain ||
+				latestChain.length !== chain.length ||
+				latestChain.some((u, i) => u !== chain[i])
+			)
+				return;
 			if (!cur.autoAttachActive) {
-				await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).catch(() => undefined);
-				cur.autoAttachActive = true;
+				const ok = await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+					() => true,
+					() => false,
+				);
+				if (ok) cur.autoAttachActive = true;
 			}
 			if (forceReplay) {
-				await cdpSendSession(tabId, sessionId, "Runtime.disable").catch(() => undefined);
-				await cdpSendSession(tabId, sessionId, "Runtime.enable").catch(() => undefined);
-				cur.runtimeActive = true;
+				const disabled = await cdpSendSession(tabId, sessionId, "Runtime.disable").then(
+					() => true,
+					() => false,
+				);
+				if (disabled) cur.runtimeActive = false;
+				consoleBuffers.get(tabId)?.startReplay(Date.now(), true, cur.targetId);
+				const enabled = await cdpSendSession(tabId, sessionId, "Runtime.enable").then(
+					() => true,
+					() => false,
+				);
+				if (enabled) cur.runtimeActive = true;
 			} else if (!cur.runtimeActive) {
-				await cdpSendSession(tabId, sessionId, "Runtime.enable").catch(() => undefined);
-				cur.runtimeActive = true;
+				consoleBuffers.get(tabId)?.startReplay(Date.now(), false, cur.targetId);
+				const enabled = await cdpSendSession(tabId, sessionId, "Runtime.enable").then(
+					() => true,
+					() => false,
+				);
+				if (enabled) cur.runtimeActive = true;
 			}
 		})
 		.catch(() => undefined);
@@ -1250,7 +1319,7 @@ function reconcileIframeSession(tabId: number, sessionId: string, forceReplay: b
 
 /** Reconcile all tracked OOPIF sessions top-down (parents before children), including newly attached grandchildren. */
 async function reconcileAllIframes(tabId: number, forceReplay: boolean): Promise<void> {
-	if (!consoleBuffers.has(tabId) || !consoleFrameAllow.has(tabId)) return;
+	if (!activeConsoleTabs.has(tabId) || !consoleBuffers.has(tabId) || !consoleFrameAllow.has(tabId)) return;
 	const visited = new Set<string>();
 	for (let pass = 0; pass < 6; pass++) {
 		const map = iframeSessions.get(tabId);
@@ -1323,9 +1392,18 @@ function installCaptureListener(): void {
 			if (info?.type !== "iframe" || !childSession || !info.targetId) return;
 			const map = iframeSessions.get(tabId) ?? new Map<string, IframeSession>();
 			iframeSessions.set(tabId, map);
-			// Deduplicate by targetId so an already-tracked iframe target is never registered or enabled twice.
-			for (const existing of map.values()) {
-				if (existing.targetId === info.targetId) return;
+			// Ignore duplicate delivery of the exact same sessionId.
+			if (map.has(childSession)) return;
+			// If Chromium attached a replacement sessionId for the same targetId before detaching the old one,
+			// supersede the old entry so its subsequent Target.detachedFromTarget cannot wipe the live session.
+			for (const [oldSid, existing] of map) {
+				if (existing.targetId === info.targetId) {
+					map.delete(oldSid);
+					for (const child of map.values()) {
+						if (child.parentSessionId === oldSid) child.parentSessionId = childSession;
+					}
+					break;
+				}
 			}
 			const url = info.url ?? "";
 			const entry: IframeSession = {
@@ -1339,12 +1417,16 @@ function installCaptureListener(): void {
 			map.set(childSession, entry);
 			// Page.enable keeps live frameNavigated URLs and frame-owned dialogs (PageDialog.sessionId) working.
 			void cdpSendSession(tabId, childSession, "Page.enable").catch(() => undefined);
-			if (consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
+			if (activeConsoleTabs.has(tabId) && consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
 				void reconcileIframeSession(tabId, childSession, false);
 			} else {
-				// frames.ts discovery without console capture active: allow nested frame announcements.
-				entry.autoAttachActive = true;
-				void cdpSendSession(tabId, childSession, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).catch(() => undefined);
+				// frames.ts discovery without active console capture: allow nested frame announcements.
+				void cdpSendSession(tabId, childSession, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+					() => {
+						if (iframeSessions.get(tabId)?.get(childSession) === entry) entry.autoAttachActive = true;
+					},
+					() => undefined,
+				);
 			}
 			return;
 		}
@@ -1359,7 +1441,7 @@ function installCaptureListener(): void {
 			// In Chromium CDP, an OOPIF's local root frame has frame.id === targetId (and carries parentId).
 			if (entry && frame?.id === entry.targetId && typeof frame.url === "string") {
 				entry.url = frame.url;
-				if (consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
+				if (activeConsoleTabs.has(tabId) && consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
 					void reconcileSubtree(tabId, sessionId, false);
 				}
 			}
@@ -1424,6 +1506,7 @@ function installCaptureListener(): void {
 	});
 	chrome.tabs.onRemoved.addListener((tabId) => {
 		consoleBuffers.delete(tabId);
+		activeConsoleTabs.delete(tabId);
 		consoleFrameAllow.delete(tabId);
 		networkBuffers.delete(tabId);
 		iframeSessions.delete(tabId);
@@ -1488,6 +1571,8 @@ export function onDebuggerSessionEnd(fn: (tabId: number) => void): void {
 
 /** Record that capture on this tab ended just now, for each kind that was on. */
 function noteCaptureStopped(tabId: number, reason: string): void {
+	activeConsoleTabs.delete(tabId);
+	consoleFrameAllow.delete(tabId);
 	iframeSessions.delete(tabId);
 	primedIframeTabs.delete(tabId);
 	primingIframeTabs.delete(tabId);
@@ -1542,7 +1627,11 @@ async function forgetCaptureMarker(tabId: number): Promise<void> {
  * capture ended since the last read of this kind (a detach, a crash, a worker restart); it has
  * attached again and turned capture back on by then, so what follows is live.
  */
-export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<CaptureReport | undefined> {
+export async function ensureCapture(
+	tabId: number,
+	kind: CaptureKind,
+	allowFrame?: ConsoleFrameAllow,
+): Promise<CaptureReport | undefined> {
 	installCdpListeners();
 	const buffers = kind === "console" ? consoleBuffers : networkBuffers;
 	const gaps: CaptureGap[] = [];
@@ -1573,7 +1662,14 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 	}
 	const pendingForTab = pendingGaps.get(tabId);
 	if (pendingForTab) pendingForTab[kind] = [];
-	if (known && gaps.length === 0) return undefined;
+	if (known && gaps.length === 0) {
+		if (kind === "console" && allowFrame && activeConsoleTabs.has(tabId)) {
+			consoleFrameAllow.set(tabId, allowFrame);
+			await primeIframeAutoAttach(tabId).catch(() => undefined);
+			await reconcileAllIframes(tabId, false);
+		}
+		return undefined;
+	}
 	// Attach again if needed (this throws, saying why, when the user cancelled the debugger),
 	// then turn the domain on in the fresh debugging session.
 	try {
@@ -1588,15 +1684,22 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 			// Runtime still on there would not replay. Off and on makes the browser send its history.
 			if (gaps.length > 0) await sendRaw(tabId, "Runtime.disable").catch(() => undefined);
 			await send(tabId, "Runtime.enable");
-			// Auto-attach out-of-process iframes (shared with frames.ts) and reconcile top-down so
-			// pre-existing cross-origin iframe logs (including nested OOPIFs) replay before returning.
-			await primeIframeAutoAttach(tabId).catch(() => undefined);
-			await reconcileAllIframes(tabId, gaps.length > 0);
+			activeConsoleTabs.add(tabId);
+			if (allowFrame) consoleFrameAllow.set(tabId, allowFrame);
+			// Auto-attach out-of-process iframes (shared with frames.ts) and reconcile top-down only when a
+			// frame policy is registered so pre-existing cross-origin iframe logs replay before returning.
+			if (consoleFrameAllow.has(tabId)) {
+				await primeIframeAutoAttach(tabId).catch(() => undefined);
+				await reconcileAllIframes(tabId, gaps.length > 0);
+			}
 		}
 	} catch (err) {
 		// Not capturing: keep what was reported, so the next read tries again and says it.
-		if (!known) buffers.delete(tabId);
-		else if (gaps.length) {
+		if (kind === "console") activeConsoleTabs.delete(tabId);
+		if (!known) {
+			buffers.delete(tabId);
+			if (kind === "console") consoleFrameAllow.delete(tabId);
+		} else if (gaps.length) {
 			const pending = pendingGaps.get(tabId) ?? { console: [], network: [] };
 			pending[kind].unshift(...gaps);
 			pendingGaps.set(tabId, pending);
@@ -1618,19 +1721,12 @@ export async function enableConsoleCapture(
 	tabId: number,
 	allowFrame?: ConsoleFrameAllow,
 ): Promise<CaptureReport | undefined> {
-	if (allowFrame) consoleFrameAllow.set(tabId, allowFrame);
-	const report = await ensureCapture(tabId, "console");
-	// Reconcile tracked OOPIFs whenever a frame policy is provided (handles allowlist updates or
-	// frames attached before `allowFrame` was registered).
-	if (allowFrame) {
-		await primeIframeAutoAttach(tabId).catch(() => undefined);
-		await reconcileAllIframes(tabId, false);
-	}
-	return report;
+	return ensureCapture(tabId, "console", allowFrame);
 }
 
+/** Read top-document console entries without a frame policy (fails closed on framed entries). */
 export function readConsole(tabId: number, clear = false): ConsoleEntry[] {
-	return consoleBuffers.get(tabId)?.read(clear, Date.now()) ?? [];
+	return consoleBuffers.get(tabId)?.read(clear, Date.now(), false) ?? [];
 }
 
 /** Read console entries, filtering framed entries across their URL and ancestor chain via `allowFrame`. */

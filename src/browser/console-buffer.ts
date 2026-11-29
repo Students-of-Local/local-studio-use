@@ -55,6 +55,8 @@ function toPublicEntry(e: ConsoleCaptureRecord): ConsoleEntry {
 	return out;
 }
 
+const TOP_STREAM = "";
+
 export class ConsoleBuffer {
 	private items: ConsoleCaptureRecord[] = [];
 	/**
@@ -62,22 +64,22 @@ export class ConsoleBuffer {
 	 * under the cap: a replay must not bring them back.
 	 */
 	private cutoff = 0;
-	/** Entries stamped at or before this time arrive as a replay of history (-1: none). */
-	private replayUntil = -1;
-	private markReplayed = false;
+	/** Per-stream replay horizon keyed by targetId (`""` for the top document). */
+	private replayWindows = new Map<string, { until: number; markReplayed: boolean }>();
 
 	/**
-	 * Capture is about to be turned on. Whatever the browser sends stamped before `now` is history.
+	 * Capture is about to be turned on for `targetId` (omitted for the top document).
+	 * Whatever the browser sends stamped at or before `now` on that stream is history.
 	 * `afterGap`: the buffer missed time (a detach, a restart), so history it adds is marked replayed.
 	 */
-	startReplay(now: number, afterGap: boolean): void {
-		this.replayUntil = now;
-		this.markReplayed = afterGap;
+	startReplay(now: number, afterGap: boolean, targetId?: string): void {
+		this.replayWindows.set(targetId ?? TOP_STREAM, { until: now, markReplayed: afterGap });
 	}
 
 	add(entry: ConsoleCaptureRecord): void {
 		let record = entry;
-		if (entry.timestamp <= this.replayUntil) {
+		const win = this.replayWindows.get(entry.targetId ?? TOP_STREAM);
+		if (win && entry.timestamp <= win.until) {
 			if (entry.timestamp <= this.cutoff) return;
 			// Already held: the same message of the same target and document at the same instant.
 			const held = this.items.some(
@@ -89,7 +91,7 @@ export class ConsoleBuffer {
 					e.text === entry.text,
 			);
 			if (held) return;
-			if (this.markReplayed) record = { ...entry, replayed: true };
+			if (win.markReplayed) record = { ...entry, replayed: true };
 		}
 		// Keep entries in oldest-first timestamp order across top-document and OOPIF streams.
 		let at = this.items.length;
@@ -107,9 +109,10 @@ export class ConsoleBuffer {
 	/**
 	 * The entries, oldest first, origin-sanitized and stripped of internal metadata.
 	 * With `clear`, they are forgotten and a replay will not bring them back.
+	 * Set `includeFrames = false` to fail closed on framed entries when no frame policy is supplied.
 	 */
-	read(clear: boolean, now: number): ConsoleEntry[] {
-		const out = this.items.map(toPublicEntry);
+	read(clear: boolean, now: number, includeFrames = true): ConsoleEntry[] {
+		const out = (includeFrames ? this.items : this.items.filter((e) => !isFramedRecord(e))).map(toPublicEntry);
 		if (clear) {
 			this.items = [];
 			this.cutoff = Math.max(this.cutoff, now);
@@ -133,7 +136,8 @@ export class ConsoleBuffer {
 		}
 		const out: ConsoleEntry[] = [];
 		for (const e of snapshot) {
-			if (e.frameUrl) {
+			if (isFramedRecord(e)) {
+				if (!e.frameUrl) continue;
 				const chain = [e.frameUrl, ...(e.ancestorUrls ?? [])];
 				let ok = true;
 				for (const u of chain) {
@@ -157,4 +161,8 @@ export class ConsoleBuffer {
 		}
 		return out;
 	}
+}
+
+function isFramedRecord(e: ConsoleCaptureRecord): boolean {
+	return e.targetId !== undefined || e.frameUrl !== undefined || (e.ancestorUrls?.length ?? 0) > 0;
 }
