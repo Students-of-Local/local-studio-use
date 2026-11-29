@@ -77,6 +77,8 @@ const lastNewTab = new Map<number, number>();
 const lastAsked = new Map<number, number>();
 /** Tabs where Network.enable succeeded in the current debugger session; cleared on detach or removal. */
 const networkWatched = new Set<number>();
+/** Per-tab debugger session generation incremented on forget(tabId), so stale in-flight enables never re-mark a tab. */
+const sessionGen = new Map<number, number>();
 /** The chrome.debugger instance listeners were attached to (resets if a test replaces chrome). */
 let installedOn: unknown;
 
@@ -86,6 +88,7 @@ function install(): void {
 	if (installedOn === chrome.debugger) return;
 	installedOn = chrome.debugger;
 	networkWatched.clear();
+	sessionGen.clear();
 	chrome.debugger.onEvent.addListener((source, method, params) => {
 		const tabId = source.tabId;
 		// Events from a child target (an out-of-process frame) carry its sessionId: not the tab's own.
@@ -141,6 +144,7 @@ function install(): void {
 		lastNewTab.delete(tabId);
 		lastAsked.delete(tabId);
 		networkWatched.delete(tabId);
+		sessionGen.set(tabId, (sessionGen.get(tabId) ?? 0) + 1);
 	};
 	const opened = (tabId: number) => {
 		lastOpened.set(tabId, Date.now());
@@ -159,6 +163,15 @@ function install(): void {
 	chrome.tabs.onRemoved.addListener(forget);
 }
 
+async function enableNetwork(tabId: number): Promise<void> {
+	const gen = sessionGen.get(tabId) ?? 0;
+	await cdpSend(tabId, "Network.enable")
+		.then(() => {
+			if ((sessionGen.get(tabId) ?? 0) === gen) networkWatched.add(tabId);
+		})
+		.catch(() => undefined);
+}
+
 /**
  * Start counting requests on a tab. Sent once per debugging session (cleared when the debugger
  * detaches or the tab closes, so a restart or silent detach enables it again). Best effort: a page
@@ -166,18 +179,18 @@ function install(): void {
  */
 async function watchNetwork(tabId: number): Promise<void> {
 	install();
-	const enable = networkWatched.has(tabId)
-		? Promise.resolve()
-		: cdpSend(tabId, "Network.enable")
-				.then(() => {
-					networkWatched.add(tabId);
-				})
-				.catch(() => undefined);
-	await Promise.race([
+	const deadline = Date.now() + ENABLE_MS;
+	const wasWatched = networkWatched.has(tabId);
+	const work = async () => {
+		const enable = wasWatched ? Promise.resolve() : enableNetwork(tabId);
 		// The tab draws while the action runs, so the page's answer to an input is not held 50 ms (cdp.ts, D62).
-		Promise.all([enable, keepDrawing(tabId)]),
-		new Promise((r) => setTimeout(r, ENABLE_MS)),
-	]);
+		await Promise.all([enable, keepDrawing(tabId)]);
+		// If keepDrawing discovered a silent detach and fired forget(tabId), re-enable Network on the new session.
+		if (wasWatched && !networkWatched.has(tabId) && Date.now() < deadline) {
+			await enableNetwork(tabId);
+		}
+	};
+	await Promise.race([work(), new Promise((r) => setTimeout(r, ENABLE_MS))]);
 }
 
 /** The most turning Network on may take; a stuck debugger is not worth more. */
@@ -454,7 +467,7 @@ export async function settle(
 	/** The reason the last full pass found, for a cap that lands in the middle of a pass. */
 	let lastReason: SettleResult["waitingOn"];
 	const run = async (): Promise<SettleResult> => {
-		if (!options.watched) await watchNetwork(tabId);
+		if (!options.watched || !networkWatched.has(tabId)) await watchNetwork(tabId);
 		const veil = (await within(veilTag(tabId), 300)) ?? "";
 		// The short windows look only after the page has run what is already queued (settleProbe's drain).
 		let drain = options.idleMs !== undefined || options.loadedQuietMs !== undefined;

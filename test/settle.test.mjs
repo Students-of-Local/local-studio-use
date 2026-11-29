@@ -426,3 +426,23 @@ test("settleStart enables Network once per debugger session and re-enables after
 		"settleStart after detach must re-enable Network",
 	);
 });
+
+test("settle re-enables Network when a silent detach occurs between settleStart and settle", async () => {
+	const fake = installFakeChrome();
+	noEvents();
+	const { settleStart, settle, IDLE_MS } = await import(`../src/browser/settle.ts?ctx=${Math.random()}`);
+	const tabId = fake.addTab({ url: "https://example.com/", status: "complete" });
+	const sent = recordCommands((method) =>
+		method === "Runtime.evaluate" ? probeSays({ since: 100_000, parsing: false, busy: false, fresh: false }) : undefined,
+	);
+	await settleStart(tabId);
+	assert.equal(sent.filter((c) => c.method === "Network.enable").length, 1);
+	// Simulate a detach after settleStart before settle runs with watched: true.
+	for (const fn of chrome.debugger.onDetach.listeners) fn({ tabId }, "target_closed");
+	await settle(tabId, { quietMs: 50, capMs: 500, idleMs: IDLE_MS, watched: true });
+	assert.equal(
+		sent.filter((c) => c.method === "Network.enable").length,
+		2,
+		"settle must re-enable Network if the tab detached after settleStart",
+	);
+});

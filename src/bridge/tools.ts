@@ -1406,7 +1406,8 @@ export const handlers: Record<string, Handler> = {
 		const t = target(params);
 		if (!t.ref && !t.selector)
 			throw new BridgeError(ERR.BAD_PARAMS, "fill needs a ref from read_page, or a selector.");
-		const [before, since] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
+		const [before] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
+		const since = Date.now();
 		ctx.mark?.("start");
 		const limit = await fillElement(tabId, t, value, skipFor(ctx, tabId), before?.frame.hit, ctx.hardLimits);
 		if (limit) throw limitError(limit, false);

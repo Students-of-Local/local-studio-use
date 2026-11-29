@@ -257,3 +257,46 @@ test("veilTag caches misses after the initial session read and tracks rememberVe
 	await rememberVeilTag(42, undefined);
 	assert.equal(await veilTag(42), undefined);
 });
+
+test("veilTag stays consistent across no-op clears, interleaved external onChanged, and transient storage errors", async () => {
+	const { installFakeChrome } = await import("./fake-chrome.mjs");
+	installFakeChrome();
+	const { veilTag, rememberVeilTag } = await import(`../src/browser/veil-shared.ts?ctx=${Math.random()}`);
+	const emitSession = (next) => {
+		for (const fn of chrome.storage.onChanged.listeners) fn({ veil_tags: { newValue: next } }, "session");
+	};
+	// Transient failure on first read must not lock cache empty forever.
+	const origGet = chrome.storage.session.get;
+	let failOnce = true;
+	chrome.storage.session.get = async (key) => {
+		if (failOnce) {
+			failOnce = false;
+			throw new Error("transient storage error");
+		}
+		return origGet(key);
+	};
+	await chrome.storage.session.set({ veil_tags: { 10: "aaaaa-bbbbbb" } });
+	// Clear listeners' effect by importing fresh after setting storage.
+	const mod2 = await import(`../src/browser/veil-shared.ts?ctx=${Math.random()}`);
+	assert.equal(await mod2.veilTag(10), undefined);
+	assert.equal(await mod2.veilTag(10), "aaaaa-bbbbbb", "retries after transient session.get rejection");
+
+	// No-op clear when tab is not stored must not swallow a subsequent external update.
+	await rememberVeilTag(99, undefined);
+	emitSession({ 50: "ccccc-dddddd" });
+	assert.equal(await veilTag(50), "ccccc-dddddd");
+
+	// Cross-context onChanged while rememberVeilTag is in flight must preserve both the external tab and local tab.
+	let releaseGet;
+	chrome.storage.session.get = () =>
+		new Promise((r) => {
+			releaseGet = () => r({ veil_tags: { 50: "ccccc-dddddd" } });
+		});
+	const write = rememberVeilTag(11, "eeeee-ffffff");
+	emitSession({ 50: "ccccc-dddddd", 60: "ggggg-hhhhhh" });
+	assert.equal(await veilTag(11), "eeeee-ffffff", "local pending tag survives interleaved external onChanged");
+	assert.equal(await veilTag(60), "ggggg-hhhhhh", "external tag from onChanged is visible");
+	releaseGet();
+	await write;
+	assert.equal(await veilTag(11), "eeeee-ffffff");
+});

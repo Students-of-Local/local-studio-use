@@ -36,11 +36,10 @@ export function isVeilTag(tag: unknown): tag is string {
 }
 
 const cache = new Map<number, string>();
-/** Tabs written by this context since startup: an earlier storage read or our own delayed onChanged echo never overwrites them. */
-const touched = new Set<number>();
+/** In-flight local writes per tabId so onChanged echoes and cross-context events never clobber local state. */
+const pending = new Map<number, { count: number; tag: string | undefined }>();
 let loaded: Promise<void> | undefined;
 let watchedOn: unknown;
-let ownEvents = 0;
 
 async function readTags(): Promise<Record<string, string>> {
 	try {
@@ -50,23 +49,25 @@ async function readTags(): Promise<Record<string, string>> {
 	}
 }
 
+function applyPending(): void {
+	for (const [id, entry] of pending) {
+		if (entry.tag) cache.set(id, entry.tag);
+		else cache.delete(id);
+	}
+}
+
 function watchTags(): void {
 	if (watchedOn === chrome.storage) return;
 	watchedOn = chrome.storage;
 	cache.clear();
-	touched.clear();
+	pending.clear();
 	loaded = undefined;
-	ownEvents = 0;
 	chrome.storage?.onChanged?.addListener((changes, area) => {
 		if (area !== "session" || !(TAGS_KEY in changes)) return;
-		// Echo of this context's own rememberVeilTag write: cache already holds the latest value.
-		if (ownEvents > 0) {
-			ownEvents--;
-			return;
-		}
 		const next = (changes[TAGS_KEY]?.newValue as Record<string, string> | undefined) ?? {};
 		cache.clear();
 		for (const [id, tag] of Object.entries(next)) if (isVeilTag(tag)) cache.set(Number(id), tag);
+		applyPending();
 		loaded = Promise.resolve();
 	});
 }
@@ -74,12 +75,20 @@ function watchTags(): void {
 async function ensureTagsLoaded(): Promise<void> {
 	watchTags();
 	if (!loaded) {
-		loaded = readTags().then((tags) => {
-			for (const [id, tag] of Object.entries(tags)) {
-				const num = Number(id);
-				if (isVeilTag(tag) && !touched.has(num)) cache.set(num, tag);
-			}
-		});
+		const load = chrome.storage.session
+			.get(TAGS_KEY)
+			.then((data) => {
+				if (loaded !== load) return;
+				const tags = (data[TAGS_KEY] as Record<string, string> | undefined) ?? {};
+				for (const [id, tag] of Object.entries(tags)) {
+					const num = Number(id);
+					if (isVeilTag(tag) && !pending.has(num)) cache.set(num, tag);
+				}
+			})
+			.catch(() => {
+				if (loaded === load) loaded = undefined;
+			});
+		loaded = load;
 	}
 	await loaded;
 }
@@ -99,18 +108,24 @@ let writes: Promise<unknown> = Promise.resolve();
 /** Record (or with undefined, forget) a tab's veil tag. Writes go one at a time. */
 export function rememberVeilTag(tabId: number, tag: string | undefined): Promise<void> {
 	watchTags();
-	touched.add(tabId);
+	const prev = pending.get(tabId);
+	pending.set(tabId, { count: (prev?.count ?? 0) + 1, tag });
 	if (tag) cache.set(tabId, tag);
 	else cache.delete(tabId);
 	const write = writes.then(async () => {
-		const tags = await readTags();
-		if (tag) tags[tabId] = tag;
-		else delete tags[tabId];
-		ownEvents++;
 		try {
-			await chrome.storage.session.set({ [TAGS_KEY]: tags });
-		} catch {
-			ownEvents = Math.max(0, ownEvents - 1);
+			const tags = await readTags();
+			const existing = tags[tabId];
+			if ((existing ?? undefined) === tag) return;
+			if (tag) tags[tabId] = tag;
+			else delete tags[tabId];
+			await chrome.storage.session.set({ [TAGS_KEY]: tags }).catch(() => undefined);
+		} finally {
+			const cur = pending.get(tabId);
+			if (cur) {
+				if (cur.count <= 1) pending.delete(tabId);
+				else cur.count--;
+			}
 		}
 	});
 	writes = write.catch(() => undefined);
