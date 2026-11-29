@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- Linux `shot` captures per-window Wayland buffers directly (Hyprland export and `ext-image-copy-capture-v1`), even on hidden workspaces.
+- Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).
 - One list of chats with the Local Studio app. Side panel chats are threads in the app and go on in either place; the app's threads are in Past
   chats. Settings > Privacy > "Same chats in the Local Studio app" turns it off. Decision D75.
 - Agents can open a settings page for you (`open_settings`) and give you buttons that open an app, a file, a folder or a page of your computer's

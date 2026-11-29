@@ -20,13 +20,13 @@ one outright.
 
 | Desktop | Windows from | Agent workspace | `open` | `shot` |
 | --- | --- | --- | --- | --- |
-| Hyprland | `hyprctl` socket | `special:local-studio-browser` | `exec [workspace special:local-studio-browser silent]` | Per-window buffer via `hyprland_toplevel_export_manager_v1` (or `ext_image_copy_capture_manager_v1`), works under Default and on hidden workspaces; Full Access falls back to grim |
-| Sway | sway IPC | `local-studio-agent` (a named workspace) | its own Wayland socket (security-context-v1) with a random instance id; `for_window` and `no_focus` name that id. Before Sway 1.10: `[pid=N]` rules, with the pid held by `local-studio-computer hold` until Sway exits; `flatpak run` and `snap run` are refused, and a window that lands off the agent workspace is closed with its app | Per-window buffer via `ext_image_copy_capture_manager_v1` (Sway 1.11+, works under Default and on hidden workspaces); Full Access falls back to grim on older Sway |
+| Hyprland | `hyprctl` socket | `special:local-studio-browser` | `exec [workspace special:local-studio-browser silent]` | Exact-handle per-window buffer via `hyprland_toplevel_export_manager_v1` (works under Default and on hidden workspaces); Full Access falls back to grim |
+| Sway | sway IPC | `local-studio-agent` (a named workspace) | its own Wayland socket (security-context-v1) with a random instance id; `for_window` and `no_focus` name that id. Before Sway 1.10: `[pid=N]` rules, with the pid held by `local-studio-computer hold` until Sway exits; `flatpak run` and `snap run` are refused, and a window that lands off the agent workspace is closed with its app | Under Full Access: per-window buffer via `ext_image_copy_capture_manager_v1` (Sway 1.11+, works even when occluded or on hidden workspaces), falling back to grim; refused under Default |
 | X11 (EWMH window manager) | `_NET_CLIENT_LIST` | none: an agent's window is the one an agent started | started, focus watched 1.2 s and given back when the new app took it | X11 GetImage, clipped to the screen; under Default only when no window is stacked over it |
-| GNOME, KDE (Wayland) | AT-SPI frames only | none | Full Access only: started where the compositor puts it | Per-window buffer via `ext_image_copy_capture_manager_v1` when exposed by the compositor; otherwise not supported |
+| GNOME, KDE (Wayland) | AT-SPI frames only | none | Full Access only: started where the compositor puts it | Not supported (unless a Wayland compositor exposes `ext_image_copy_capture_manager_v1` under Full Access) |
 
 GNOME and KDE on Wayland give another program no window list, no way to place a window off screen or keep it from
-focus, and no window pictures. There the helper reads and acts through AT-SPI only, an app it starts opens wherever the
+focus, and no unprivileged window pictures. There the helper reads and acts through AT-SPI only, an app it starts opens wherever the
 compositor puts it (often in front of the person, so `open` needs Full Access there), and `shot` and `close` answer
 `not_supported`. `windows` says which
 case it is in (`desktop: "atspi-only (GNOME)"`).

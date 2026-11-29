@@ -481,7 +481,7 @@ impl Engine {
         } else {
             Err("this desktop doesn't list its windows, so only what apps expose through accessibility is seen".to_string())
         };
-        let rows: Vec<Value> = [("Apps", apps), ("Windows", windows), ("Screenshots", shot::available(&self.backend))]
+        let rows: Vec<Value> = [("Apps", apps), ("Windows", windows), ("Screenshots", shot::available(&self.backend, self.mode()))]
             .into_iter()
             .map(|(name, r)| json!({"name": name, "ok": r.is_ok(), "text": r.unwrap_or_else(|e| e)}))
             .collect();
@@ -1141,13 +1141,13 @@ impl Engine {
             }
             None => None,
         };
-        // Prefer per-window Wayland buffer capture when the compositor offers it: it copies only the window's own
-        // buffer (never overlapping windows, panels, or notifications) and works on hidden workspaces, so it is safe
-        // under Default access as well as Full Access.
-        let img = match shot::capture_window_buffer(&self.backend, &w.wm) {
+        // Prefer per-window Wayland buffer capture when the compositor offers it: copies only the window's own buffer
+        // (never overlapping windows, panels, or notifications) and works on hidden workspaces. Under Default access,
+        // only exact-handle Hyprland export runs; ext-image-copy-capture is gated to Full Access.
+        let img = match shot::capture_window_buffer(&self.backend, &w.wm, mode) {
             Some(Ok(img)) => img,
             Some(Err(wl_err)) => {
-                if mode != Mode::Full {
+                if mode != Mode::Full || matches!(self.backend, Backend::AtspiOnly(_)) {
                     return Err(not_supported(format!(
                         "can't capture window {}: {wl_err}",
                         w.wm.id

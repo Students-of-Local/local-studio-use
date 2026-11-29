@@ -2,6 +2,7 @@
 //! `ext_image_copy_capture_manager_v1`), X11's own GetImage, or grim on wlroots compositors (Hyprland, Sway) for a
 //! window on screen under Full Access. Saved whole as PNG; the MCP copy is cropped to `zoom` and fitted to 1280 pixels.
 
+use crate::access::Mode;
 use crate::desktop::{x11, Backend, WmWindow};
 use crate::wl::{self, CaptureAttempt};
 use std::io::Cursor;
@@ -15,12 +16,13 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-/// Whether windows can be captured here, in words for the person.
-pub fn available(backend: &Backend) -> Result<String, String> {
+/// Whether windows can be captured here in `mode`, in words for the person.
+pub fn available(backend: &Backend, mode: Mode) -> Result<String, String> {
+    let allow_ext = mode == Mode::Full;
     match backend {
         Backend::X11(_) => Ok("X11 gives pictures of windows on the current desktop".into()),
-        Backend::Hyprland(_) | Backend::Sway(_) => {
-            if let Some(proto) = wl::window_capture_protocol() {
+        Backend::Hyprland(_) => {
+            if let Some(proto) = wl::window_capture_protocol(true, allow_ext) {
                 return Ok(format!(
                     "Wayland {proto} captures each window's own buffer (even on hidden workspaces)"
                 ));
@@ -31,12 +33,29 @@ pub fn available(backend: &Backend) -> Result<String, String> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map(|_| "grim captures windows that are on screen".into())
+                .map(|_| "grim captures windows that are on screen (Full Access only)".into())
+                .map_err(no_grim)
+        }
+        Backend::Sway(_) => {
+            if let Some(proto) = wl::window_capture_protocol(false, allow_ext) {
+                return Ok(format!(
+                    "Wayland {proto} captures each window's own buffer under Full Access"
+                ));
+            }
+            Command::new("grim")
+                .arg("-h")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|_| "grim captures windows that are on screen (Full Access only)".into())
                 .map_err(no_grim)
         }
         Backend::AtspiOnly(d) => {
-            if let Some(proto) = wl::window_capture_protocol() {
-                return Ok(format!("Wayland {proto} captures each window's own buffer"));
+            if let Some(proto) = wl::window_capture_protocol(false, allow_ext) {
+                return Ok(format!(
+                    "Wayland {proto} captures each window's own buffer under Full Access"
+                ));
             }
             Err(portal_only(d))
         }
@@ -44,14 +63,20 @@ pub fn available(backend: &Backend) -> Result<String, String> {
 }
 
 /// Direct per-window Wayland buffer capture (never shows overlapping windows, panels, or notifications, and works on
-/// hidden workspaces). Returns `None` when the backend or compositor does not advertise a window-capture protocol.
-pub fn capture_window_buffer(backend: &Backend, w: &WmWindow) -> Option<Result<Image, String>> {
+/// hidden workspaces). Under Default access, only exact-handle Hyprland export is permitted; `ext_image_copy_capture`
+/// matches toplevels across all workspaces and is therefore restricted to Full Access.
+pub fn capture_window_buffer(
+    backend: &Backend,
+    w: &WmWindow,
+    mode: Mode,
+) -> Option<Result<Image, String>> {
     let hypr_handle = match backend {
         Backend::Hyprland(_) => Some(w.id as u32),
         Backend::Sway(_) | Backend::AtspiOnly(_) => None,
         Backend::X11(_) => return None,
     };
-    match wl::capture_window(hypr_handle, &w.app, &w.title) {
+    let allow_ext = mode == Mode::Full;
+    match wl::capture_window(hypr_handle, allow_ext, &w.app, &w.title) {
         CaptureAttempt::Captured(f) => Some(Ok(Image {
             w: f.w,
             h: f.h,

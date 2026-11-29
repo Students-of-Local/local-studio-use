@@ -10,7 +10,10 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 
 const MANAGER: &str = "wp_security_context_manager_v1";
 const WL_SHM: &str = "wl_shm";
@@ -189,7 +192,12 @@ struct Event {
     body: Vec<u8>,
 }
 
-fn read_event(sock: &mut UnixStream) -> Result<Event, String> {
+fn read_event_by(sock: &mut UnixStream, deadline: Instant) -> Result<Event, String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| "wayland read: timed out".to_string())?;
+    sock.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+        .ok();
     let mut head = [0u8; 8];
     sock.read_exact(&mut head)
         .map_err(|e| format!("wayland read: {e}"))?;
@@ -230,9 +238,10 @@ fn roundtrip(
     sock: &mut UnixStream,
     done: u32,
     globals: &mut Vec<(u32, String, u32)>,
+    deadline: Instant,
 ) -> Result<(), String> {
     loop {
-        let e = read_event(sock)?;
+        let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
@@ -252,17 +261,19 @@ fn roundtrip(
     }
 }
 
-fn connect_and_list(display: &Path) -> Result<(UnixStream, Vec<(u32, String, u32)>), String> {
+fn connect_and_list(
+    display: &Path,
+    deadline: Instant,
+) -> Result<(UnixStream, Vec<(u32, String, u32)>), String> {
     let mut sock =
         UnixStream::connect(display).map_err(|e| format!("{}: {e}", display.display()))?;
-    sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
     // wl_display.get_registry (new id 2), then wl_display.sync (callback 3) to learn every global.
     let mut out = encode(1, 1, &[Arg::U(2)]);
     out.extend(encode(1, 0, &[Arg::U(3)]));
     sock.write_all(&out)
         .map_err(|e| format!("wayland send: {e}"))?;
     let mut globals = Vec::new();
-    roundtrip(&mut sock, 3, &mut globals)?;
+    roundtrip(&mut sock, 3, &mut globals, deadline)?;
     Ok((sock, globals))
 }
 
@@ -279,7 +290,8 @@ fn create_listener(
     close: RawFd,
     instance: &str,
 ) -> Result<(), String> {
-    let (mut sock, mut globals) = connect_and_list(display)?;
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    let (mut sock, mut globals) = connect_and_list(display, deadline)?;
     let Some((name, _)) = find_global(&globals, MANAGER) else {
         return Err(format!("the compositor offers no {MANAGER}"));
     };
@@ -301,7 +313,7 @@ fn create_listener(
     out.extend(encode(1, 0, &[Arg::U(6)]));
     sock.write_all(&out)
         .map_err(|e| format!("wayland send: {e}"))?;
-    roundtrip(&mut sock, 6, &mut globals)
+    roundtrip(&mut sock, 6, &mut globals, deadline)
 }
 
 /// Shared memory buffer backed by an anonymous memfd and mmap, unmapped on Drop.
@@ -374,15 +386,16 @@ pub fn is_supported_shm_format(fmt: u32) -> bool {
 }
 
 fn pick_shm_format(formats: &[u32]) -> Option<u32> {
+    // Prefer opaque formats over premultiplied alpha formats for screenshots.
     for preferred in [
-        WL_SHM_ARGB8888,
         WL_SHM_XRGB8888,
-        DRM_ABGR8888,
         DRM_XBGR8888,
-        DRM_BGRA8888,
         DRM_BGRX8888,
-        DRM_RGBA8888,
         DRM_RGBX8888,
+        WL_SHM_ARGB8888,
+        DRM_ABGR8888,
+        DRM_BGRA8888,
+        DRM_RGBA8888,
     ] {
         if formats.contains(&preferred) {
             return Some(preferred);
@@ -391,7 +404,16 @@ fn pick_shm_format(formats: &[u32]) -> Option<u32> {
     None
 }
 
-/// Converts a wl_shm buffer into tightly packed RGBA8 pixels, flipping vertically when `y_invert` is set.
+#[inline]
+fn unpremul(c: u8, a: u8) -> u8 {
+    if a == 0 || a == 255 {
+        c
+    } else {
+        (((c as u32) * 255 + (a as u32 / 2)) / (a as u32)).min(255) as u8
+    }
+}
+
+/// Converts a wl_shm buffer into tightly packed straight-alpha RGBA8 pixels, flipping vertically when `y_invert` is set.
 pub fn shm_to_rgba(
     src: &[u8],
     width: u32,
@@ -428,10 +450,11 @@ pub fn shm_to_rgba(
         match format {
             WL_SHM_ARGB8888 => {
                 for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
+                    let a = s[3];
+                    d[0] = unpremul(s[2], a);
+                    d[1] = unpremul(s[1], a);
+                    d[2] = unpremul(s[0], a);
+                    d[3] = a;
                 }
             }
             WL_SHM_XRGB8888 => {
@@ -443,7 +466,13 @@ pub fn shm_to_rgba(
                 }
             }
             DRM_ABGR8888 => {
-                dst.copy_from_slice(row);
+                for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    let a = s[3];
+                    d[0] = unpremul(s[0], a);
+                    d[1] = unpremul(s[1], a);
+                    d[2] = unpremul(s[2], a);
+                    d[3] = a;
+                }
             }
             DRM_XBGR8888 => {
                 for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
@@ -455,10 +484,11 @@ pub fn shm_to_rgba(
             }
             DRM_BGRA8888 => {
                 for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    d[0] = s[1];
-                    d[1] = s[2];
-                    d[2] = s[3];
-                    d[3] = s[0];
+                    let a = s[0];
+                    d[0] = unpremul(s[1], a);
+                    d[1] = unpremul(s[2], a);
+                    d[2] = unpremul(s[3], a);
+                    d[3] = a;
                 }
             }
             DRM_BGRX8888 => {
@@ -471,10 +501,11 @@ pub fn shm_to_rgba(
             }
             DRM_RGBA8888 => {
                 for (s, d) in row.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    d[0] = s[3];
-                    d[1] = s[2];
-                    d[2] = s[1];
-                    d[3] = s[0];
+                    let a = s[0];
+                    d[0] = unpremul(s[3], a);
+                    d[1] = unpremul(s[2], a);
+                    d[2] = unpremul(s[1], a);
+                    d[3] = a;
                 }
             }
             DRM_RGBX8888 => {
@@ -491,6 +522,100 @@ pub fn shm_to_rgba(
     Ok(out)
 }
 
+/// Applies `wl_output::transform` (0..=7) to normalize captured RGBA pixels into upright top-to-bottom order.
+pub fn apply_transform(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    transform: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if transform == 0 {
+        return Ok((w, h, rgba));
+    }
+    if transform > 7 {
+        return Err(format!("unsupported wl_output transform {transform}"));
+    }
+    let (sw, sh) = (w as usize, h as usize);
+    let (dw, dh) = match transform {
+        1 | 3 | 5 | 7 => (sh, sw),
+        _ => (sw, sh),
+    };
+    let mut out = vec![0u8; dw * dh * 4];
+    for sy in 0..sh {
+        for sx in 0..sw {
+            // Buffer coordinates -> upright coordinates (inverse of wl_output::transform).
+            let (dx, dy) = match transform {
+                1 => (sy, sw - 1 - sx),          // 90 CCW buffer -> rotate 90 CW
+                2 => (sw - 1 - sx, sh - 1 - sy), // 180
+                3 => (sh - 1 - sy, sx),          // 270 CCW buffer -> rotate 90 CCW
+                4 => (sw - 1 - sx, sy),          // flipped horizontally
+                5 => (sy, sx),                   // flipped + 90
+                6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
+                7 => (sh - 1 - sy, sw - 1 - sx), // flipped + 270
+                _ => unreachable!(),
+            };
+            let si = (sy * sw + sx) * 4;
+            let di = (dy * dw + dx) * 4;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    Ok((dw as u32, dh as u32, out))
+}
+
+/// Validates dimensions/bounds, allocates a memfd `ShmBuf`, and creates the `wl_shm_pool` + `wl_buffer`.
+fn alloc_capture_shm(
+    sock: &mut UnixStream,
+    pool_id: u32,
+    buf_id: u32,
+    w: u32,
+    h: u32,
+    stride: u32,
+    fmt: u32,
+) -> Result<ShmBuf, String> {
+    let min_stride = w
+        .checked_mul(4)
+        .ok_or_else(|| "capture stride overflow".to_string())?;
+    if w == 0 || h == 0 || stride < min_stride {
+        return Err(format!(
+            "invalid capture dimensions {w}x{h} stride {stride}"
+        ));
+    }
+    let iw = i32::try_from(w).map_err(|_| "capture width exceeds i32".to_string())?;
+    let ih = i32::try_from(h).map_err(|_| "capture height exceeds i32".to_string())?;
+    let ist = i32::try_from(stride).map_err(|_| "capture stride exceeds i32".to_string())?;
+    let size = (stride as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| "capture buffer overflow".to_string())?;
+    if size > MAX_CAPTURE_BYTES {
+        return Err(format!(
+            "capture buffer too large ({size} > {MAX_CAPTURE_BYTES} bytes)"
+        ));
+    }
+    let isize = i32::try_from(size).map_err(|_| "capture buffer size exceeds i32".to_string())?;
+    let shm = ShmBuf::new(size)?;
+    // wl_shm.create_pool(id=pool_id, fd, size)
+    send_fds(
+        sock,
+        &encode(4, 0, &[Arg::U(pool_id), Arg::I(isize)]),
+        &[shm.fd.as_raw_fd()],
+    )?;
+    // wl_shm_pool.create_buffer(id=buf_id, offset=0, w, h, stride, format)
+    sock.write_all(&encode(
+        pool_id,
+        0,
+        &[
+            Arg::U(buf_id),
+            Arg::I(0),
+            Arg::I(iw),
+            Arg::I(ih),
+            Arg::I(ist),
+            Arg::U(fmt),
+        ],
+    ))
+    .map_err(|e| format!("wayland send: {e}"))?;
+    Ok(shm)
+}
+
 #[derive(Clone, Debug, Default)]
 struct ForeignToplevel {
     id: u32,
@@ -499,18 +624,21 @@ struct ForeignToplevel {
     closed: bool,
 }
 
-/// Finds the unique Wayland foreign toplevel matching `app` and `title`. Refuses when ambiguous so Default access
-/// never captures another window by mistake.
+/// Finds the unique Wayland foreign toplevel matching both `app` (case-insensitive) and exact `title`.
+/// Never falls back to title-only matching across different apps, and refuses ambiguous matches.
 fn match_toplevel(handles: &[ForeignToplevel], app: &str, title: &str) -> Result<u32, String> {
     let live: Vec<&ForeignToplevel> = handles.iter().filter(|h| !h.closed).collect();
     if live.is_empty() {
         return Err("compositor reported no mapped Wayland toplevels".into());
     }
     let app_l = app.to_lowercase();
-    let mut exact: Vec<&ForeignToplevel> = live
+    if app_l.is_empty() {
+        return Err("window has no app_id for Wayland toplevel matching".into());
+    }
+    let exact: Vec<&ForeignToplevel> = live
         .iter()
         .copied()
-        .filter(|h| !app_l.is_empty() && h.app_id.to_lowercase() == app_l && h.title == title)
+        .filter(|h| h.app_id.to_lowercase() == app_l && h.title == title)
         .collect();
     if exact.len() == 1 {
         return Ok(exact[0].id);
@@ -520,32 +648,23 @@ fn match_toplevel(handles: &[ForeignToplevel], app: &str, title: &str) -> Result
             "more than one Wayland toplevel matches {app} ({title}); cannot identify the window uniquely"
         ));
     }
-    // Fallback when one side's app_id differs (e.g., Flatpak or desktop class): exact title match if unique.
-    if !title.is_empty() {
-        exact = live.iter().copied().filter(|h| h.title == title).collect();
-        if exact.len() == 1 {
-            return Ok(exact[0].id);
-        }
-        if exact.len() > 1 {
-            return Err(format!(
-                "more than one Wayland toplevel has title {title}; cannot identify the window uniquely"
-            ));
-        }
-    }
     Err(format!(
         "window ({app} / {title}) was not found in the compositor's toplevel list"
     ))
 }
 
-/// Checks whether the running Wayland compositor exposes a per-window buffer capture protocol.
-pub fn window_capture_protocol() -> Option<&'static str> {
+/// Checks whether the running Wayland compositor exposes a per-window buffer capture protocol permitted for this
+/// backend and access mode.
+pub fn window_capture_protocol(allow_hyprland: bool, allow_ext: bool) -> Option<&'static str> {
     let display = display_socket()?;
-    let (_, globals) = connect_and_list(&display).ok()?;
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    let (_, globals) = connect_and_list(&display, deadline).ok()?;
     find_global(&globals, WL_SHM)?;
-    if find_global(&globals, HYPR_EXPORT_MGR).is_some() {
+    if allow_hyprland && find_global(&globals, HYPR_EXPORT_MGR).is_some() {
         return Some(HYPR_EXPORT_MGR);
     }
-    if find_global(&globals, EXT_COPY_CAPTURE_MGR).is_some()
+    if allow_ext
+        && find_global(&globals, EXT_COPY_CAPTURE_MGR).is_some()
         && find_global(&globals, EXT_TOPLEVEL_SOURCE_MGR).is_some()
         && find_global(&globals, EXT_TOPLEVEL_LIST).is_some()
     {
@@ -555,63 +674,60 @@ pub fn window_capture_protocol() -> Option<&'static str> {
 }
 
 /// Captures a single window's buffer directly from the Wayland compositor.
-/// Pass `hypr_handle = Some(w.id as u32)` on Hyprland so capture targets the exact window handle.
-pub fn capture_window(hypr_handle: Option<u32>, app: &str, title: &str) -> CaptureAttempt {
+/// - `hypr_handle = Some(w.id as u32)` enables exact-handle `hyprland_toplevel_export_manager_v1` (safe in Default).
+/// - `allow_ext = true` enables `ext_image_copy_capture_manager_v1` (Full Access only).
+pub fn capture_window(
+    hypr_handle: Option<u32>,
+    allow_ext: bool,
+    app: &str,
+    title: &str,
+) -> CaptureAttempt {
     let Some(display) = display_socket() else {
         return CaptureAttempt::Unsupported;
     };
-    capture_window_on(&display, hypr_handle, app, title)
+    capture_window_on(&display, hypr_handle, allow_ext, app, title)
 }
 
 fn capture_window_on(
     display: &Path,
     hypr_handle: Option<u32>,
+    allow_ext: bool,
     app: &str,
     title: &str,
 ) -> CaptureAttempt {
-    let (mut sock, globals) = match connect_and_list(display) {
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
+    let (mut sock, globals) = match connect_and_list(display, deadline) {
         Ok(v) => v,
-        Err(_) => return CaptureAttempt::Unsupported,
+        Err(e) => return CaptureAttempt::Failed(e),
     };
     let Some((shm_name, _)) = find_global(&globals, WL_SHM) else {
         return CaptureAttempt::Unsupported;
     };
 
-    // 1. Prefer Hyprland's exact window handle export when on Hyprland: unambiguous even with duplicate titles.
-    let mut hypr_err: Option<String> = None;
+    // 1. Hyprland exact window handle export: unambiguous and Default-safe. Never falls through to capture_ext.
     if let (Some(handle), Some((mgr_name, mgr_ver))) =
         (hypr_handle, find_global(&globals, HYPR_EXPORT_MGR))
     {
-        match capture_hyprland(&mut sock, shm_name, mgr_name, mgr_ver, handle) {
-            Ok(frame) => return CaptureAttempt::Captured(frame),
-            Err(e) => hypr_err = Some(e),
-        }
-    }
-
-    // 2. Standard ext-image-copy-capture-v1 + ext-foreign-toplevel-list-v1 (Sway 1.11+, Hyprland, KDE 6.2+, GNOME 47+).
-    if let (Some((list_name, _)), Some((src_name, _)), Some((cap_name, _))) = (
-        find_global(&globals, EXT_TOPLEVEL_LIST),
-        find_global(&globals, EXT_TOPLEVEL_SOURCE_MGR),
-        find_global(&globals, EXT_COPY_CAPTURE_MGR),
-    ) {
-        let mut sock = if hypr_err.is_some() {
-            match connect_and_list(display) {
-                Ok((s, _)) => s,
-                Err(e) => return CaptureAttempt::Failed(e),
-            }
-        } else {
-            sock
-        };
-        return match capture_ext(
-            &mut sock, shm_name, list_name, src_name, cap_name, app, title,
-        ) {
+        return match capture_hyprland(&mut sock, shm_name, mgr_name, mgr_ver, handle, deadline) {
             Ok(frame) => CaptureAttempt::Captured(frame),
             Err(e) => CaptureAttempt::Failed(e),
         };
     }
 
-    if let Some(e) = hypr_err {
-        return CaptureAttempt::Failed(e);
+    // 2. Standard ext-image-copy-capture-v1 + ext-foreign-toplevel-list-v1 (Full Access only; Sway 1.11+, etc.).
+    if allow_ext {
+        if let (Some((list_name, _)), Some((src_name, _)), Some((cap_name, _))) = (
+            find_global(&globals, EXT_TOPLEVEL_LIST),
+            find_global(&globals, EXT_TOPLEVEL_SOURCE_MGR),
+            find_global(&globals, EXT_COPY_CAPTURE_MGR),
+        ) {
+            return match capture_ext(
+                &mut sock, shm_name, list_name, src_name, cap_name, app, title, deadline,
+            ) {
+                Ok(frame) => CaptureAttempt::Captured(frame),
+                Err(e) => CaptureAttempt::Failed(e),
+            };
+        }
     }
 
     CaptureAttempt::Unsupported
@@ -623,6 +739,7 @@ fn capture_hyprland(
     mgr_name: u32,
     mgr_ver: u32,
     handle: u32,
+    deadline: Instant,
 ) -> Result<CapturedFrame, String> {
     let bind_ver = mgr_ver.clamp(1, 2);
     let mut out = encode(
@@ -645,10 +762,10 @@ fn capture_hyprland(
     sock.write_all(&out)
         .map_err(|e| format!("wayland send: {e}"))?;
 
-    let mut chosen: Option<(u32, u32, u32, u32)> = None;
+    let mut offered: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut y_invert = false;
     loop {
-        let e = read_event(sock)?;
+        let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
@@ -663,8 +780,8 @@ fn capture_hyprland(
                     u32_at(&e.body, 8),
                     u32_at(&e.body, 12),
                 ) {
-                    if is_supported_shm_format(fmt) && chosen.is_none() {
-                        chosen = Some((fmt, w, h, st));
+                    if is_supported_shm_format(fmt) {
+                        offered.push((fmt, w, h, st));
                     }
                     if bind_ver < 2 {
                         break;
@@ -683,38 +800,21 @@ fn capture_hyprland(
         }
     }
 
-    let (fmt, w, h, stride) = chosen
+    let fmts: Vec<u32> = offered.iter().map(|&(f, _, _, _)| f).collect();
+    let best_fmt = pick_shm_format(&fmts)
         .ok_or_else(|| "hyprland_toplevel_export offered no supported shm format".to_string())?;
-    let size = (stride as usize)
-        .checked_mul(h as usize)
-        .ok_or_else(|| "capture buffer overflow".to_string())?;
-    let shm = ShmBuf::new(size)?;
-    // wl_shm.create_pool(id=7, fd, size)
-    send_fds(
-        sock,
-        &encode(4, 0, &[Arg::U(7), Arg::I(size as i32)]),
-        &[shm.fd.as_raw_fd()],
-    )?;
-    // wl_shm_pool.create_buffer(id=8, offset=0, w, h, stride, format)
-    let mut out = encode(
-        7,
-        0,
-        &[
-            Arg::U(8),
-            Arg::I(0),
-            Arg::I(w as i32),
-            Arg::I(h as i32),
-            Arg::I(stride as i32),
-            Arg::U(fmt),
-        ],
-    );
+    let (fmt, w, h, stride) = offered
+        .into_iter()
+        .find(|&(f, _, _, _)| f == best_fmt)
+        .unwrap();
+
+    let shm = alloc_capture_shm(sock, 7, 8, w, h, stride, fmt)?;
     // frame.copy(buffer=8, ignore_damage=1)
-    out.extend(encode(6, 0, &[Arg::U(8), Arg::I(1)]));
-    sock.write_all(&out)
+    sock.write_all(&encode(6, 0, &[Arg::U(8), Arg::I(1)]))
         .map_err(|e| format!("wayland send: {e}"))?;
 
     loop {
-        let e = read_event(sock)?;
+        let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
@@ -741,6 +841,7 @@ fn capture_hyprland(
     Ok(CapturedFrame { w, h, rgba })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_ext(
     sock: &mut UnixStream,
     shm_name: u32,
@@ -749,6 +850,7 @@ fn capture_ext(
     cap_name: u32,
     app: &str,
     title: &str,
+    deadline: Instant,
 ) -> Result<CapturedFrame, String> {
     let mut out = encode(
         2,
@@ -792,7 +894,7 @@ fn capture_ext(
 
     let mut handles: HashMap<u32, ForeignToplevel> = HashMap::new();
     loop {
-        let e = read_event(sock)?;
+        let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
@@ -835,8 +937,9 @@ fn capture_ext(
     let list: Vec<ForeignToplevel> = handles.into_values().collect();
     let handle_id = match_toplevel(&list, app, title)?;
 
-    // create_source(id=9, handle_id), then create_session(id=10, source=9, options=0)
-    let mut out = encode(6, 0, &[Arg::U(9), Arg::U(handle_id)]);
+    // Stop further toplevel list events (opcode 0), then create_source(9, handle_id) and create_session(10, 9, 0).
+    let mut out = encode(5, 0, &[]);
+    out.extend(encode(6, 0, &[Arg::U(9), Arg::U(handle_id)]));
     out.extend(encode(7, 0, &[Arg::U(10), Arg::U(9), Arg::U(0)]));
     sock.write_all(&out)
         .map_err(|e| format!("wayland send: {e}"))?;
@@ -844,7 +947,7 @@ fn capture_ext(
     let mut dims: Option<(u32, u32)> = None;
     let mut formats: Vec<u32> = Vec::new();
     loop {
-        let e = read_event(sock)?;
+        let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
@@ -867,83 +970,151 @@ fn capture_ext(
         }
     }
 
-    let (w, h) = dims.ok_or_else(|| "capture session sent no buffer_size".to_string())?;
-    let fmt = pick_shm_format(&formats)
-        .ok_or_else(|| "capture session offered no supported shm format".to_string())?;
-    let stride = w
-        .checked_mul(4)
-        .ok_or_else(|| "capture stride overflow".to_string())?;
-    let size = (stride as usize)
-        .checked_mul(h as usize)
-        .ok_or_else(|| "capture buffer overflow".to_string())?;
-    let shm = ShmBuf::new(size)?;
+    // Attempt capture; retry once with updated constraints if frame.failed reports reason == 2 (buffer_constraints).
+    let mut next_id = 11u32;
+    let mut pending_dims: Option<(u32, u32)> = None;
+    let mut pending_formats: Vec<u32> = Vec::new();
+    for attempt in 0..2 {
+        let (w, h) = dims.ok_or_else(|| "capture session sent no buffer_size".to_string())?;
+        let fmt = pick_shm_format(&formats)
+            .ok_or_else(|| "capture session offered no supported shm format".to_string())?;
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| "capture stride overflow".to_string())?;
+        let pool_id = next_id;
+        let buf_id = next_id + 1;
+        let frame_id = next_id + 2;
+        next_id += 3;
 
-    // wl_shm.create_pool(id=11, fd, size)
-    send_fds(
-        sock,
-        &encode(4, 0, &[Arg::U(11), Arg::I(size as i32)]),
-        &[shm.fd.as_raw_fd()],
-    )?;
-    // create_buffer(12), create_frame(13), attach_buffer(12), damage_buffer(0,0,w,h), capture()
-    let mut out = encode(
-        11,
-        0,
-        &[
-            Arg::U(12),
-            Arg::I(0),
-            Arg::I(w as i32),
-            Arg::I(h as i32),
-            Arg::I(stride as i32),
-            Arg::U(fmt),
-        ],
-    );
-    out.extend(encode(10, 0, &[Arg::U(13)]));
-    out.extend(encode(13, 1, &[Arg::U(12)]));
-    out.extend(encode(
-        13,
-        2,
-        &[Arg::I(0), Arg::I(0), Arg::I(w as i32), Arg::I(h as i32)],
-    ));
-    out.extend(encode(13, 3, &[]));
-    sock.write_all(&out)
-        .map_err(|e| format!("wayland send: {e}"))?;
+        let shm = alloc_capture_shm(sock, pool_id, buf_id, w, h, stride, fmt)?;
+        let iw = i32::try_from(w).map_err(|_| "capture width exceeds i32".to_string())?;
+        let ih = i32::try_from(h).map_err(|_| "capture height exceeds i32".to_string())?;
+        // create_frame(frame_id), attach_buffer(buf_id), damage_buffer(0,0,w,h), capture()
+        let mut out = encode(10, 0, &[Arg::U(frame_id)]);
+        out.extend(encode(frame_id, 1, &[Arg::U(buf_id)]));
+        out.extend(encode(
+            frame_id,
+            2,
+            &[Arg::I(0), Arg::I(0), Arg::I(iw), Arg::I(ih)],
+        ));
+        out.extend(encode(frame_id, 3, &[]));
+        sock.write_all(&out)
+            .map_err(|e| format!("wayland send: {e}"))?;
 
-    loop {
-        let e = read_event(sock)?;
-        match (e.obj, e.op) {
-            (1, 0) => {
-                let code = u32_at(&e.body, 4).unwrap_or(0);
-                let text = str_at(&e.body, 8).map(|(s, _)| s).unwrap_or_default();
-                return Err(format!("compositor error {code}: {text}"));
+        let mut transform = 0u32;
+        let mut retry_constraints = false;
+        loop {
+            let e = read_event_by(sock, deadline)?;
+            match (e.obj, e.op) {
+                (1, 0) => {
+                    let code = u32_at(&e.body, 4).unwrap_or(0);
+                    let text = str_at(&e.body, 8).map(|(s, _)| s).unwrap_or_default();
+                    return Err(format!("compositor error {code}: {text}"));
+                }
+                (10, 0) => {
+                    if let (Some(nw), Some(nh)) = (u32_at(&e.body, 0), u32_at(&e.body, 4)) {
+                        pending_dims = Some((nw, nh));
+                    }
+                }
+                (10, 1) => {
+                    if let Some(nf) = u32_at(&e.body, 0) {
+                        pending_formats.push(nf);
+                    }
+                }
+                (10, 4) => {
+                    if let Some(d) = pending_dims.take() {
+                        dims = Some(d);
+                    }
+                    if !pending_formats.is_empty() {
+                        formats = std::mem::take(&mut pending_formats);
+                    }
+                }
+                (o, 0) if o == frame_id => {
+                    // ext_image_copy_capture_frame_v1::transform(transform)
+                    if let Some(t) = u32_at(&e.body, 0) {
+                        transform = t;
+                    }
+                }
+                (o, 3) if o == frame_id => break, // ready
+                (o, 4) if o == frame_id => {
+                    let reason = u32_at(&e.body, 0).unwrap_or(0);
+                    if reason == 2 && attempt == 0 {
+                        // buffer_constraints: destroy old frame/buffer/pool and retry with updated session constraints.
+                        let mut cleanup = encode(frame_id, 0, &[]);
+                        cleanup.extend(encode(buf_id, 0, &[]));
+                        cleanup.extend(encode(pool_id, 1, &[]));
+                        let _ = sock.write_all(&cleanup);
+                        if let Some(d) = pending_dims.take() {
+                            dims = Some(d);
+                        }
+                        if !pending_formats.is_empty() {
+                            formats = std::mem::take(&mut pending_formats);
+                        }
+                        retry_constraints = true;
+                        break;
+                    }
+                    return Err(format!(
+                        "ext_image_copy_capture frame failed (reason {reason})"
+                    ));
+                }
+                (10, 5) => return Err("ext_image_copy_capture session stopped".into()),
+                _ => {}
             }
-            (13, 3) => break, // ready
-            (13, 4) => {
-                let reason = u32_at(&e.body, 0).unwrap_or(0);
-                return Err(format!(
-                    "ext_image_copy_capture frame failed (reason {reason})"
-                ));
-            }
-            (10, 5) => return Err("ext_image_copy_capture session stopped".into()),
-            _ => {}
         }
+        if retry_constraints {
+            continue;
+        }
+
+        let rgba = shm_to_rgba(shm.as_slice(), w, h, stride, fmt, false)?;
+        let (out_w, out_h, out_rgba) = apply_transform(rgba, w, h, transform)?;
+        let mut bye = encode(frame_id, 0, &[]);
+        bye.extend(encode(buf_id, 0, &[]));
+        bye.extend(encode(pool_id, 1, &[]));
+        bye.extend(encode(10, 1, &[]));
+        bye.extend(encode(9, 0, &[]));
+        bye.extend(encode(7, 2, &[]));
+        bye.extend(encode(6, 1, &[]));
+        bye.extend(encode(5, 1, &[]));
+        let _ = sock.write_all(&bye);
+        return Ok(CapturedFrame {
+            w: out_w,
+            h: out_h,
+            rgba: out_rgba,
+        });
     }
 
-    let rgba = shm_to_rgba(shm.as_slice(), w, h, stride, fmt, false)?;
-    let mut bye = encode(13, 0, &[]);
-    bye.extend(encode(12, 0, &[]));
-    bye.extend(encode(11, 1, &[]));
-    bye.extend(encode(10, 1, &[]));
-    bye.extend(encode(9, 0, &[]));
-    bye.extend(encode(7, 2, &[]));
-    bye.extend(encode(6, 1, &[]));
-    bye.extend(encode(5, 1, &[]));
-    let _ = sock.write_all(&bye);
-    Ok(CapturedFrame { w, h, rgba })
+    Err("ext_image_copy_capture exceeded retry limit".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempSock {
+        path: PathBuf,
+    }
+
+    impl TempSock {
+        fn bind(tag: &str) -> (Self, UnixListener) {
+            let path = PathBuf::from(format!(
+                "/tmp/ls-wl-{tag}-{}-{}.sock",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_file(&path);
+            let listener = UnixListener::bind(&path).unwrap();
+            (Self { path }, listener)
+        }
+    }
+
+    impl Drop for TempSock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 
     #[test]
     fn messages_follow_the_wire_format() {
@@ -967,34 +1138,50 @@ mod tests {
     }
 
     #[test]
-    fn shm_to_rgba_converts_formats_stride_and_y_invert() {
+    fn shm_to_rgba_converts_formats_stride_unpremul_and_y_invert() {
         // 2x2 image with stride 12 (4 padding bytes per row).
-        // Row 0: pixel(0,0) B=10 G=20 R=30 A=40, pixel(1,0) B=1 G=2 R=3 A=4
-        // Row 1: pixel(0,1) B=50 G=60 R=70 A=80, pixel(1,1) B=5 G=6 R=7 A=8
+        // Row 0: pixel(0,0) opaque B=10 G=20 R=30 A=255, pixel(1,0) 50% premul B=50 G=64 R=100 A=128
+        // Row 1: pixel(0,1) B=50 G=60 R=70 A=255, pixel(1,1) B=0 G=0 R=0 A=0
         let src = vec![
-            10, 20, 30, 40, 1, 2, 3, 4, 99, 99, 99, 99, // row 0 + pad
-            50, 60, 70, 80, 5, 6, 7, 8, 88, 88, 88, 88, // row 1 + pad
+            10, 20, 30, 255, 50, 64, 100, 128, 99, 99, 99, 99, // row 0 + pad
+            50, 60, 70, 255, 0, 0, 0, 0, 88, 88, 88, 88, // row 1 + pad
         ];
         let argb = shm_to_rgba(&src, 2, 2, 12, WL_SHM_ARGB8888, false).unwrap();
         assert_eq!(
             argb,
-            vec![30, 20, 10, 40, 3, 2, 1, 4, 70, 60, 50, 80, 7, 6, 5, 8]
+            vec![30, 20, 10, 255, 199, 128, 100, 128, 70, 60, 50, 255, 0, 0, 0, 0]
         );
         let xrgb_flip = shm_to_rgba(&src, 2, 2, 12, WL_SHM_XRGB8888, true).unwrap();
         assert_eq!(
             xrgb_flip,
-            vec![70, 60, 50, 255, 7, 6, 5, 255, 30, 20, 10, 255, 3, 2, 1, 255]
+            vec![70, 60, 50, 255, 0, 0, 0, 255, 30, 20, 10, 255, 100, 64, 50, 255]
         );
-        let abgr = shm_to_rgba(&src, 2, 2, 12, DRM_ABGR8888, false).unwrap();
         assert_eq!(
-            abgr,
-            vec![10, 20, 30, 40, 1, 2, 3, 4, 50, 60, 70, 80, 5, 6, 7, 8]
+            pick_shm_format(&[WL_SHM_ARGB8888, WL_SHM_XRGB8888]),
+            Some(WL_SHM_XRGB8888),
+            "prefers opaque format over alpha format"
         );
         assert!(shm_to_rgba(&src, 2, 2, 12, 0xdead_beef, false).is_err());
     }
 
     #[test]
-    fn match_toplevel_requires_unique_match_and_skips_closed() {
+    fn apply_transform_handles_flipped_180_and_rotations() {
+        // 2x1: left=red, right=blue
+        let row = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        // transform 1 (90 CCW buffer -> 1x2 upright: top=blue, bottom=red)
+        let (w, h, r90) = apply_transform(row.clone(), 2, 1, 1).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(r90, vec![0, 0, 255, 255, 255, 0, 0, 255]);
+        // 1x2: top=red, bottom=blue; transform 6 (flipped_180 = vertical flip) -> top=blue, bottom=red
+        let col = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        let (w, h, flip) = apply_transform(col, 1, 2, 6).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(flip, vec![0, 0, 255, 255, 255, 0, 0, 255]);
+        assert!(apply_transform(row, 2, 1, 99).is_err());
+    }
+
+    #[test]
+    fn match_toplevel_requires_app_and_title_and_refuses_cross_app_fallback() {
         let handles = vec![
             ForeignToplevel {
                 id: 100,
@@ -1010,8 +1197,8 @@ mod tests {
             },
             ForeignToplevel {
                 id: 102,
-                app_id: "other".into(),
-                title: "Person Window".into(),
+                app_id: "org.gnome.Settings".into(),
+                title: "Settings".into(),
                 closed: false,
             },
         ];
@@ -1019,6 +1206,8 @@ mod tests {
             match_toplevel(&handles, "hands-fixture", "Hands Fixture").unwrap(),
             101
         );
+        // Never match another app's window by title alone even when the title is unique.
+        assert!(match_toplevel(&handles, "foo", "Settings").is_err());
         // Duplicate live windows with identical app_id and title must be refused, never guessed.
         let dup = vec![
             ForeignToplevel {
@@ -1089,26 +1278,11 @@ mod tests {
         )
     }
 
-    fn temp_sock(tag: &str) -> (PathBuf, UnixListener) {
-        let p = PathBuf::from(format!(
-            "/tmp/ls-wl-{tag}-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&p);
-        let l = UnixListener::bind(&p).unwrap();
-        (p, l)
-    }
-
     #[test]
     fn hyprland_toplevel_export_round_trips_pixels_over_memfd() {
-        let (path, listener) = temp_sock("hypr");
+        let (sock_guard, listener) = TempSock::bind("hypr");
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            // get_registry(2) + sync(3)
             let (e1, _) = recv_with_fds(&s);
             assert_eq!((e1.obj, e1.op), (1, 1));
             let (e2, _) = recv_with_fds(&s);
@@ -1122,13 +1296,11 @@ mod tests {
             reply.extend(encode(3, 0, &[Arg::U(0)]));
             s.write_all(&reply).unwrap();
 
-            // bind shm(4), bind mgr(5), capture_toplevel(frame=6, cursor=0, handle=0x1234)
             let _ = recv_with_fds(&s);
             let _ = recv_with_fds(&s);
             let (cap, _) = recv_with_fds(&s);
             assert_eq!((cap.obj, cap.op), (5, 0));
             assert_eq!(u32_at(&cap.body, 8), Some(0x1234));
-            // Send buffer(ARGB8888, 2x1, stride 8), flags(y_invert=0), buffer_done
             let mut reply = encode(
                 6,
                 0,
@@ -1138,25 +1310,20 @@ mod tests {
             reply.extend(encode(6, 6, &[]));
             s.write_all(&reply).unwrap();
 
-            // wl_shm.create_pool(7, size=8) with memfd
             let (pool, fds) = recv_with_fds(&s);
             assert_eq!((pool.obj, pool.op), (4, 0));
             assert_eq!(fds.len(), 1);
-            // create_buffer(8) + frame.copy(8, ignore_damage=1)
             let _ = recv_with_fds(&s);
             let (copy, _) = recv_with_fds(&s);
             assert_eq!((copy.obj, copy.op), (6, 0));
-            // Write BGRA pixels into the client's memfd: pixel0=(B=10,G=20,R=30,A=255), pixel1=(B=40,G=50,R=60,A=255)
             let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
             f.write_all(&[10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
-            // frame.ready
             s.write_all(&encode(6, 3, &[Arg::U(0), Arg::U(0), Arg::U(0)]))
                 .unwrap();
         });
 
-        let res = capture_window_on(&path, Some(0x1234), "app", "title");
+        let res = capture_window_on(&sock_guard.path, Some(0x1234), false, "app", "title");
         server.join().unwrap();
-        let _ = std::fs::remove_file(&path);
         match res {
             CaptureAttempt::Captured(f) => {
                 assert_eq!((f.w, f.h), (2, 1));
@@ -1167,8 +1334,76 @@ mod tests {
     }
 
     #[test]
-    fn ext_image_copy_capture_round_trips_pixels_over_memfd() {
-        let (path, listener) = temp_sock("ext");
+    fn hyprland_failure_never_falls_back_to_ext_and_default_disallows_ext() {
+        let (sock_guard, listener) = TempSock::bind("hypr-nofallback");
+        let server = std::thread::spawn(move || {
+            // Connection 1: Hyprland + ext both advertised, Hyprland fails -> must NOT fall back to ext.
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = recv_with_fds(&s);
+            let _ = recv_with_fds(&s);
+            let mut reply = encode(2, 0, &[Arg::U(1), Arg::S(WL_SHM), Arg::U(1)]);
+            reply.extend(encode(
+                2,
+                0,
+                &[Arg::U(2), Arg::S(HYPR_EXPORT_MGR), Arg::U(2)],
+            ));
+            reply.extend(encode(
+                2,
+                0,
+                &[Arg::U(3), Arg::S(EXT_TOPLEVEL_LIST), Arg::U(1)],
+            ));
+            reply.extend(encode(
+                2,
+                0,
+                &[Arg::U(4), Arg::S(EXT_TOPLEVEL_SOURCE_MGR), Arg::U(1)],
+            ));
+            reply.extend(encode(
+                2,
+                0,
+                &[Arg::U(5), Arg::S(EXT_COPY_CAPTURE_MGR), Arg::U(1)],
+            ));
+            reply.extend(encode(3, 0, &[Arg::U(0)]));
+            s.write_all(&reply).unwrap();
+            for _ in 0..3 {
+                let _ = recv_with_fds(&s);
+            }
+            // Hyprland frame failed (opcode 4).
+            s.write_all(&encode(6, 4, &[])).unwrap();
+
+            // Connection 2: Sway/ext-only compositor with allow_ext = false (Default mode) -> Unsupported.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = recv_with_fds(&s2);
+            let _ = recv_with_fds(&s2);
+            let mut reply2 = encode(2, 0, &[Arg::U(1), Arg::S(WL_SHM), Arg::U(1)]);
+            reply2.extend(encode(
+                2,
+                0,
+                &[Arg::U(3), Arg::S(EXT_TOPLEVEL_LIST), Arg::U(1)],
+            ));
+            reply2.extend(encode(
+                2,
+                0,
+                &[Arg::U(4), Arg::S(EXT_TOPLEVEL_SOURCE_MGR), Arg::U(1)],
+            ));
+            reply2.extend(encode(
+                2,
+                0,
+                &[Arg::U(5), Arg::S(EXT_COPY_CAPTURE_MGR), Arg::U(1)],
+            ));
+            reply2.extend(encode(3, 0, &[Arg::U(0)]));
+            s2.write_all(&reply2).unwrap();
+        });
+
+        let r1 = capture_window_on(&sock_guard.path, Some(0x9999), true, "firefox", "New Tab");
+        assert!(matches!(r1, CaptureAttempt::Failed(_)));
+        let r2 = capture_window_on(&sock_guard.path, None, false, "firefox", "New Tab");
+        assert!(matches!(r2, CaptureAttempt::Unsupported));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ext_image_copy_capture_handles_transform_and_buffer_constraints_retry() {
+        let (sock_guard, listener) = TempSock::bind("ext");
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let _ = recv_with_fds(&s); // get_registry
@@ -1192,11 +1427,9 @@ mod tests {
             reply.extend(encode(3, 0, &[Arg::U(0)]));
             s.write_all(&reply).unwrap();
 
-            // 4 binds + sync(8)
             for _ in 0..5 {
                 let _ = recv_with_fds(&s);
             }
-            // Announce toplevel handle 0xff000001 with title and app_id, then callback 8 done.
             let hid = 0xff00_0001u32;
             let mut reply = encode(5, 0, &[Arg::U(hid)]);
             reply.extend(encode(hid, 2, &[Arg::S("Hands Fixture")]));
@@ -1205,41 +1438,67 @@ mod tests {
             reply.extend(encode(8, 0, &[Arg::U(0)]));
             s.write_all(&reply).unwrap();
 
-            // create_source(9, hid) + create_session(10, 9, 0)
+            // list.stop(5, 0), create_source(9, hid), create_session(10, 9, 0)
+            let (stop, _) = recv_with_fds(&s);
+            assert_eq!((stop.obj, stop.op), (5, 0));
             let (src, _) = recv_with_fds(&s);
             assert_eq!((src.obj, src.op), (6, 0));
             assert_eq!(u32_at(&src.body, 4), Some(hid));
             let (sess, _) = recv_with_fds(&s);
             assert_eq!((sess.obj, sess.op), (7, 0));
 
-            // buffer_size(1, 2) + shm_format(XRGB8888) + done
-            let mut reply = encode(10, 0, &[Arg::U(1), Arg::U(2)]);
+            // Initial constraints: 1x1 XRGB8888
+            let mut reply = encode(10, 0, &[Arg::U(1), Arg::U(1)]);
             reply.extend(encode(10, 1, &[Arg::U(WL_SHM_XRGB8888)]));
             reply.extend(encode(10, 4, &[]));
             s.write_all(&reply).unwrap();
 
-            // wl_shm.create_pool(11, 8) with memfd
-            let (_, fds) = recv_with_fds(&s);
-            assert_eq!(fds.len(), 1);
-            // create_buffer(12), create_frame(13), attach_buffer(12), damage_buffer, capture
+            // First attempt: pool(11), buf(12), frame(13), attach, damage, capture
+            let (_, _fds1) = recv_with_fds(&s);
             for _ in 0..5 {
                 let _ = recv_with_fds(&s);
             }
-            let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
+            // Simulate resize: send new constraints (1x2) + done + frame.failed(reason = 2 buffer_constraints)
+            let mut resize = encode(10, 0, &[Arg::U(1), Arg::U(2)]);
+            resize.extend(encode(10, 1, &[Arg::U(WL_SHM_XRGB8888)]));
+            resize.extend(encode(10, 4, &[]));
+            resize.extend(encode(13, 4, &[Arg::U(2)]));
+            s.write_all(&resize).unwrap();
+
+            // Client destroys old frame(13), buf(12), pool(11) then allocates pool(14), buf(15), frame(16)
+            for _ in 0..3 {
+                let _ = recv_with_fds(&s);
+            }
+            let (pool2, fds2) = recv_with_fds(&s);
+            assert_eq!((pool2.obj, pool2.op), (4, 0));
+            assert_eq!(fds2.len(), 1);
+            for _ in 0..5 {
+                let _ = recv_with_fds(&s);
+            }
+            // Write 2 rows (row 0 = B=1,G=2,R=3; row 1 = B=4,G=5,R=6) and send transform(6 = flipped_180) + ready
+            let mut f = std::fs::File::from(fds2.into_iter().next().unwrap());
             f.write_all(&[1, 2, 3, 0, 4, 5, 6, 0]).unwrap();
-            // frame.ready
-            s.write_all(&encode(13, 3, &[])).unwrap();
+            let mut ok = encode(16, 0, &[Arg::U(6)]);
+            ok.extend(encode(16, 3, &[]));
+            s.write_all(&ok).unwrap();
         });
 
-        let res = capture_window_on(&path, None, "hands-fixture", "Hands Fixture");
+        let res = capture_window_on(
+            &sock_guard.path,
+            None,
+            true,
+            "hands-fixture",
+            "Hands Fixture",
+        );
         server.join().unwrap();
-        let _ = std::fs::remove_file(&path);
         match res {
             CaptureAttempt::Captured(f) => {
                 assert_eq!((f.w, f.h), (1, 2));
-                assert_eq!(f.rgba, vec![3, 2, 1, 255, 6, 5, 4, 255]);
+                // flipped_180 reverses rows: row 1 becomes top (R=6,G=5,B=4), row 0 becomes bottom (R=3,G=2,B=1)
+                assert_eq!(f.rgba, vec![6, 5, 4, 255, 3, 2, 1, 255]);
             }
-            _ => panic!("expected Captured"),
+            CaptureAttempt::Failed(e) => panic!("expected Captured, got Failed({e})"),
+            CaptureAttempt::Unsupported => panic!("expected Captured, got Unsupported"),
         }
     }
 }
