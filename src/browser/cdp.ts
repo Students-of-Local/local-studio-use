@@ -16,6 +16,10 @@ const bannedTabs = new Set<number>();
 const attachedTabs = new Set<number>();
 let listenersInstalled = false;
 
+export function isWebStoreUrl(url: string): boolean {
+	return url.startsWith("https://chrome.google.com/webstore") || url.startsWith("https://chromewebstore.google.com");
+}
+
 export function isRestrictedUrl(url: string): boolean {
 	return (
 		url.startsWith("chrome://") ||
@@ -27,9 +31,15 @@ export function isRestrictedUrl(url: string): boolean {
 		url.startsWith("opera://") ||
 		url.startsWith("about:") ||
 		url.startsWith("devtools://") ||
-		url.startsWith("https://chrome.google.com/webstore") ||
-		url.startsWith("https://chromewebstore.google.com")
+		isWebStoreUrl(url)
 	);
+}
+
+/** Why Chrome refuses extensions on a restricted URL, in plain words for the error message. */
+export function restrictedReason(url: string): string {
+	return isWebStoreUrl(url)
+		? "Chrome blocks extensions on the Chrome Web Store"
+		: "browser-internal pages are protected";
 }
 
 // ---- JavaScript dialogs ---------------------------------------------------------

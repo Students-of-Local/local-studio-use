@@ -18,7 +18,7 @@
  * never writes that cache back whole.
  */
 
-import { detachTab, ensureAttached, isRestrictedUrl, releaseAgentViewport } from "./cdp.js";
+import { detachTab, ensureAttached, isRestrictedUrl, releaseAgentViewport, restrictedReason } from "./cdp.js";
 
 const STORAGE_KEY = "browser_sessions";
 /** The session table: a change to it can change who owns a tab (dialog-guard.ts looks again). */
@@ -1177,9 +1177,7 @@ export class BrowserSession {
 		const tab = await this.requireCurrentTab();
 		if (tab.id === undefined) throw new Error("Tab has no id");
 		if (tab.url && isRestrictedUrl(tab.url)) {
-			throw new Error(
-				`Cannot control ${tab.url}: browser-internal pages are protected. Navigate to a website first.`,
-			);
+			throw new Error(`Cannot control ${tab.url}: ${restrictedReason(tab.url)}. Navigate to a website first.`);
 		}
 		await ensureAttached(tab.id);
 		return tab;

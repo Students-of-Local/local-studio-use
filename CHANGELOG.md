@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page with a clickable ref legend.
+- Chrome Web Store restriction errors now explain that Chrome blocks extensions on the Chrome Web Store.
 - One list of chats with the Local Studio app. Side panel chats are threads in the app and go on in either place; the app's threads are in Past
   chats. Settings > Privacy > "Same chats in the Local Studio app" turns it off. Decision D75.
 - Agents can open a settings page for you (`open_settings`) and give you buttons that open an app, a file, a folder or a page of your computer's
@@ -18,6 +20,7 @@
 
 ### Changed
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
+- Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe runs through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.
 - Remote OAuth dynamic client registration accepts Gemini connectors (up to 10 redirect URIs, `vertexaisearch.cloud.google.com/oauth-redirect`, `gemini.google.com`, and `oauth-redirect*.googleusercontent.com`).
 - Creating an artifact in the side panel no longer opens the artifacts overlay automatically; both tool-created and REPL-created artifacts show a clickable inline button to open the artifact.
 - Choosing a model and finding a past chat are full pages with a back arrow. The model page lists your recent models, then each connected provider

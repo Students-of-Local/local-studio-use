@@ -8,7 +8,7 @@
 import { isGuardedUrl } from "../bridge/permissions.js";
 import { type HardLimit, textLimit } from "../bridge/risk-rules.js";
 import type { SignInFields, SignInValues } from "../handback/sign-in.js";
-import { cdpSend, cdpSendSession, isRestrictedUrl } from "./cdp.js";
+import { cdpSend, cdpSendSession, isRestrictedUrl, restrictedReason } from "./cdp.js";
 import {
 	bounded,
 	crossOriginFrames,
@@ -67,7 +67,7 @@ export async function runInPage<T = unknown>(
 ): Promise<T> {
 	const tab = await chrome.tabs.get(tabId);
 	if (tab.url && isRestrictedUrl(tab.url)) {
-		throw new Error(`Cannot run scripts on ${tab.url}: browser-internal pages are protected.`);
+		throw new Error(`Cannot run scripts on ${tab.url}: ${restrictedReason(tab.url)}.`);
 	}
 	const wrapped = wrapCode(code);
 	// userScripts needs the "Allow user scripts" toggle; without it, evaluate through the
@@ -2640,6 +2640,8 @@ export interface PageSlice {
 	text: string;
 	offset: number;
 	total: number;
+	/** Set when the tab is a PDF viewer document (application/pdf) and no selector was given. */
+	pdf?: true;
 }
 
 export async function pageText(
@@ -2651,6 +2653,7 @@ export async function pageText(
 	const [from, to] = sliceBounds(offset, maxChars, PAGE_TEXT_CHARS);
 	const code = `(() => {
 		const sel = ${JSON.stringify(selector ?? "")};
+		if (!sel && document.contentType === "application/pdf") return { text: "", offset: 0, total: 0, pdf: true };
 		const el = sel ? document.querySelector(sel) : document.body;
 		if (!el) throw new Error("Selector not found: " + sel + ". read_page or find gives refs.");
 		// Text inside web components (open shadow roots) and same-origin frames, which innerText

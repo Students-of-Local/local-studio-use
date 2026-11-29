@@ -30,7 +30,7 @@ export interface RemoteStepCopy {
 	waits?: boolean;
 }
 
-export const REMOTE_TITLE = "Use Local Studio from Claude, ChatGPT and Grok";
+export const REMOTE_TITLE = "Use Local Studio from Claude, ChatGPT, Grok and Gemini";
 
 /** What a stopped Repair's step ends with in place of "this page moves on by itself": nothing polls there. */
 export const REPAIR_AGAIN = "Then press Repair again.";
@@ -427,6 +427,7 @@ export const ASSISTANT_STEPS = [
 		where: "Settings > Apps & Connectors (turn on developer mode) > Create. Choose OAuth.",
 	},
 	{ id: "grok", name: "grok.com", where: "grok.com/connectors > New Connector > Custom." },
+	{ id: "gemini", name: "Gemini", where: "gemini.google.com/customize/connectors > Create custom app. Choose OAuth." },
 ] as const;
 
 /** The line `remote setup` prints after the three assistants. */

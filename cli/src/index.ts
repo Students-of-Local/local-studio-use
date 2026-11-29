@@ -23,7 +23,7 @@ import { asPermissionMode, MODE_TITLE, modeSummary, type PermissionMode } from "
 import { runRelay } from "./relay.ts";
 import { printReport } from "./remote-state.ts";
 import { createToken, loadTokens, loadUsage, offeredScopes, revokeToken, SCOPES, serve, tokenLive } from "./remote.ts";
-import { listClients, mintApprovalCode, normalizePublicUrl, type OAuthConfig, passcodeSet, revokeClient, revokeGrantById, setPasscode } from "./oauth.ts";
+import { createOAuthClient, listClients, mintApprovalCode, normalizePublicUrl, OAUTH_CLIENT_PRESETS, type OAuthClientPreset, type OAuthConfig, passcodeSet, revokeClient, revokeGrantById, setPasscode } from "./oauth.ts";
 import { hubCode, hubDevices, hubOff, hubPrefer, hubRemove, hubServe, hubSetup, hubStatus } from "./hub-admin.ts";
 import { loadHubConfig } from "./hub-state.ts";
 import { linkBusy, linkEnroll, linkMintCode, linkOff, linkRun, linkScopes, linkStatus, normalizeHubUrl, printCode } from "./link.ts";
@@ -616,7 +616,17 @@ async function main(): Promise<void> {
 			return;
 		}
 		case "token": {
-			const [sub, name] = argv.slice(1).filter((a) => !a.startsWith("-") && a !== option("--scope"));
+			const tokenPositionals: string[] = [];
+			for (let i = 1; i < argv.length; i++) {
+				const a = argv[i];
+				if (a === "--scope" || a === "--for" || a === "--redirect-uri") {
+					i++;
+					continue;
+				}
+				if (a.startsWith("-")) continue;
+				tokenPositionals.push(a);
+			}
+			const [sub, name] = tokenPositionals;
 			if (sub === "create") {
 				if (!name) throw new UsageError(`Usage: ${COMMAND_NAME} token create <name> --scope browser.read,library.read`);
 				const scopes = (option("--scope") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -665,6 +675,75 @@ async function main(): Promise<void> {
 				else printCode("approval", code, expiresAt, url ? `${url}/mcp` : undefined);
 				return;
 			}
+			if (sub === "oauth-client") {
+				const rawPreset = option("--for")?.trim().toLowerCase();
+				const rawRedirectUriArgs: string[] = [];
+				let sawRedirectUri = false;
+				for (let i = 1; i < argv.length; i++) {
+					if (argv[i] === "--redirect-uri" && i + 1 < argv.length) {
+						sawRedirectUri = true;
+						rawRedirectUriArgs.push(argv[++i]);
+					} else if (argv[i].startsWith("--redirect-uri=")) {
+						sawRedirectUri = true;
+						rawRedirectUriArgs.push(argv[i].slice("--redirect-uri=".length));
+					}
+				}
+				const redirectUris = rawRedirectUriArgs
+					.flatMap((v) => v.split(","))
+					.map((x) => x.trim())
+					.filter(Boolean);
+				if (sawRedirectUri && !redirectUris.length) {
+					throw new UsageError("--redirect-uri requires at least one valid URL.");
+				}
+				let preset: OAuthClientPreset | undefined;
+				if (rawPreset !== undefined) {
+					if (!Object.hasOwn(OAUTH_CLIENT_PRESETS, rawPreset)) {
+						throw new UsageError(`--for must be one of: ${Object.keys(OAUTH_CLIENT_PRESETS).join(", ")}.`);
+					}
+					if (sawRedirectUri) {
+						throw new UsageError("Use either --for or --redirect-uri, not both.");
+					}
+					preset = rawPreset as OAuthClientPreset;
+				} else if (!sawRedirectUri) {
+					preset = "gemini";
+				}
+				let created: ReturnType<typeof createOAuthClient>;
+				try {
+					created = createOAuthClient({ name, preset, redirectUris });
+				} catch (err) {
+					throw new UsageError(err instanceof Error ? err.message : String(err));
+				}
+				let url: string | undefined;
+				try {
+					url = loadHubConfig()?.publicUrl ?? loadRemoteConfig()?.publicUrl;
+				} catch {
+					url = undefined;
+				}
+				if (flag("--json")) {
+					console.log(
+						JSON.stringify(
+							{
+								ok: true,
+								...created,
+								...(url ? { connectorUrl: `${url}/mcp`, authorizationUrl: `${url}/authorize`, tokenUrl: `${url}/token` } : {}),
+							},
+							null,
+							2,
+						),
+					);
+					return;
+				}
+				console.log(`${sym.ok} OAuth client for ${created.client_name}:`);
+				console.log(`\n  Client ID:     ${c.bold(created.client_id)}`);
+				console.log(`  Client Secret: ${c.bold(created.client_secret)}\n`);
+				if (url) {
+					console.log(`  Connector URL: ${url}/mcp`);
+					console.log(`  Authorize URL: ${url}/authorize`);
+					console.log(`  Token URL:     ${url}/token\n`);
+				}
+				console.log(c.dim(`Shown once. Paste these into ${created.client_name} when it asks for OAuth Client ID and Secret, then approve the first connection with a connect code (${COMMAND_NAME} token approval-code). ${COMMAND_NAME} token revoke ${created.client_id} ends it.`));
+				return;
+			}
 			if (sub === "clients") {
 				const clients = listClients();
 				if (flag("--json")) {
@@ -704,12 +783,12 @@ async function main(): Promise<void> {
 				for (const [scope, { what, tools }] of Object.entries(SCOPES)) console.log(`${c.bold(scope.padEnd(18))} ${what}\n${"".padEnd(19)}${c.dim(tools.join(", "))}`);
 				return;
 			}
-			throw new UsageError(`Usage: ${COMMAND_NAME} token create <name> --scope a,b | list | revoke <id|name|client id|grant id> | scopes | passcode | approval-code | clients`);
+			throw new UsageError(`Usage: ${COMMAND_NAME} token create <name> --scope a,b | list | revoke <id|name|client id|grant id> | scopes | passcode | approval-code | oauth-client [--for gemini] | clients`);
 		}
 		case "remote": {
 			const sub = argv
 				.slice(1)
-				.find((a) => !a.startsWith("-") && a !== option("--public-url") && a !== option("--port") && a !== option("--cloudflare") && a !== option("--relay") && a !== option("--account") && a !== option("--new-passcode-file"));
+				.find((a) => !a.startsWith("-") && a !== option("--public-url") && a !== option("--port") && a !== option("--cloudflare") && a !== option("--relay") && a !== option("--account") && a !== option("--new-passcode-file") && a !== option("--oauth-client"));
 			if (sub === "cloudflare") {
 				const step = argv.slice(1).filter((a) => !a.startsWith("-"))[1];
 				if (step === "login") {
@@ -764,6 +843,12 @@ async function main(): Promise<void> {
 				const noInput = flag("--no-input");
 				if (noInput && relay === undefined && cloudflare === undefined && publicUrl === undefined && !tailscale && !tailnet) throw new UsageError("--no-input needs a route: --relay, --tailscale, --tailnet, --cloudflare name.yourdomain.com or --public-url https://host.");
 				if (noInput && cloudflare === "") throw new UsageError("--no-input needs the name too: --cloudflare name.yourdomain.com.");
+				const rawOAuthClient = option("--oauth-client");
+				const rawOAuthPreset = flag("--oauth-client") || rawOAuthClient !== undefined ? (rawOAuthClient === undefined || rawOAuthClient.startsWith("-") ? "gemini" : rawOAuthClient.trim().toLowerCase()) : undefined;
+				if (rawOAuthPreset !== undefined && !Object.hasOwn(OAUTH_CLIENT_PRESETS, rawOAuthPreset)) {
+					throw new UsageError(`--oauth-client must be one of: ${Object.keys(OAUTH_CLIENT_PRESETS).join(", ")}.`);
+				}
+				const oauthClient = rawOAuthPreset as OAuthClientPreset | undefined;
 				// A person at a terminal gets questions and waits; an app (--json), an agent's shell (no TTY) or --no-wait gets a report that says what's next.
 				const terminal = interactiveTerminal() && !json;
 				process.exitCode = await remoteSetup({
@@ -784,6 +869,7 @@ async function main(): Promise<void> {
 					input: terminal && !noInput && !flag("--no-wait"),
 					yes: flag("--yes"),
 					connectCode: flag("--connect-code"),
+					...(oauthClient ? { oauthClient } : {}),
 				});
 				return;
 			}
