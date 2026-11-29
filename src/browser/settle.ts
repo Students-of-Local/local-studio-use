@@ -15,7 +15,7 @@
 import { isGuardedUrl } from "../bridge/permissions.js";
 import { cdpSend, keepDrawing, onDebuggerSessionEnd, openDialog } from "./cdp.js";
 import { downloadBegun, watchDownloads } from "./downloads.js";
-import { runInPage } from "./page.js";
+import { type PageLib, runLib } from "./page.js";
 import { veilTag } from "./veil-shared.js";
 
 /** After an input tool: how long the page must stay quiet, and the most a call waits. */
@@ -75,13 +75,20 @@ const lastOpened = new Map<number, number>();
 const lastNewTab = new Map<number, number>();
 /** When the page in a tab last asked for a navigation (Page.frameRequestedNavigation). */
 const lastAsked = new Map<number, number>();
-let installed = false;
+/** Tabs where Network.enable succeeded in the current debugger session; cleared on detach or removal. */
+const networkWatched = new Set<number>();
+/** Per-tab debugger session generation incremented on forget(tabId), so stale in-flight enables never re-mark a tab. */
+const sessionGen = new Map<number, number>();
+/** The chrome.debugger instance listeners were attached to (resets if a test replaces chrome). */
+let installedOn: unknown;
 
 function install(): void {
 	// A download an action starts is reported with its result (downloads.ts).
 	watchDownloads();
-	if (installed) return;
-	installed = true;
+	if (installedOn === chrome.debugger) return;
+	installedOn = chrome.debugger;
+	networkWatched.clear();
+	sessionGen.clear();
 	chrome.debugger.onEvent.addListener((source, method, params) => {
 		const tabId = source.tabId;
 		// Events from a child target (an out-of-process frame) carry its sessionId: not the tab's own.
@@ -136,6 +143,8 @@ function install(): void {
 		lastOpened.delete(tabId);
 		lastNewTab.delete(tabId);
 		lastAsked.delete(tabId);
+		networkWatched.delete(tabId);
+		sessionGen.set(tabId, (sessionGen.get(tabId) ?? 0) + 1);
 	};
 	const opened = (tabId: number) => {
 		lastOpened.set(tabId, Date.now());
@@ -154,19 +163,34 @@ function install(): void {
 	chrome.tabs.onRemoved.addListener(forget);
 }
 
+async function enableNetwork(tabId: number): Promise<void> {
+	const gen = sessionGen.get(tabId) ?? 0;
+	await cdpSend(tabId, "Network.enable")
+		.then(() => {
+			if ((sessionGen.get(tabId) ?? 0) === gen) networkWatched.add(tabId);
+		})
+		.catch(() => undefined);
+}
+
 /**
- * Start counting requests on a tab. Sent before every action, not remembered: a debugging session
- * can end with no event (a worker restart, a silent detach) and take Network with it, and enabling
- * it again is one cheap round trip. Best effort: a page the debugger can't reach is judged by its
- * DOM alone.
+ * Start counting requests on a tab. Sent once per debugging session (cleared when the debugger
+ * detaches or the tab closes, so a restart or silent detach enables it again). Best effort: a page
+ * the debugger can't reach is judged by its DOM alone.
  */
 async function watchNetwork(tabId: number): Promise<void> {
 	install();
-	await Promise.race([
+	const deadline = Date.now() + ENABLE_MS;
+	const wasWatched = networkWatched.has(tabId);
+	const work = async () => {
+		const enable = wasWatched ? Promise.resolve() : enableNetwork(tabId);
 		// The tab draws while the action runs, so the page's answer to an input is not held 50 ms (cdp.ts, D62).
-		Promise.all([cdpSend(tabId, "Network.enable").catch(() => undefined), keepDrawing(tabId)]),
-		new Promise((r) => setTimeout(r, ENABLE_MS)),
-	]);
+		await Promise.all([enable, keepDrawing(tabId)]);
+		// If keepDrawing discovered a silent detach and fired forget(tabId), re-enable Network on the new session.
+		if (wasWatched && !networkWatched.has(tabId) && Date.now() < deadline) {
+			await enableNetwork(tabId);
+		}
+	};
+	await Promise.race([work(), new Promise((r) => setTimeout(r, ENABLE_MS))]);
 }
 
 /** The most turning Network on may take; a stuck debugger is not worth more. */
@@ -382,6 +406,12 @@ function settleProbe(
 	});
 }
 
+/** Cached page function for settleProbe (D62): compiled once per document instead of on every action. */
+const SETTLE_LIB: PageLib = {
+	name: "settle",
+	source: () => `(veil, hosts, drain) => (${settleProbe.toString()})(veil, hosts, ${isGuardedUrl.toString()}, drain)`,
+};
+
 export interface SettleResult {
 	settled: boolean;
 	ms: number;
@@ -437,13 +467,11 @@ export async function settle(
 	/** The reason the last full pass found, for a cap that lands in the middle of a pass. */
 	let lastReason: SettleResult["waitingOn"];
 	const run = async (): Promise<SettleResult> => {
-		if (!options.watched) await watchNetwork(tabId);
+		if (!options.watched || !networkWatched.has(tabId)) await watchNetwork(tabId);
 		const veil = (await within(veilTag(tabId), 300)) ?? "";
 		// The short windows look only after the page has run what is already queued (settleProbe's drain).
 		let drain = options.idleMs !== undefined || options.loadedQuietMs !== undefined;
-		const probeCode = (d: boolean) =>
-			`(${settleProbe.toString()})(${JSON.stringify(veil)}, ${JSON.stringify(options.guardedHosts ?? [])}, ${isGuardedUrl.toString()}, ${d})`;
-		let code = probeCode(drain);
+		const hosts = options.guardedHosts ?? [];
 		let lastActivity = start;
 		/** Something on the page answered the action (idleMs): never reset once set. */
 		let reacted = options.idleMs === undefined;
@@ -483,7 +511,7 @@ export async function settle(
 				// Never let one probe hold the loop, or run past the cap.
 				const budget = Math.max(0, Math.min(PROBE_MS, deadline - t0));
 				const page = await within(
-					runInPage<ProbeResult>(tabId, code).then(
+					runLib<ProbeResult>(tabId, { lib: SETTLE_LIB, args: [veil, hosts, drain] }).then(
 						(v) => v ?? "refused",
 						() => "refused" as const,
 					),
@@ -495,7 +523,6 @@ export async function settle(
 					// short windows are not safe, so the page counts as reacting and gets the full window; this pass
 					// says nothing about the page, so it is not counted as busy.
 					drain = false;
-					code = probeCode(false);
 					reacted = true;
 					continue;
 				}

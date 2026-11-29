@@ -4,6 +4,7 @@
  * changes the active tab except `tabs.show`.
  */
 
+import { annotateImage, computeAnnotationBoxes } from "../browser/annotate.js";
 import { CaptureError } from "../browser/capture.js";
 import { captures } from "../browser/capture-chrome.js";
 import {
@@ -1022,14 +1023,32 @@ export const handlers: Record<string, Handler> = {
 	screenshot: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		const clip = params.clip as { x: number; y: number; width: number; height: number } | undefined;
-		const shot = await captureScreenshot(tabId, {
+		const fullPage = params.fullPage === true;
+		const shotPromise = captureScreenshot(tabId, {
 			maxWidth: num(params, "maxWidth"),
-			fullPage: params.fullPage === true,
+			fullPage,
 			clip,
 			format: str(params, "format") === "png" ? "png" : "jpeg",
 			quality: num(params, "quality"),
 		});
-		return shot;
+		if (params.annotate !== true) return shotPromise;
+		let annotationError: string | undefined;
+		const [shot, snap] = await Promise.all([
+			shotPromise,
+			snapshot(tabId, {
+				filter: "interactive",
+				maxNodes: 150,
+				maxTextChars: 0,
+				skip: skipFor(ctx, tabId),
+			}).catch((err: unknown) => {
+				annotationError = err instanceof Error ? err.message : String(err);
+				return undefined;
+			}),
+		]);
+		if (!snap) return { ...shot, annotations: [], ...(annotationError ? { annotationError } : {}) };
+		const { boxes, annotations } = computeAnnotationBoxes(snap.nodes, snap.viewport, shot, { fullPage, clip });
+		const annotated = await annotateImage(shot, boxes);
+		return { ...shot, ...annotated, annotations };
 	},
 
 	"screencast.start": async (ctx, params) => {
@@ -1082,8 +1101,8 @@ export const handlers: Record<string, Handler> = {
 					last: num(params, "lastPage"),
 				}),
 			};
-		// The PDF viewer has no page text to read: its text comes from the file, page by page.
-		if (!str(params, "selector") && (await isPdfTab(tabId))) {
+		const selector = str(params, "selector");
+		const readPdf = async () => {
 			const tab = await chrome.tabs.get(tabId);
 			const offset = Math.max(0, Math.floor(num(params, "offset") ?? 0));
 			const max = readChars(params.maxChars, PDF_DEFAULT_CHARS) ?? PDF_DEFAULT_CHARS;
@@ -1111,11 +1130,25 @@ export const handlers: Record<string, Handler> = {
 				},
 				text: part.text,
 			};
+		};
+		// When pages were explicitly asked, check PDF directly; otherwise pageText reports document.contentType === "application/pdf"
+		// in the same round trip so regular HTML reads skip the extra executeScript IPC.
+		if (!selector && (num(params, "firstPage") !== undefined || num(params, "lastPage") !== undefined)) {
+			if (await isPdfTab(tabId)) return readPdf();
 		}
 		const max = readChars(params.maxChars) ?? READ_MAX_CHARS;
+		let raw: Awaited<ReturnType<typeof pageText>>;
+		let summary: Awaited<ReturnType<typeof tabSummary>>;
+		try {
+			[raw, summary] = await Promise.all([pageText(tabId, selector, max, num(params, "offset")), tabSummary(tabId)]);
+		} catch (err) {
+			if (!selector && (await isPdfTab(tabId))) return readPdf();
+			throw err;
+		}
+		if (!selector && raw.pdf) return readPdf();
 		// Measured as JSON carries it, so the note's offset holds after a page of quotes or newlines is escaped.
-		const slice = fitSlice(await pageText(tabId, str(params, "selector"), max, num(params, "offset")), max);
-		return { ...(await tabSummary(tabId)), text: slice.text, ...sliceInfo(slice) };
+		const slice = fitSlice(raw, max);
+		return { ...summary, text: slice.text, ...sliceInfo(slice) };
 	},
 
 	html: async (ctx, params) => {
@@ -1171,14 +1204,14 @@ export const handlers: Record<string, Handler> = {
 	click: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		ctx.mark?.("resolve");
-		// The look first: the point is found right before the input goes out, so a layout that
-		// moved during the look can't misplace the click.
-		const before = await changesBefore(ctx, tabId, params);
+		// The look and network/veil setup run together; the point is found right before the input
+		// goes out, so a layout that moved during the look can't misplace the click.
+		const [before] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
 		ctx.mark?.("before");
 		const { aim, ...p } = await pointFor(ctx, params, tabId, "click", before);
 		ctx.mark?.("point");
 		const button = str(params, "mouseButton");
-		const since = await actionStart(ctx, tabId);
+		const since = Date.now();
 		ctx.mark?.("start");
 		// Checked right before the input goes out and again before its last event: a call that ended (a timeout) sends none.
 		stopIfAborted(ctx);
@@ -1392,9 +1425,8 @@ export const handlers: Record<string, Handler> = {
 		const t = target(params);
 		if (!t.ref && !t.selector)
 			throw new BridgeError(ERR.BAD_PARAMS, "fill needs a ref from read_page, or a selector.");
-		const before = await changesBefore(ctx, tabId, params);
-		ctx.mark?.("before");
-		const since = await actionStart(ctx, tabId);
+		const [before] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
+		const since = Date.now();
 		ctx.mark?.("start");
 		const limit = await fillElement(tabId, t, value, skipFor(ctx, tabId), before?.frame.hit, ctx.hardLimits);
 		if (limit) throw limitError(limit, false);

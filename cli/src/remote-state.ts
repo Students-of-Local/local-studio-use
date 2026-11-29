@@ -1,6 +1,8 @@
+import type { CreatedOAuthClient } from "./oauth.ts";
+
 /**
  * The structured answer `remote setup --json` and `remote status --json` give an app, so it never has to
- * read sentences to know where a person is. Pure types and helpers with no imports; the commands stay in remote-setup.ts.
+ * read sentences to know where a person is. Pure types and helpers with no runtime imports; the commands stay in remote-setup.ts.
  */
 
 /**
@@ -122,6 +124,8 @@ export interface SetupReport {
 	connectCodeExpiresAt?: number;
 	/** Why the connect code `--connect-code` asked for couldn't be made (with state problem, code "connect_code"). The route is saved. */
 	connectCodeProblem?: string;
+	/** Pre-registered OAuth client credentials (shown once), minted only when `--oauth-client` is passed. */
+	oauthClient?: CreatedOAuthClient;
 	/** What the person does next. Present on `on` (add_connector) and on every refusal a person can clear. */
 	next?: RemoteNext;
 	/** `remote test`'s checks, run at the end of setup: what an assistant sees from outside. `code` names the one that failed. */

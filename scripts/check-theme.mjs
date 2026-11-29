@@ -101,6 +101,10 @@ export const ALLOWLIST = {
 		max: 1,
 		why: "The toolbar badge's color: chrome.action takes a color value, not a CSS token.",
 	},
+	"src/browser/annotate.ts": {
+		max: 5,
+		why: "Set-of-marks boxes and ref badges drawn onto captured screenshots in OffscreenCanvas, outside the panel.",
+	},
 	"static/test.html": { max: 2, why: "A developer test page, never shown to a person." },
 };
 
