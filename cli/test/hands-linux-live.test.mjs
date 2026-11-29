@@ -249,21 +249,15 @@ test("a click that opens a dialog reports it, and the dialog is usable", { skip 
 	const text = await rows({ window: dialog });
 	assert.match(text, /Fixture dialog/);
 	const closed = await ok("click", { window: dialog, text: "OK", wait: 0 });
-	assert.ok(["element_gone", "state_changed"].includes(closed.data.evidence.effect), JSON.stringify(closed.data));
+	assert.equal(closed.data.evidence.effect, "element_gone", JSON.stringify(closed.data));
 	await statusBecomes("dialog closed");
 });
 
-test("snapshot exposes table dimensions, cell coordinates in json, skeleton view, and root subtrees", { skip }, async () => {
+test("snapshot exposes table dimensions, cell coordinates in json, and root subtrees without disturbing since", { skip }, async () => {
 	const full = await rows({ window: win });
 	assert.match(full, /table "Items" \(40x1\)/);
-	const skel = await rows({ window: win, skeleton: true });
-	assert.match(skel, /skeleton view/);
-	assert.match(skel, /table "Items" \(40x1\)/);
-	assert.doesNotMatch(skel, /cell "Item 1"/);
-	const skelJson = (await ok("snapshot", { window: win, skeleton: true, format: "json" })).data;
-	assert.equal(skelJson.skeleton, true);
-	const id = skel.match(/^snapshot (\S+)/)[1];
-	const tableLine = skel.split("\n").find((l) => /table "Items"/.test(l));
+	const id = full.match(/^snapshot (\S+)/)[1];
+	const tableLine = full.split("\n").find((l) => /table "Items"/.test(l));
 	const tableRef = `@${id}:e${tableLine.match(/\[(\d+)\]/)[1]}`;
 	const sub = await rows({ root: tableRef });
 	assert.match(sub, /cell "Item 1"/);
@@ -273,10 +267,11 @@ test("snapshot exposes table dimensions, cell coordinates in json, skeleton view
 	assert.ok(firstCell, JSON.stringify(jsonSnap.tree.slice(0, 3)));
 	assert.equal(firstCell.row, 0);
 	assert.equal(firstCell.col, 0);
-	// root + since is explicitly rejected, and root/skeleton snapshots must not overwrite the window diff baseline.
+	// root + since and root + mismatched app are explicitly rejected; root must not overwrite the window diff baseline.
 	assertError(await s.call("snapshot", { root: tableRef, since: "latest" }), "bad_arguments");
+	assertError(await s.call("snapshot", { root: tableRef, app: "other-app" }), "bad_arguments");
 	const diffAfterRoot = await rows({ window: win, since: "latest" });
-	assert.match(diffAfterRoot, /\(none\)/, `root/skeleton must preserve last_rows baseline:\n${diffAfterRoot}`);
+	assert.match(diffAfterRoot, /\(none\)/, `root must preserve last_rows baseline:\n${diffAfterRoot}`);
 });
 
 test("snapshot since latest lists only what changed", { skip }, async () => {

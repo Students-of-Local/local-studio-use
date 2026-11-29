@@ -78,7 +78,6 @@ pub fn all() -> Vec<Tool> {
             p("interactive", Bool, "Only elements you can act on."),
             p("compact", Bool, "Leave out rows that only name a group (no ref needed to act)."),
             p("root", Str, "Ref from a previous snapshot; read only that element's subtree."),
-            p("skeleton", Bool, "Only structural containers and landmarks (menus, toolbars, tabs, panels, tables, lists), with item counts."),
             p("depth", Int, "How deep to read (default 30)."),
             p("screenshot", Bool, "Also return a picture of the window (longest side 1280), with how its pixels map to window points."),
             p("zoom", Str, "With screenshot: only this region, x,y,width,height in window points, like \"0,0,400,300\"."),
@@ -326,9 +325,14 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
                 .suggest("usage: {\"ref\":\"12\"} or {\"window\":4211,\"text\":\"Save\"}"));
         }
     }
-    if (name == "snapshot" && !has("app") && !has("window") && !has("root"))
-        || (name == "find" && !has("app") && !has("window"))
-    {
+    if name == "snapshot" && !has("app") && !has("window") && !has("root") {
+        return Err(bad("say which window or root: app, window or root")
+            .suggest("usage: {\"window\":4211} or {\"root\":\"@s1:e5\"}; windows lists the ids"));
+    }
+    if name == "snapshot" && has("root") && has("since") {
+        return Err(bad("snapshot cannot combine root and since"));
+    }
+    if name == "find" && !has("app") && !has("window") {
         return Err(bad("say which window: app or window")
             .suggest("usage: {\"window\":4211}; windows lists the ids"));
     }

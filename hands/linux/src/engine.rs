@@ -706,7 +706,7 @@ impl Engine {
 
     fn read_rows(&mut self, w: &Win, depth: usize) -> HResult<Vec<Row>> {
         let frame = self.frame(w)?;
-        self.read_rows_from(&frame, w.wm.id, &w.wm.title, depth, false, None)
+        self.read_rows_from(&frame, w.wm.id, &w.wm.title, depth, None)
     }
 
     fn read_rows_from(
@@ -715,15 +715,10 @@ impl Engine {
         window_id: i64,
         title: &str,
         depth: usize,
-        skeleton: bool,
         root_ref: Option<&str>,
     ) -> HResult<Vec<Row>> {
         let a = self.atspi()?;
-        let tree = if skeleton {
-            block_on(a.walk_skeleton(root, depth, 6000))
-        } else {
-            block_on(a.walk(root, depth, 6000))
-        };
+        let tree = block_on(a.walk(root, depth, 6000));
         if tree.nodes.is_empty() {
             if let Some(r) = root_ref {
                 return Err(HandsError::new(
@@ -737,11 +732,7 @@ impl Engine {
                 format!("window {window_id} closed while it was read"),
             ));
         }
-        Ok(if skeleton {
-            rows::rows_skeleton(&tree, title)
-        } else {
-            rows::rows(&tree, title)
-        })
+        Ok(rows::rows(&tree, title))
     }
 
     fn store(&mut self, window: i64, rows: Vec<Row>, printed: Option<HashSet<usize>>) -> String {
@@ -932,7 +923,7 @@ impl Engine {
         &mut self,
         target: &Obj,
         pid: u32,
-        before_probe: Option<&(u64, String)>,
+        before_probe: Option<&(String, u64, String)>,
         before_tops: &[(Obj, String, String)],
     ) -> (Vec<Value>, &'static str) {
         const SEMANTIC_MASK: u64 = (1u64 << state::CHECKED)
@@ -946,7 +937,7 @@ impl Engine {
         if !opened.is_empty() {
             return (opened, "opened_surface");
         }
-        let Some((before_states, before_name)) = before_probe else {
+        let Some((before_role, before_states, before_name)) = before_probe else {
             return (vec![], "action_returned");
         };
         let Ok(a) = self.atspi() else {
@@ -954,8 +945,14 @@ impl Engine {
         };
         match block_on(a.click_probe(target)) {
             Err(_) => (vec![], "element_gone"),
-            Ok((after_states, after_name)) => {
-                if (after_states & SEMANTIC_MASK) != (*before_states & SEMANTIC_MASK) {
+            Ok((after_role, after_states, after_name)) => {
+                let was_showing = (*before_states & (1u64 << state::SHOWING)) != 0;
+                let now_showing = (after_states & (1u64 << state::SHOWING)) != 0;
+                if was_showing && !now_showing {
+                    (vec![], "element_gone")
+                } else if (after_states & SEMANTIC_MASK) != (*before_states & SEMANTIC_MASK)
+                    || state::on(&after_role, after_states) != state::on(before_role, *before_states)
+                {
                     (vec![], "state_changed")
                 } else if after_name != *before_name {
                     (vec![], "name_changed")
@@ -1022,14 +1019,7 @@ impl Engine {
             .map(|d| d.clamp(1, 60) as usize)
             .unwrap_or(30);
         let since = arg_str(a, "since").is_some();
-        let skeleton = arg_b(a, "skeleton");
         let root_arg = arg_str(a, "root");
-        if root_arg.is_some() && since {
-            return Err(bad("snapshot cannot combine root and since"));
-        }
-        if skeleton && since {
-            return Err(bad("snapshot cannot combine skeleton and since"));
-        }
         let (w, root_label, mut all) = if let Some(root_ref) = root_arg {
             let (_, root_row, win_id) = self.resolve(&root_ref)?;
             if let Some(asked_win) = arg_i(a, "window") {
@@ -1040,24 +1030,25 @@ impl Engine {
                 }
             }
             let w = self.window(win_id, mode)?;
+            if let Some(asked_app) = arg_str(a, "app") {
+                if !w.wm.app.eq_ignore_ascii_case(&asked_app) {
+                    return Err(bad(format!(
+                        "root {root_ref} belongs to app {}, not {asked_app}",
+                        w.wm.app
+                    )));
+                }
+            }
             let label = format!("{} {}", root_row.role, rows::quoted(&root_row.name));
-            let rows_out = self.read_rows_from(
-                &root_row.obj,
-                w.wm.id,
-                &w.wm.title,
-                depth,
-                skeleton,
-                Some(&root_ref),
-            )?;
+            // Pass empty title for subtree reads: an inner subtree never contains the window's title bar.
+            let rows_out =
+                self.read_rows_from(&root_row.obj, w.wm.id, "", depth, Some(&root_ref))?;
             (w, Some((root_ref, label)), rows_out)
         } else {
             let w = self.target(a, mode)?;
-            let frame = self.frame(&w)?;
-            let rows_out =
-                self.read_rows_from(&frame, w.wm.id, &w.wm.title, depth, skeleton, None)?;
+            let rows_out = self.read_rows(&w, depth)?;
             (w, None, rows_out)
         };
-        let save_baseline = root_label.is_none() && !skeleton;
+        let save_baseline = root_label.is_none();
         let previous = self.last_rows.get(&w.wm.id).cloned();
         let format = arg_str(a, "format").unwrap_or_else(|| "rows".into());
         let mut parts = vec![];
@@ -1073,9 +1064,6 @@ impl Engine {
             let mut data = json!({"snapshot_id": id, "window": w.wm.id, "title": w.wm.title, "app": w.wm.app, "tree": rows::json_tree(&all, &id), "refs": all.len()});
             if let Some((r, _)) = &root_label {
                 data["root"] = json!(r);
-            }
-            if skeleton {
-                data["skeleton"] = json!(true);
             }
             if let Some(s) = shot_info {
                 data["screenshot"] = s;
@@ -1114,11 +1102,10 @@ impl Engine {
         }
         let id = self.store_with_baseline(w.wm.id, all.clone(), None, save_baseline);
         self.latest = Some(id.clone());
-        let mut shown: Vec<usize> = (0..all.len()).collect();
-        if let Some(q) = arg_str(a, "query") {
-            let matched: HashSet<usize> = rows::query_filter(&all, &q).into_iter().collect();
-            shown.retain(|i| matched.contains(i));
-        }
+        let mut shown: Vec<usize> = match arg_str(a, "query") {
+            Some(q) => rows::query_filter(&all, &q),
+            None => (0..all.len()).collect(),
+        };
         if arg_b(a, "interactive") {
             shown.retain(|&i| all[i].interactive);
         }
@@ -1140,9 +1127,6 @@ impl Engine {
         let mut text = rows::header(&id, w.wm.id, &w.wm.title, &w.wm.app, all.len());
         if let Some((r, label)) = &root_label {
             text += &format!("\nroot {r} ({label})");
-        }
-        if skeleton {
-            text += "\nskeleton view (drill into any container with snapshot {\"root\":\"<ref>\"})";
         }
         for i in &shown {
             text += "\n";
