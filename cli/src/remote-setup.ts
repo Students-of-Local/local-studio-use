@@ -1136,6 +1136,7 @@ Add it to an assistant (paste the connector URL):
   claude.ai   Settings > Connectors > Add custom connector.
   ChatGPT     Settings > Apps & Connectors (turn on developer mode) > Create. Choose OAuth.
   grok.com    grok.com/connectors > New Connector > Custom.
+  Gemini      gemini.google.com/customize/connectors > Create custom app. Choose OAuth.
 Each opens the approval page: check the name, tick what it may do, type the connect code and press Allow.
 If Gemini asks for an OAuth Client ID and Secret: ${COMMAND_NAME} token oauth-client --for gemini
 

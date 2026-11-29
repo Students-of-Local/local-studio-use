@@ -696,7 +696,7 @@ test("the result screen shows the address, the code with a countdown and New cod
 	for (const needle of ["ASSISTANT_STEPS.map", "APPROVAL_STEP", "RESULT_COPY.addressStep", "RESULT_COPY.codeStep", 'role="timer"', "RESULT_COPY.expiresIn", "RESULT_COPY.newCode", "RESULT_COPY.noPasscode", "data-connect-code", "data-checks", "canRepair"]) {
 		assert.ok(result.includes(needle), needle);
 	}
-	assert.deepEqual(ASSISTANT_STEPS.map((a) => a.name), ["claude.ai", "ChatGPT", "grok.com"]);
+	assert.deepEqual(ASSISTANT_STEPS.map((a) => a.name), ["claude.ai", "ChatGPT", "grok.com", "Gemini"]);
 	assert.match(RESULT_COPY.noPasscode, /No passcode was made here/);
 	// Repair shows only when this helper has `remote fix` (feature-detected) with actions and a check really failed.
 	assert.match(read("src/connect/remote-flow.ts"), /repair: \(failed\.length > 0 \|\| gaveUp\) && repairAvailable\(input\.fix\)/);
