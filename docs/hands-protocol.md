@@ -214,7 +214,7 @@ how long to wait while the person is using the app.
 | Verb | Read only | Required | Optional |
 | --- | --- | --- | --- |
 | `windows` | yes | | |
-| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `depth` integer, `screenshot` boolean, `zoom` string |
+| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `root` string, `skeleton` boolean, `depth` integer, `screenshot` boolean, `zoom` string |
 | `find` | yes | | `app`, `window` integer, `role`, `name`, `text`, `value`, `limit` integer |
 | `get` | yes | `ref` | `property` (value, text, title, role, bounds, states), `copy` boolean |
 | `shot` | no | `window` integer | `out` string, `zoom` string, `cursor` boolean |

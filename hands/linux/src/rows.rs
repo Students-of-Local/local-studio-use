@@ -20,6 +20,10 @@ pub struct Row {
     pub key: String,
     pub parent: Option<usize>,
     pub interactive: bool,
+    pub table_size: Option<(i32, i32)>,
+    pub cell_pos: Option<(i32, i32)>,
+    /// True when the cell belongs to a multi-column table so rows format shows its `rXcY` coordinate.
+    pub multi_col_cell: bool,
     pub obj: Obj,
 }
 
@@ -32,6 +36,14 @@ impl Row {
         }
         if !self.value.is_empty() && self.value != self.name {
             s += &format!(" ={}", shown_value(&self.value));
+        }
+        if let Some((r, c)) = self.table_size {
+            s += &format!(" ({r}x{c})");
+        }
+        if self.multi_col_cell {
+            if let Some((r, c)) = self.cell_pos {
+                s += &format!(" r{r}c{c}");
+            }
         }
         if !self.states.is_empty() {
             s += &format!(" ({})", self.states.join(","));
@@ -146,6 +158,7 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
         parent: Option<usize>,
         path: &str,
         title: &str,
+        in_multi_col: bool,
         out: &mut Vec<Row>,
         siblings: &mut HashMap<String, usize>,
     ) {
@@ -159,8 +172,18 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
         }
         // The title bar's label repeats the window title, which the header already prints.
         let echo = !act && value.is_empty() && name == title && !title.is_empty();
-        let shown = i != 0 && (act || !name.is_empty() || !value.is_empty()) && !echo;
+        let shown = i != 0
+            && (act
+                || !name.is_empty()
+                || !value.is_empty()
+                || info.table_size.is_some()
+                || info.cell_pos.is_some())
+            && !echo;
         let (mut cdepth, mut cparent, mut cpath) = (depth, parent, path.to_string());
+        let child_multi_col = match info.table_size {
+            Some((_, cols)) => cols > 1,
+            None => in_multi_col,
+        };
         if shown {
             let role = short_role(&info.role, Some(info));
             let slot = format!(
@@ -181,6 +204,9 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
                 key: key.clone(),
                 parent,
                 interactive: act,
+                table_size: info.table_size,
+                cell_pos: info.cell_pos,
+                multi_col_cell: in_multi_col && info.cell_pos.is_some(),
                 obj: n.obj.clone(),
             });
             cdepth = depth + 1;
@@ -188,11 +214,32 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
             cpath = key;
         }
         for &k in &n.kids {
-            walk(tree, k, cdepth, cparent, &cpath, title, out, siblings);
+            walk(
+                tree,
+                k,
+                cdepth,
+                cparent,
+                &cpath,
+                title,
+                child_multi_col,
+                out,
+                siblings,
+            );
         }
     }
     if !tree.nodes.is_empty() {
-        walk(tree, 0, 0, None, "", title, &mut out, &mut siblings);
+        let root_multi_col = tree.nodes[0].info.table_size.is_some_and(|(_, c)| c > 1);
+        walk(
+            tree,
+            0,
+            0,
+            None,
+            "",
+            title,
+            root_multi_col,
+            &mut out,
+            &mut siblings,
+        );
     }
     out
 }
@@ -253,6 +300,69 @@ pub fn query_filter(rows: &[Row], query: &str) -> Vec<usize> {
     (0..rows.len()).filter(|&i| keep[i]).collect()
 }
 
+/// Structural containers and landmarks for `snapshot { skeleton: true }`: lets an agent map a dense app in a few
+/// lines and then drill into one container with `snapshot { root: "<ref>" }`.
+pub fn skeleton_filter(rows: &[Row]) -> Vec<usize> {
+    let mut child_counts = vec![0usize; rows.len()];
+    for r in rows {
+        if let Some(p) = r.parent {
+            child_counts[p] += 1;
+        }
+    }
+    let is_landmark = |r: &Row| {
+        matches!(
+            r.role.as_str(),
+            "menubar"
+                | "menu"
+                | "toolbar"
+                | "tablist"
+                | "tab"
+                | "panel"
+                | "scrollarea"
+                | "splitpane"
+                | "table"
+                | "tree"
+                | "treetable"
+                | "list"
+                | "documentframe"
+                | "dialog"
+                | "alert"
+                | "statusbar"
+                | "header"
+                | "footer"
+                | "section"
+                | "landmark"
+                | "grouping"
+                | "form"
+                | "region"
+                | "navigation"
+                | "main"
+        )
+    };
+    let mut keep = vec![false; rows.len()];
+    for (i, r) in rows.iter().enumerate() {
+        if is_landmark(r) || r.table_size.is_some() || child_counts[i] > 0 {
+            let mut up = Some(i);
+            while let Some(j) = up {
+                keep[j] = true;
+                up = rows[j].parent;
+            }
+        }
+    }
+    (0..rows.len()).filter(|&i| keep[i]).collect()
+}
+
+/// Counts total descendants under each row index (for skeleton summaries).
+pub fn descendant_counts(rows: &[Row]) -> Vec<usize> {
+    let mut counts = vec![0usize; rows.len()];
+    for i in (0..rows.len()).rev() {
+        if let Some(p) = rows[i].parent {
+            counts[p] += 1 + counts[i];
+        }
+    }
+    counts
+}
+
 /// What changed between two reads of a window, as `+`, `~` and `-` lines; also the row numbers printed.
 pub fn diff(old: &[Row], new: &[Row]) -> (Vec<String>, Vec<usize>) {
     let before: HashMap<&str, &Row> = old.iter().map(|r| (r.key.as_str(), r)).collect();
@@ -300,6 +410,14 @@ pub fn json_tree(rows: &[Row], snapshot: &str) -> Value {
             json!({"ref": format!("@{snapshot}:e{}", r.number), "role": r.role, "name": r.name});
         if !r.value.is_empty() {
             v["value"] = json!(r.value);
+        }
+        if let Some((rows_n, cols_n)) = r.table_size {
+            v["rows"] = json!(rows_n);
+            v["cols"] = json!(cols_n);
+        }
+        if let Some((row_i, col_i)) = r.cell_pos {
+            v["row"] = json!(row_i);
+            v["col"] = json!(col_i);
         }
         if !r.states.is_empty() {
             v["states"] = json!(r.states);
@@ -422,5 +540,55 @@ mod tests {
         let v = "x".repeat(130);
         assert!(shown_value(&v).ends_with("…(+10 chars; get value for all)"));
         assert_eq!(shown_value("3.5"), "3.5");
+    }
+
+    #[test]
+    fn table_dimensions_and_2d_cell_coords_render_and_export_to_json() {
+        let mut table = n("table", "Budget", &[], None, Some(0));
+        table.info.table_size = Some((2, 3));
+        let mut cell_a = n("table cell", "Rent", &[], None, Some(1));
+        cell_a.info.cell_pos = Some((0, 0));
+        let mut cell_b = n("table cell", "1200", &[], None, Some(1));
+        cell_b.info.cell_pos = Some((0, 1));
+        let mut list = n("table", "Items", &[], None, Some(0));
+        list.info.table_size = Some((40, 1));
+        let mut item = n("table cell", "Item 1", &[], None, Some(4));
+        item.info.cell_pos = Some((0, 0));
+
+        let mut t = Tree {
+            nodes: vec![
+                n("frame", "App", &[], None, None),
+                table,
+                cell_a,
+                cell_b,
+                list,
+                item,
+            ],
+        };
+        t.nodes[0].kids = vec![1, 4];
+        t.nodes[1].kids = vec![2, 3];
+        t.nodes[4].kids = vec![5];
+
+        let r = rows(&t, "App");
+        let lines: Vec<String> = r.iter().map(Row::line).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "[1] table \"Budget\" (2x3)",
+                "  [2] cell \"Rent\" r0c0",
+                "  [3] cell \"1200\" r0c1",
+                "[4] table \"Items\" (40x1)",
+                "  [5] cell \"Item 1\"",
+            ]
+        );
+        let jt = json_tree(&r, "s1");
+        assert_eq!(jt[0]["rows"], json!(2));
+        assert_eq!(jt[0]["cols"], json!(3));
+        assert_eq!(jt[0]["children"][1]["row"], json!(0));
+        assert_eq!(jt[0]["children"][1]["col"], json!(1));
+        assert_eq!(jt[1]["children"][0]["row"], json!(0));
+        assert_eq!(jt[1]["children"][0]["col"], json!(0));
+        assert_eq!(skeleton_filter(&r), vec![0, 3]);
+        assert_eq!(descendant_counts(&r), vec![2, 0, 0, 1, 0]);
     }
 }

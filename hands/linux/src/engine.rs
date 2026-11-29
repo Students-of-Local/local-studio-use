@@ -591,9 +591,8 @@ impl Engine {
     }
 
     /// The window `id`, if this session may use it under `mode`.
-    fn window(&mut self, id: i64, mode: Mode) -> HResult<Win> {
-        let all = self.all_windows()?;
-        let Some(w) = all.into_iter().find(|w| w.wm.id == id) else {
+    fn window_from(&self, all: &[Win], id: i64, mode: Mode) -> HResult<Win> {
+        let Some(w) = all.iter().find(|w| w.wm.id == id).cloned() else {
             return Err(
                 HandsError::new(Code::WindowNotFound, format!("no window {id}"))
                     .suggest("List the windows you may use with windows.")
@@ -606,6 +605,11 @@ impl Engine {
                 .retry(Retry::Never));
         }
         Ok(w)
+    }
+
+    fn window(&mut self, id: i64, mode: Mode) -> HResult<Win> {
+        let all = self.all_windows()?;
+        self.window_from(&all, id, mode)
     }
 
     /// The window an `app` argument means: the newest of that app's windows this session may use.
@@ -668,19 +672,19 @@ impl Engine {
     }
 
     /// Waits while the person is using the window's app (its window has focus), up to `wait` seconds. Reads never wait.
-    fn wait_free(&mut self, w: &Win, wait: Option<i64>) -> HResult<()> {
+    /// Returns `true` when the call actually had to wait so the caller knows whether to re-check policy and mode.
+    fn wait_free(&mut self, w: &Win, initial_all: &[Win], wait: Option<i64>) -> HResult<bool> {
         let wait = wait.unwrap_or(DEFAULT_WAIT);
         let deadline = Instant::now() + Duration::from_secs(wait.max(0) as u64);
+        let is_busy = |all: &[Win]| {
+            all.iter()
+                .any(|x| x.wm.focused && x.wm.pid == w.wm.pid && x.wm.pid != 0)
+        };
+        let mut waited = false;
+        let mut busy = is_busy(initial_all);
         loop {
-            let busy = self
-                .all_windows()
-                .map(|all| {
-                    all.iter()
-                        .any(|x| x.wm.focused && x.wm.pid == w.wm.pid && x.wm.pid != 0)
-                })
-                .unwrap_or(false);
             if !busy {
-                return Ok(());
+                return Ok(waited);
             }
             if Instant::now() >= deadline {
                 return Err(HandsError::new(
@@ -694,21 +698,33 @@ impl Engine {
                     "Try again once the person has moved on, or pass a longer wait (up to 120).",
                 ));
             }
+            waited = true;
             std::thread::sleep(Duration::from_millis(250));
+            busy = self.all_windows().map(|all| is_busy(&all)).unwrap_or(false);
         }
     }
 
     fn read_rows(&mut self, w: &Win, depth: usize) -> HResult<Vec<Row>> {
         let frame = self.frame(w)?;
+        self.read_rows_from(&frame, w.wm.id, &w.wm.title, depth)
+    }
+
+    fn read_rows_from(
+        &mut self,
+        root: &Obj,
+        window_id: i64,
+        title: &str,
+        depth: usize,
+    ) -> HResult<Vec<Row>> {
         let a = self.atspi()?;
-        let tree = block_on(a.walk(&frame, depth, 6000));
+        let tree = block_on(a.walk(root, depth, 6000));
         if tree.nodes.is_empty() {
             return Err(HandsError::new(
                 Code::WindowNotFound,
-                format!("window {} closed while it was read", w.wm.id),
+                format!("window {window_id} closed while it was read"),
             ));
         }
-        Ok(rows::rows(&tree, &w.wm.title))
+        Ok(rows::rows(&tree, title))
     }
 
     fn store(&mut self, window: i64, rows: Vec<Row>, printed: Option<HashSet<usize>>) -> String {
@@ -824,13 +840,18 @@ impl Engine {
     }
 
     /// The window an acting verb works on, after the policy, the mode check right before delivery, and the in-use wait.
+    /// Reuses the single `all_windows()` scan when the app is already free, avoiding redundant AT-SPI desktop scans.
     fn acting_window(&mut self, window: i64, wait: Option<i64>) -> HResult<Win> {
         let mode = self.mode();
         if mode == Mode::ReadOnly {
             return Err(read_only("this action"));
         }
-        let w = self.window(window, mode)?;
-        self.wait_free(&w, wait)?;
+        let all = self.all_windows()?;
+        let w = self.window_from(&all, window, mode)?;
+        let waited = self.wait_free(&w, &all, wait)?;
+        if !waited {
+            return Ok(w);
+        }
         // The wait may have been long: the person can narrow access or move the window meanwhile, so the mode and
         // the window's scope are checked again right before the action is delivered.
         let mode = self.mode();
@@ -857,9 +878,8 @@ impl Engine {
             .collect()
     }
 
-    /// Dialogs and windows `pid` raised since `before`.
-    fn opened_since(&mut self, pid: u32, before: &[(Obj, String, String)]) -> Vec<Value> {
-        std::thread::sleep(Duration::from_millis(120));
+    /// Dialogs and windows `pid` raised since `before`, without sleeping.
+    fn opened_now(&mut self, pid: u32, before: &[(Obj, String, String)]) -> Vec<Value> {
         let after = self.toplevel_count(pid);
         let old: HashSet<&Obj> = before.iter().map(|x| &x.0).collect();
         let fresh: Vec<&(Obj, String, String)> =
@@ -875,6 +895,48 @@ impl Engine {
                 json!({"window": id, "kind": if role == "frame" { "window" } else { role.as_str() }, "title": title})
             })
             .collect()
+    }
+
+    /// Adaptive post-click effect witness: polls in short steps (up to 130 ms) and returns as soon as a new dialog/window
+    /// opens, the clicked element disappears, or a semantic state/value/name change lands on it.
+    fn observe_click_effect(
+        &mut self,
+        target: &Obj,
+        pid: u32,
+        before_info: Option<&Info>,
+        before_tops: &[(Obj, String, String)],
+    ) -> (Vec<Value>, &'static str) {
+        const SEMANTIC_MASK: u64 = (1u64 << state::CHECKED)
+            | (1u64 << state::EXPANDED)
+            | (1u64 << state::SELECTED)
+            | (1u64 << state::ENABLED)
+            | (1u64 << state::SENSITIVE)
+            | (1u64 << state::INDETERMINATE);
+        for pause in [20u64, 30, 40, 40] {
+            std::thread::sleep(Duration::from_millis(pause));
+            let opened = self.opened_now(pid, before_tops);
+            if !opened.is_empty() {
+                return (opened, "opened_surface");
+            }
+            let Ok(a) = self.atspi() else { continue };
+            match block_on(a.info(target, false)) {
+                Err(_) => return (vec![], "element_gone"),
+                Ok(after) => {
+                    if let Some(before) = before_info {
+                        if (after.states & SEMANTIC_MASK) != (before.states & SEMANTIC_MASK) {
+                            return (vec![], "state_changed");
+                        }
+                        if after.value != before.value {
+                            return (vec![], "value_changed");
+                        }
+                        if after.name != before.name {
+                            return (vec![], "name_changed");
+                        }
+                    }
+                }
+            }
+        }
+        (vec![], "action_returned")
     }
 
     fn target_json(w: &Win) -> Value {
@@ -929,13 +991,29 @@ impl Engine {
 
     fn snapshot(&mut self, a: &Map<String, Value>) -> HResult<Out> {
         let mode = self.mode();
-        let w = self.target(a, mode)?;
         let depth = arg_i(a, "depth")
             .map(|d| d.clamp(1, 60) as usize)
             .unwrap_or(30);
+        let (w, root_label, mut all) = if let Some(root_ref) = arg_str(a, "root") {
+            let (_, root_row, win_id) = self.resolve(&root_ref)?;
+            if let Some(asked_win) = arg_i(a, "window") {
+                if asked_win != win_id {
+                    return Err(bad(format!(
+                        "root {root_ref} belongs to window {win_id}, not window {asked_win}"
+                    )));
+                }
+            }
+            let w = self.window(win_id, mode)?;
+            let label = format!("{} {}", root_row.role, rows::quoted(&root_row.name));
+            let rows_out = self.read_rows_from(&root_row.obj, w.wm.id, &w.wm.title, depth)?;
+            (w, Some((root_ref, label)), rows_out)
+        } else {
+            let w = self.target(a, mode)?;
+            let rows_out = self.read_rows(&w, depth)?;
+            (w, None, rows_out)
+        };
         let since = arg_str(a, "since").is_some();
         let previous = self.last_rows.get(&w.wm.id).cloned();
-        let mut all = self.read_rows(&w, depth)?;
         let format = arg_str(a, "format").unwrap_or_else(|| "rows".into());
         let mut parts = vec![];
         let mut shot_info = None;
@@ -948,6 +1026,9 @@ impl Engine {
             let id = self.store(w.wm.id, all.clone(), None);
             self.latest = Some(id.clone());
             let mut data = json!({"snapshot_id": id, "window": w.wm.id, "title": w.wm.title, "app": w.wm.app, "tree": rows::json_tree(&all, &id), "refs": all.len()});
+            if let Some((r, _)) = &root_label {
+                data["root"] = json!(r);
+            }
             if let Some(s) = shot_info {
                 data["screenshot"] = s;
             }
@@ -957,7 +1038,7 @@ impl Engine {
                 parts,
             });
         }
-        if since {
+        if since && root_label.is_none() {
             if let Some(old) = previous {
                 let (lines, printed) = rows::diff(&old, &all);
                 let id = self.store(w.wm.id, all.clone(), Some(printed.into_iter().collect()));
@@ -980,9 +1061,20 @@ impl Engine {
         }
         let id = self.store(w.wm.id, all.clone(), None);
         self.latest = Some(id.clone());
-        let mut shown: Vec<usize> = (0..all.len()).collect();
+        let skeleton = arg_b(a, "skeleton");
+        let desc_counts = if skeleton {
+            Some(rows::descendant_counts(&all))
+        } else {
+            None
+        };
+        let mut shown: Vec<usize> = if skeleton {
+            rows::skeleton_filter(&all)
+        } else {
+            (0..all.len()).collect()
+        };
         if let Some(q) = arg_str(a, "query") {
-            shown = rows::query_filter(&all, &q);
+            let matched: HashSet<usize> = rows::query_filter(&all, &q).into_iter().collect();
+            shown.retain(|i| matched.contains(i));
         }
         if arg_b(a, "interactive") {
             shown.retain(|&i| all[i].interactive);
@@ -1003,9 +1095,21 @@ impl Engine {
             }
         }
         let mut text = rows::header(&id, w.wm.id, &w.wm.title, &w.wm.app, all.len());
+        if let Some((r, label)) = &root_label {
+            text += &format!("\nroot {r} ({label})");
+        }
+        if skeleton {
+            text += "\nskeleton view (drill into any container with snapshot {\"root\":\"<ref>\"})";
+        }
+        let shown_set: HashSet<usize> = shown.iter().copied().collect();
         for i in &shown {
             text += "\n";
             text += &all[*i].line();
+            if let Some(counts) = &desc_counts {
+                if counts[*i] > 0 && !all.iter().enumerate().any(|(j, r)| r.parent == Some(*i) && shown_set.contains(&j)) {
+                    text += &format!(" · {} items", counts[*i]);
+                }
+            }
         }
         if total > max {
             text += &format!(
@@ -1305,6 +1409,7 @@ impl Engine {
         else {
             return Err(not_supported("the element has no accessibility action to click").suggest("Click its button or row instead (snapshot, then a row with an action), or use set_value or toggle."));
         };
+        let before_info = block_on(a.info(&target, false)).ok();
         let before = self.toplevel_count(pid);
         let mut returned = true;
         for _ in 0..count.max(1) {
@@ -1319,8 +1424,8 @@ impl Engine {
             )
             .retry(Retry::Never));
         }
-        let opened = self.opened_since(pid, &before);
-        let mut out = json!({"verified": true, "evidence": {"kind": "accessibility_action", "action": action, "returned": true}});
+        let (opened, effect) = self.observe_click_effect(&target, pid, before_info.as_ref(), &before);
+        let mut out = json!({"verified": true, "evidence": {"kind": "accessibility_action", "action": action, "returned": true, "effect": effect}});
         if !opened.is_empty() {
             out["opened"] = json!(opened);
         }
@@ -1751,6 +1856,7 @@ impl Engine {
         enum K {
             Activate,
             Space,
+            Escape,
             SelectAll,
             Back,
             Del,
@@ -1779,6 +1885,7 @@ impl Engine {
             let step = match (ctrl, other_mod, key) {
                 (false, false, "return" | "enter" | "kp_enter") => K::Activate,
                 (false, false, "space") => K::Space,
+                (false, false, "escape" | "esc") => K::Escape,
                 (true, false, "a") => K::SelectAll,
                 (false, false, "backspace") => K::Back,
                 (false, false, "delete" | "del") => K::Del,
@@ -1790,7 +1897,7 @@ impl Engine {
                 }
                 _ => {
                     return Err(not_supported(format!("{k} has no accessibility meaning, and Linux gives no way to send a key to a window in the background without typing into the window the person is using"))
-                        .suggest("Return, Enter, space, ctrl+a, BackSpace, Delete, Home, End and single characters work. For text, use type or set_value."))
+                        .suggest("Return, Enter, space, Escape, ctrl+a, BackSpace, Delete, Home, End and single characters work. For text, use type or set_value."))
                 }
             };
             plan.push(step);
@@ -1798,16 +1905,21 @@ impl Engine {
         let at = self.atspi()?;
         let info = self.info(&row.obj)?;
         let editable = info.iface(EDITABLE);
-        let needs_text = plan.iter().any(|s| !matches!(s, K::Activate | K::Space));
+        let needs_text = plan
+            .iter()
+            .any(|s| !matches!(s, K::Activate | K::Space | K::Escape));
         if needs_text
             && !editable
             && !(info.iface(TEXT)
-                && plan
-                    .iter()
-                    .all(|s| matches!(s, K::SelectAll | K::Home | K::End | K::Activate | K::Space)))
+                && plan.iter().all(|s| {
+                    matches!(
+                        s,
+                        K::SelectAll | K::Home | K::End | K::Activate | K::Space | K::Escape
+                    )
+                }))
         {
             return Err(not_supported(format!(
-                "{} {} isn't editable, so only Return and space mean anything to it",
+                "{} {} isn't editable, so only Return, space and Escape mean anything to it",
                 row.role,
                 rows::quoted(&row.name)
             )));
@@ -1820,9 +1932,21 @@ impl Engine {
         let before_states = info.states;
         let mut actions_ran = vec![];
         for step in &plan {
-            let len = block_on(at.char_count(&row.obj));
-            let caret = block_on(at.caret(&row.obj)).clamp(0, len.max(0));
+            let len = if matches!(step, K::Escape) {
+                0
+            } else {
+                block_on(at.char_count(&row.obj))
+            };
+            let caret = if matches!(step, K::Escape) {
+                0
+            } else {
+                block_on(at.caret(&row.obj)).clamp(0, len.max(0))
+            };
             match step {
+                K::Escape => {
+                    let how = self.dismiss_escape(&row.obj)?;
+                    actions_ran.push(how);
+                }
                 K::Activate | K::Space => {
                     let prefer: &[&str] = if matches!(step, K::Activate) {
                         &["activate", "press", "click"]
@@ -1916,6 +2040,53 @@ impl Engine {
             evidence["changed"] = json!(edited);
         }
         Ok(json!({"action": "press", "keys": keys, "verified": true, "evidence": evidence}))
+    }
+
+    /// Background `Escape` dismissal: collapses an expanded control/popup or clicks Cancel/Close on an enclosing dialog.
+    /// Never clicks OK/Yes/Delete so Escape can never confirm a destructive prompt.
+    fn dismiss_escape(&mut self, o: &Obj) -> HResult<String> {
+        let at = self.atspi()?;
+        let mut cur = Some(o.clone());
+        for _ in 0..8 {
+            let Some(obj) = cur else { break };
+            let Ok(info) = block_on(at.info(&obj, false)) else {
+                break;
+            };
+            if info.has(state::EXPANDED) || matches!(info.role.as_str(), "menu" | "popup menu") {
+                let actions = block_on(at.actions(&obj));
+                if let Some((i, name)) = pick_action(
+                    &actions,
+                    &["collapse", "close", "dismiss", "cancel", "click", "press"],
+                ) {
+                    if block_on(at.do_action(&obj, i)).unwrap_or(false) {
+                        return Ok(format!("escape:{name}"));
+                    }
+                }
+            }
+            if matches!(
+                info.role.as_str(),
+                "dialog" | "alert" | "file chooser" | "color chooser" | "font chooser"
+            ) {
+                for label in ["Cancel", "Close", "Dismiss", "No"] {
+                    for (btn, binfo) in block_on(at.find_named(&obj, label, 5)) {
+                        if binfo.role != "push button" && binfo.role != "button" {
+                            continue;
+                        }
+                        let actions = block_on(at.actions(&btn));
+                        if let Some((i, name)) = pick_action(&actions, CLICK_ACTIONS) {
+                            if block_on(at.do_action(&btn, i)).unwrap_or(false) {
+                                return Ok(format!("escape:{label}:{name}"));
+                            }
+                        }
+                    }
+                }
+            }
+            cur = block_on(at.parent(&obj));
+        }
+        Err(not_supported(
+            "nothing on or around this element can be dismissed with Escape in the background",
+        )
+        .suggest("Click the dialog's Cancel or Close button by ref instead."))
     }
 
     fn menu(&mut self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {

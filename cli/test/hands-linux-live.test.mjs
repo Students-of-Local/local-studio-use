@@ -243,12 +243,34 @@ test("menu runs a menu bar item and refuses a disabled one", { skip }, async () 
 test("a click that opens a dialog reports it, and the dialog is usable", { skip }, async () => {
 	const { data } = await ok("click", { ref: await refOf(/button "Open Dialog"/), wait: 0 });
 	assert.ok(Array.isArray(data.opened) && data.opened.length === 1, JSON.stringify(data));
+	assert.equal(data.evidence.effect, "opened_surface");
 	const dialog = data.opened[0].window;
 	assert.equal(typeof dialog, "number", "the dialog has a window id");
 	const text = await rows({ window: dialog });
 	assert.match(text, /Fixture dialog/);
-	await ok("click", { window: dialog, text: "OK", wait: 0 });
+	const closed = await ok("click", { window: dialog, text: "OK", wait: 0 });
+	assert.ok(["element_gone", "state_changed"].includes(closed.data.evidence.effect), JSON.stringify(closed.data));
 	await statusBecomes("dialog closed");
+});
+
+test("snapshot exposes table dimensions, cell coordinates in json, skeleton view, and root subtrees", { skip }, async () => {
+	const full = await rows({ window: win });
+	assert.match(full, /table "Items" \(40x1\)/);
+	const skel = await rows({ window: win, skeleton: true });
+	assert.match(skel, /skeleton view/);
+	assert.match(skel, /table "Items" \(40x1\)/);
+	assert.doesNotMatch(skel, /cell "Item 1"/);
+	const id = skel.match(/^snapshot (\S+)/)[1];
+	const tableLine = skel.split("\n").find((l) => /table "Items"/.test(l));
+	const tableRef = `@${id}:e${tableLine.match(/\[(\d+)\]/)[1]}`;
+	const sub = await rows({ root: tableRef });
+	assert.match(sub, /cell "Item 1"/);
+	assert.doesNotMatch(sub, /button "Save"/);
+	const jsonSnap = (await ok("snapshot", { root: tableRef, format: "json" })).data;
+	const firstCell = jsonSnap.tree.find((n) => n.role === "cell");
+	assert.ok(firstCell, JSON.stringify(jsonSnap.tree.slice(0, 3)));
+	assert.equal(firstCell.row, 0);
+	assert.equal(firstCell.col, 0);
 });
 
 test("snapshot since latest lists only what changed", { skip }, async () => {

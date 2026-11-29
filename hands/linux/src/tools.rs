@@ -77,6 +77,8 @@ pub fn all() -> Vec<Tool> {
             p("format", Str, "rows (default) or json (the tree)."),
             p("interactive", Bool, "Only elements you can act on."),
             p("compact", Bool, "Leave out rows that only name a group (no ref needed to act)."),
+            p("root", Str, "Ref from a previous snapshot; read only that element's subtree."),
+            p("skeleton", Bool, "Only structural containers and landmarks (menus, toolbars, tabs, panels, tables, lists), with item counts."),
             p("depth", Int, "How deep to read (default 30)."),
             p("screenshot", Bool, "Also return a picture of the window (longest side 1280), with how its pixels map to window points."),
             p("zoom", Str, "With screenshot: only this region, x,y,width,height in window points, like \"0,0,400,300\"."),
@@ -121,7 +123,7 @@ pub fn all() -> Vec<Tool> {
             req("value", Str, "The new value."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "press", read_only: false, summary: "Press keys on an element by ref, without posting input to the desktop: Return and Enter run its activate action, space presses it, ctrl+a selects all its text, BackSpace and Delete edit it, and plain characters are inserted at its caret. Other keys answer not_supported, because Linux gives no way to send them to a window in the background.", params: vec![
+        Tool { name: "press", read_only: false, summary: "Press keys on an element by ref, without posting input to the desktop: Return and Enter run its activate action, space presses it, Escape collapses an expanded control or cancels an enclosing dialog, ctrl+a selects all its text, BackSpace and Delete edit it, and plain characters are inserted at its caret. Other keys answer not_supported, because Linux gives no way to send them to a window in the background.", params: vec![
             req("ref", Str, REF_HELP),
             req("key", Str, "Key name with optional modifiers, like Return or ctrl+a; several keys separated by spaces (at most 64)."),
             p("wait", Int, WAIT_HELP),
@@ -324,7 +326,9 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
                 .suggest("usage: {\"ref\":\"12\"} or {\"window\":4211,\"text\":\"Save\"}"));
         }
     }
-    if (name == "snapshot" || name == "find") && !has("app") && !has("window") {
+    if (name == "snapshot" && !has("app") && !has("window") && !has("root"))
+        || (name == "find" && !has("app") && !has("window"))
+    {
         return Err(bad("say which window: app or window")
             .suggest("usage: {\"window\":4211}; windows lists the ids"));
     }
