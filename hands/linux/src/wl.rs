@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
+// ext_image_copy_capture_frame_v1::failure_reason (unknown = 0, buffer_constraints = 1, stopped = 2)
+const EXT_FAIL_BUFFER_CONSTRAINTS: u32 = 1;
 
 const MANAGER: &str = "wp_security_context_manager_v1";
 const WL_SHM: &str = "wl_shm";
@@ -371,7 +373,7 @@ impl Drop for ShmBuf {
     }
 }
 
-pub fn is_supported_shm_format(fmt: u32) -> bool {
+fn is_supported_shm_format(fmt: u32) -> bool {
     matches!(
         fmt,
         WL_SHM_ARGB8888
@@ -414,7 +416,7 @@ fn unpremul(c: u8, a: u8) -> u8 {
 }
 
 /// Converts a wl_shm buffer into tightly packed straight-alpha RGBA8 pixels, flipping vertically when `y_invert` is set.
-pub fn shm_to_rgba(
+fn shm_to_rgba(
     src: &[u8],
     width: u32,
     height: u32,
@@ -523,31 +525,41 @@ pub fn shm_to_rgba(
 }
 
 /// Applies `wl_output::transform` (0..=7) to normalize captured RGBA pixels into upright top-to-bottom order.
-pub fn apply_transform(
+fn apply_transform(
     rgba: Vec<u8>,
     w: u32,
     h: u32,
     transform: u32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    let (sw, sh) = (w as usize, h as usize);
+    let expected = sw
+        .checked_mul(sh)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "transform buffer size overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "transform buffer size mismatch ({} != {expected})",
+            rgba.len()
+        ));
+    }
     if transform == 0 {
         return Ok((w, h, rgba));
     }
     if transform > 7 {
         return Err(format!("unsupported wl_output transform {transform}"));
     }
-    let (sw, sh) = (w as usize, h as usize);
     let (dw, dh) = match transform {
         1 | 3 | 5 | 7 => (sh, sw),
         _ => (sw, sh),
     };
-    let mut out = vec![0u8; dw * dh * 4];
+    let mut out = vec![0u8; expected];
     for sy in 0..sh {
         for sx in 0..sw {
-            // Buffer coordinates -> upright coordinates (inverse of wl_output::transform).
+            // Buffer coordinates -> upright image coordinates (+y down; inverse of wl_output::transform).
             let (dx, dy) = match transform {
-                1 => (sy, sw - 1 - sx),          // 90 CCW buffer -> rotate 90 CW
+                1 => (sh - 1 - sy, sx),          // 90 CCW buffer -> rotate 90 CW
                 2 => (sw - 1 - sx, sh - 1 - sy), // 180
-                3 => (sh - 1 - sy, sx),          // 270 CCW buffer -> rotate 90 CCW
+                3 => (sy, sw - 1 - sx),          // 270 CCW buffer -> rotate 90 CCW
                 4 => (sw - 1 - sx, sy),          // flipped horizontally
                 5 => (sy, sx),                   // flipped + 90
                 6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
@@ -656,6 +668,9 @@ fn match_toplevel(handles: &[ForeignToplevel], app: &str, title: &str) -> Result
 /// Checks whether the running Wayland compositor exposes a per-window buffer capture protocol permitted for this
 /// backend and access mode.
 pub fn window_capture_protocol(allow_hyprland: bool, allow_ext: bool) -> Option<&'static str> {
+    if !allow_hyprland && !allow_ext {
+        return None;
+    }
     let display = display_socket()?;
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let (_, globals) = connect_and_list(&display, deadline).ok()?;
@@ -682,6 +697,9 @@ pub fn capture_window(
     app: &str,
     title: &str,
 ) -> CaptureAttempt {
+    if hypr_handle.is_none() && !allow_ext {
+        return CaptureAttempt::Unsupported;
+    }
     let Some(display) = display_socket() else {
         return CaptureAttempt::Unsupported;
     };
@@ -695,6 +713,9 @@ fn capture_window_on(
     app: &str,
     title: &str,
 ) -> CaptureAttempt {
+    if hypr_handle.is_none() && !allow_ext {
+        return CaptureAttempt::Unsupported;
+    }
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let (mut sock, globals) = match connect_and_list(display, deadline) {
         Ok(v) => v,
@@ -970,7 +991,7 @@ fn capture_ext(
         }
     }
 
-    // Attempt capture; retry once with updated constraints if frame.failed reports reason == 2 (buffer_constraints).
+    // Attempt capture; retry once with updated constraints if frame.failed reports buffer_constraints (reason == 1).
     let mut next_id = 11u32;
     let mut pending_dims: Option<(u32, u32)> = None;
     let mut pending_formats: Vec<u32> = Vec::new();
@@ -1002,6 +1023,7 @@ fn capture_ext(
             .map_err(|e| format!("wayland send: {e}"))?;
 
         let mut transform = 0u32;
+        let mut constraints_updated = false;
         let mut retry_constraints = false;
         loop {
             let e = read_event_by(sock, deadline)?;
@@ -1028,6 +1050,7 @@ fn capture_ext(
                     if !pending_formats.is_empty() {
                         formats = std::mem::take(&mut pending_formats);
                     }
+                    constraints_updated = true;
                 }
                 (o, 0) if o == frame_id => {
                     // ext_image_copy_capture_frame_v1::transform(transform)
@@ -1038,17 +1061,48 @@ fn capture_ext(
                 (o, 3) if o == frame_id => break, // ready
                 (o, 4) if o == frame_id => {
                     let reason = u32_at(&e.body, 0).unwrap_or(0);
-                    if reason == 2 && attempt == 0 {
-                        // buffer_constraints: destroy old frame/buffer/pool and retry with updated session constraints.
+                    if reason == EXT_FAIL_BUFFER_CONSTRAINTS && attempt == 0 {
+                        // buffer_constraints: destroy old frame/buffer/pool, wait for session.done if not yet
+                        // committed, then retry with the updated session constraints.
                         let mut cleanup = encode(frame_id, 0, &[]);
                         cleanup.extend(encode(buf_id, 0, &[]));
                         cleanup.extend(encode(pool_id, 1, &[]));
                         let _ = sock.write_all(&cleanup);
-                        if let Some(d) = pending_dims.take() {
-                            dims = Some(d);
-                        }
-                        if !pending_formats.is_empty() {
-                            formats = std::mem::take(&mut pending_formats);
+                        while !constraints_updated {
+                            let se = read_event_by(sock, deadline)?;
+                            match (se.obj, se.op) {
+                                (1, 0) => {
+                                    let code = u32_at(&se.body, 4).unwrap_or(0);
+                                    let text =
+                                        str_at(&se.body, 8).map(|(s, _)| s).unwrap_or_default();
+                                    return Err(format!("compositor error {code}: {text}"));
+                                }
+                                (10, 0) => {
+                                    if let (Some(nw), Some(nh)) =
+                                        (u32_at(&se.body, 0), u32_at(&se.body, 4))
+                                    {
+                                        pending_dims = Some((nw, nh));
+                                    }
+                                }
+                                (10, 1) => {
+                                    if let Some(nf) = u32_at(&se.body, 0) {
+                                        pending_formats.push(nf);
+                                    }
+                                }
+                                (10, 4) => {
+                                    if let Some(d) = pending_dims.take() {
+                                        dims = Some(d);
+                                    }
+                                    if !pending_formats.is_empty() {
+                                        formats = std::mem::take(&mut pending_formats);
+                                    }
+                                    constraints_updated = true;
+                                }
+                                (10, 5) => {
+                                    return Err("ext_image_copy_capture session stopped".into())
+                                }
+                                _ => {}
+                            }
                         }
                         retry_constraints = true;
                         break;
@@ -1168,16 +1222,21 @@ mod tests {
     fn apply_transform_handles_flipped_180_and_rotations() {
         // 2x1: left=red, right=blue
         let row = vec![255, 0, 0, 255, 0, 0, 255, 255];
-        // transform 1 (90 CCW buffer -> 1x2 upright: top=blue, bottom=red)
+        // transform 1 (90 CCW buffer -> rotate 90 CW -> 1x2 upright: top=red, bottom=blue)
         let (w, h, r90) = apply_transform(row.clone(), 2, 1, 1).unwrap();
         assert_eq!((w, h), (1, 2));
-        assert_eq!(r90, vec![0, 0, 255, 255, 255, 0, 0, 255]);
+        assert_eq!(r90, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+        // transform 3 (270 CCW buffer -> rotate 90 CCW -> 1x2 upright: top=blue, bottom=red)
+        let (w, h, r270) = apply_transform(row.clone(), 2, 1, 3).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(r270, vec![0, 0, 255, 255, 255, 0, 0, 255]);
         // 1x2: top=red, bottom=blue; transform 6 (flipped_180 = vertical flip) -> top=blue, bottom=red
         let col = vec![255, 0, 0, 255, 0, 0, 255, 255];
         let (w, h, flip) = apply_transform(col, 1, 2, 6).unwrap();
         assert_eq!((w, h), (1, 2));
         assert_eq!(flip, vec![0, 0, 255, 255, 255, 0, 0, 255]);
         assert!(apply_transform(row, 2, 1, 99).is_err());
+        assert!(apply_transform(vec![0; 4], 2, 2, 1).is_err());
     }
 
     #[test]
@@ -1370,33 +1429,19 @@ mod tests {
             // Hyprland frame failed (opcode 4).
             s.write_all(&encode(6, 4, &[])).unwrap();
 
-            // Connection 2: Sway/ext-only compositor with allow_ext = false (Default mode) -> Unsupported.
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = recv_with_fds(&s2);
-            let _ = recv_with_fds(&s2);
-            let mut reply2 = encode(2, 0, &[Arg::U(1), Arg::S(WL_SHM), Arg::U(1)]);
-            reply2.extend(encode(
-                2,
-                0,
-                &[Arg::U(3), Arg::S(EXT_TOPLEVEL_LIST), Arg::U(1)],
-            ));
-            reply2.extend(encode(
-                2,
-                0,
-                &[Arg::U(4), Arg::S(EXT_TOPLEVEL_SOURCE_MGR), Arg::U(1)],
-            ));
-            reply2.extend(encode(
-                2,
-                0,
-                &[Arg::U(5), Arg::S(EXT_COPY_CAPTURE_MGR), Arg::U(1)],
-            ));
-            reply2.extend(encode(3, 0, &[Arg::U(0)]));
-            s2.write_all(&reply2).unwrap();
+            // Connection 2 is NOT opened when allow_ext = false && hypr_handle = None (short-circuits before connect).
         });
 
         let r1 = capture_window_on(&sock_guard.path, Some(0x9999), true, "firefox", "New Tab");
         assert!(matches!(r1, CaptureAttempt::Failed(_)));
-        let r2 = capture_window_on(&sock_guard.path, None, false, "firefox", "New Tab");
+        // Even with a nonexistent socket path, Default mode without a Hyprland handle short-circuits to Unsupported.
+        let r2 = capture_window_on(
+            Path::new("/tmp/ls-wl-nonexistent-socket.sock"),
+            None,
+            false,
+            "firefox",
+            "New Tab",
+        );
         assert!(matches!(r2, CaptureAttempt::Unsupported));
         server.join().unwrap();
     }
@@ -1458,11 +1503,12 @@ mod tests {
             for _ in 0..5 {
                 let _ = recv_with_fds(&s);
             }
-            // Simulate resize: send new constraints (1x2) + done + frame.failed(reason = 2 buffer_constraints)
-            let mut resize = encode(10, 0, &[Arg::U(1), Arg::U(2)]);
+            // Simulate resize: send frame.failed(reason = 1 /* buffer_constraints */) BEFORE sending updated
+            // constraints (1x2) + done, proving the client waits for session.done before retrying.
+            let mut resize = encode(13, 4, &[Arg::U(EXT_FAIL_BUFFER_CONSTRAINTS)]);
+            resize.extend(encode(10, 0, &[Arg::U(1), Arg::U(2)]));
             resize.extend(encode(10, 1, &[Arg::U(WL_SHM_XRGB8888)]));
             resize.extend(encode(10, 4, &[]));
-            resize.extend(encode(13, 4, &[Arg::U(2)]));
             s.write_all(&resize).unwrap();
 
             // Client destroys old frame(13), buf(12), pool(11) then allocates pool(14), buf(15), frame(16)

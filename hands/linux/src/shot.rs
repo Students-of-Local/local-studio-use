@@ -18,44 +18,77 @@ pub struct Image {
 
 /// Whether windows can be captured here in `mode`, in words for the person.
 pub fn available(backend: &Backend, mode: Mode) -> Result<String, String> {
-    let allow_ext = mode == Mode::Full;
+    let full = mode == Mode::Full;
     match backend {
         Backend::X11(_) => Ok("X11 gives pictures of windows on the current desktop".into()),
         Backend::Hyprland(_) => {
-            if let Some(proto) = wl::window_capture_protocol(true, allow_ext) {
+            if let Some(proto) = wl::window_capture_protocol(true, false) {
                 return Ok(format!(
                     "Wayland {proto} captures each window's own buffer (even on hidden workspaces)"
                 ));
             }
-            Command::new("grim")
+            if let Some(proto) = wl::window_capture_protocol(false, true) {
+                return if full {
+                    Ok(format!(
+                        "Wayland {proto} captures each window's own buffer under Full Access"
+                    ))
+                } else {
+                    Err(format!(
+                        "Wayland {proto} captures windows here under Full Access only"
+                    ))
+                };
+            }
+            let has_grim = Command::new("grim")
                 .arg("-h")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .map(|_| "grim captures windows that are on screen (Full Access only)".into())
-                .map_err(no_grim)
+                .status();
+            match (full, has_grim) {
+                (true, Ok(_)) => Ok("grim captures windows that are on screen".into()),
+                (false, Ok(_)) => {
+                    Err("grim captures on-screen windows under Full Access only".into())
+                }
+                (_, Err(e)) => Err(no_grim(e)),
+            }
         }
         Backend::Sway(_) => {
-            if let Some(proto) = wl::window_capture_protocol(false, allow_ext) {
-                return Ok(format!(
-                    "Wayland {proto} captures each window's own buffer under Full Access"
-                ));
+            if let Some(proto) = wl::window_capture_protocol(false, true) {
+                return if full {
+                    Ok(format!(
+                        "Wayland {proto} captures each window's own buffer under Full Access"
+                    ))
+                } else {
+                    Err(format!(
+                        "Wayland {proto} captures windows here under Full Access only"
+                    ))
+                };
             }
-            Command::new("grim")
+            let has_grim = Command::new("grim")
                 .arg("-h")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .map(|_| "grim captures windows that are on screen (Full Access only)".into())
-                .map_err(no_grim)
+                .status();
+            match (full, has_grim) {
+                (true, Ok(_)) => Ok("grim captures windows that are on screen".into()),
+                (false, Ok(_)) => {
+                    Err("grim captures on-screen windows under Full Access only".into())
+                }
+                (_, Err(e)) => Err(no_grim(e)),
+            }
         }
         Backend::AtspiOnly(d) => {
-            if let Some(proto) = wl::window_capture_protocol(false, allow_ext) {
-                return Ok(format!(
-                    "Wayland {proto} captures each window's own buffer under Full Access"
-                ));
+            if let Some(proto) = wl::window_capture_protocol(false, true) {
+                return if full {
+                    Ok(format!(
+                        "Wayland {proto} captures each window's own buffer under Full Access"
+                    ))
+                } else {
+                    Err(format!(
+                        "Wayland {proto} captures windows here under Full Access only"
+                    ))
+                };
             }
             Err(portal_only(d))
         }

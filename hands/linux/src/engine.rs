@@ -1178,7 +1178,12 @@ impl Engine {
                             return Err(not_supported(format!("on {} a picture is of the screen, and anything over window {} (a notification, a panel, another window) would show in it; under {} access that isn't the agent's to see", self.backend.name(), w.wm.id, mode.as_str()))
                                 .suggest("Read the window with snapshot instead. The person can turn on Full Access in hands.json to allow pictures here."));
                         }
-                        Backend::AtspiOnly(_) => {}
+                        Backend::AtspiOnly(_) => {
+                            if let Some(proto) = crate::wl::window_capture_protocol(false, true) {
+                                return Err(not_supported(format!("Wayland {proto} requires Full Access on this desktop; under {} access window {} cannot be captured", mode.as_str(), w.wm.id))
+                                    .suggest("Read the window with snapshot instead. The person can turn on Full Access in hands.json to allow pictures here."));
+                            }
+                        }
                     }
                 }
                 shot::capture(&self.backend, &w.wm).map_err(|e| {
