@@ -75,3 +75,36 @@ test("the context id is internal: reads do not show it", () => {
 	b.add(e("x", 1, 7));
 	assert.equal("contextId" in b.read(false, 2)[0], false);
 });
+
+test("multi-stream OOPIF replay keeps chronological order, trims oldest globally, and strips raw URLs and internal fields", () => {
+	const b = new ConsoleBuffer();
+	b.startReplay(5000, false);
+	// Top document logs 299 entries at t = 2001..2299, then two OOPIFs replay older boot logs at t = 1500 and t = 1000.
+	for (let i = 1; i < MAX_ENTRIES; i++) b.add(e(`top-${i}`, 2000 + i));
+	b.add({
+		level: "log",
+		text: "oof-b",
+		timestamp: 1500,
+		contextId: 1,
+		targetId: "t-b",
+		frameUrl: "https://b.example/embed?token=secret",
+		ancestorUrls: ["https://parent.example/host"],
+	});
+	b.add({
+		level: "log",
+		text: "oof-a",
+		timestamp: 1000,
+		contextId: 1,
+		targetId: "t-a",
+		frameUrl: "https://a.example/embed?token=secret",
+	});
+	const out = b.read(false, 6000);
+	assert.equal(out.length, MAX_ENTRIES);
+	// Globally oldest (oof-a at t=1000) was trimmed; oof-b at t=1500 is preserved first, followed by top-1..299.
+	assert.equal(out[0].text, "oof-b");
+	assert.equal(out[0].frame, "https://b.example");
+	assert.equal("frameUrl" in out[0], false);
+	assert.equal("ancestorUrls" in out[0], false);
+	assert.equal("targetId" in out[0], false);
+	assert.equal(out[1].text, "top-1");
+});

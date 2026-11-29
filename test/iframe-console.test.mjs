@@ -75,19 +75,46 @@ test("cross-origin iframe console capture awaits replay, tracks Page.frameNaviga
 	assert.equal(pre.frame, "https://widget.example", "origin stripped of path and query");
 	assert.equal(pre.frameAncestors, undefined, "internal frameAncestors not leaked to caller");
 
-	// Dynamically inserted iframe starting at about:blank, then committing via Page.frameNavigated.
+	// Dynamically inserted iframe starting at about:blank, then committing via realistic Chromium Page.frameNavigated
+	// (with parentId set and id === targetId). Must NOT enable Runtime while still about:blank.
 	emit({ tabId }, "Target.attachedToTarget", {
 		sessionId: "sid-blank",
 		targetInfo: { targetId: "t-blank", type: "iframe", url: "about:blank" },
 	});
-	await new Promise((r) => setTimeout(r, 10));
+	await new Promise((r) => setTimeout(r, 15));
+	assert.equal(enabledSessions.includes("sid-blank"), false, "about:blank iframe not enabled before web URL commits");
 	emit({ tabId, sessionId: "sid-blank" }, "Page.frameNavigated", {
-		frame: { id: "f-blank", url: "https://dynamic.example/app?k=v" },
+		frame: { id: "t-blank", parentId: "f-top", url: "https://dynamic.example/app?k=v" },
 	});
-	await new Promise((r) => setTimeout(r, 10));
+	await new Promise((r) => setTimeout(r, 15));
 	emit({ tabId, sessionId: "sid-blank" }, "Runtime.exceptionThrown", {
 		timestamp: 2000,
 		exceptionDetails: { exception: { description: "ReferenceError: dynamicBoom" }, executionContextId: 2 },
+	});
+
+	// Dynamically inserted about:blank iframe navigating to a guarded URL must never get Runtime.enable.
+	emit({ tabId }, "Target.attachedToTarget", {
+		sessionId: "sid-blank-guarded",
+		targetInfo: { targetId: "t-blank-guarded", type: "iframe", url: "about:blank" },
+	});
+	emit({ tabId, sessionId: "sid-blank-guarded" }, "Page.frameNavigated", {
+		frame: { id: "t-blank-guarded", parentId: "f-top", url: "http://127.0.0.1:41937/approve" },
+	});
+	await new Promise((r) => setTimeout(r, 15));
+	assert.equal(enabledSessions.includes("sid-blank-guarded"), false, "about:blank -> guarded never enabled");
+
+	// Orphaned child whose parentSessionId is absent must fail closed and never be captured.
+	emit({ tabId, sessionId: "sid-missing-parent" }, "Target.attachedToTarget", {
+		sessionId: "sid-orphan",
+		targetInfo: { targetId: "t-orphan", type: "iframe", url: "https://orphan.example/app" },
+	});
+	await new Promise((r) => setTimeout(r, 15));
+	assert.equal(enabledSessions.includes("sid-orphan"), false, "orphaned child session fails closed");
+	emit({ tabId, sessionId: "sid-orphan" }, "Runtime.consoleAPICalled", {
+		type: "log",
+		args: [{ value: "orphan secret" }],
+		timestamp: 2100,
+		executionContextId: 5,
 	});
 
 	// file:// iframe must report "file://" rather than opaque "null".
@@ -146,5 +173,6 @@ test("cross-origin iframe console capture awaits replay, tracks Page.frameNaviga
 		"file:// iframe reports file:// instead of opaque null",
 	);
 	assert.equal(texts.includes("nested secret inside guarded"), false, "nested child of guarded iframe filtered");
+	assert.equal(texts.includes("orphan secret"), false, "orphaned child log dropped fail-closed");
 	assert.ok(texts.includes("top still alive"), "top document capture survives child detach");
 });

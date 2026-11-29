@@ -3474,8 +3474,10 @@ test("read_console captures pre-existing and dynamic cross-site OOPIF logs, avoi
 			`expected oof-boot-err in ${JSON.stringify(first.entries)}`,
 		);
 
-		// Running read_page (exercising frames.ts) after clear must NOT replay already-cleared OOPIF logs.
-		await tool("read_page", { filter: "all" });
+		// Running read_page (exercising frames.ts) after read_console must still see the OOPIF's Inner OK button
+		// AND must NOT replay already-cleared OOPIF logs.
+		const pageSnap = await tool("read_page", { filter: "all" });
+		assert.ok(frameRef(pageSnap, "Inner OK"), `read_page must still see OOPIF after read_console:\n${pageSnap}`);
 		const afterReadPage = JSON.parse(await tool("read_console", {}));
 		assert.equal(
 			afterReadPage.entries.some((e) => e.text.includes("oof-boot-log")),
@@ -3483,9 +3485,9 @@ test("read_console captures pre-existing and dynamic cross-site OOPIF logs, avoi
 			`read_page must not replay cleared iframe logs: ${JSON.stringify(afterReadPage.entries)}`,
 		);
 
-		// Dynamically inserted OOPIF must be captured via Page.frameNavigated / Target.attachedToTarget.
-		await js(`(() => { const f = document.createElement("iframe"); f.src = "http://localhost:${port}/dynamic"; document.body.appendChild(f); return true; })()`);
-		await new Promise((r) => setTimeout(r, 300));
+		// Dynamically inserted OOPIF (attached as about:blank first, then navigated) must be captured via Page.frameNavigated.
+		await js(`(() => { const f = document.createElement("iframe"); document.body.appendChild(f); setTimeout(() => { f.src = "http://localhost:${port}/dynamic"; }, 20); return true; })()`);
+		await new Promise((r) => setTimeout(r, 350));
 		const dyn = JSON.parse(await tool("read_console", { clear: true }));
 		const dynErr = dyn.entries.find((e) => e.text.includes("oof-dynamic-err"));
 		assert.ok(dynErr, `expected oof-dynamic-err in ${JSON.stringify(dyn.entries)}`);
