@@ -120,7 +120,7 @@ export async function handleOAuth(config: OAuthConfig, req: IncomingMessage, res
 				if (err instanceof OAuthError && (err.status === 401 || err.error === "invalid_scope")) {
 					let again: ReturnType<typeof describeSigned> | undefined;
 					try {
-						again = describeSigned(form.get("request") ?? "", form.getAll("scope"));
+						again = describeSigned(config, form.get("request") ?? "", form.getAll("scope"));
 					} catch {
 						again = undefined;
 					}

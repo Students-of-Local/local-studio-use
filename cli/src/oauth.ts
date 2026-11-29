@@ -65,6 +65,10 @@ interface Client {
 	client_id: string;
 	client_secret_hash?: string;
 	redirect_uris: string[];
+	/** Owner-configured HTTPS redirect hosts (only set by CLI `token oauth-client`, never via public /register). */
+	redirect_hosts?: string[];
+	/** True for clients minted locally by the owner CLI; public /register never evicts them at MAX_CLIENTS. */
+	owner_created?: boolean;
 	client_name: string;
 	token_endpoint_auth_method: AuthMethod;
 	created_at: number;
@@ -392,6 +396,107 @@ export interface ClientSummary {
 	grants: { id: string; scopes: string[] }[];
 }
 
+export type OAuthClientPreset = "gemini" | "chatgpt" | "claude" | "grok";
+
+export const OAUTH_CLIENT_PRESETS: Record<OAuthClientPreset, { name: string; redirect_uris: string[]; redirect_hosts: string[] }> = {
+	gemini: {
+		name: "Gemini",
+		redirect_uris: ["https://vertexaisearch.cloud.google.com/oauth-redirect"],
+		redirect_hosts: ["oauth-redirect.googleusercontent.com", "gemini.google.com"],
+	},
+	chatgpt: {
+		name: "ChatGPT",
+		redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+		redirect_hosts: ["chatgpt.com"],
+	},
+	claude: {
+		name: "Claude",
+		redirect_uris: ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"],
+		redirect_hosts: [],
+	},
+	grok: {
+		name: "Grok",
+		redirect_uris: [],
+		redirect_hosts: ["grok.com", "x.ai"],
+	},
+};
+
+export interface CreatedOAuthClient {
+	client_id: string;
+	client_secret: string;
+	client_name: string;
+	token_endpoint_auth_method: "client_secret_basic";
+	redirect_uris: string[];
+	redirect_hosts: string[];
+}
+
+function makeRoomForClient(state: State, allowEvictOwner: boolean): boolean {
+	const clients = Object.values(state.clients);
+	if (clients.length < MAX_CLIENTS) return true;
+	const active = new Set(Object.values(state.tokens).map((t) => t.client_id));
+	const oldest = clients
+		.filter((c) => !active.has(c.client_id) && c.last_used === undefined && (allowEvictOwner || !c.owner_created))
+		.sort((a, b) => a.created_at - b.created_at)[0];
+	if (!oldest) return false;
+	delete state.clients[oldest.client_id];
+	return true;
+}
+
+/**
+ * Create a confidential OAuth client (client_id + client_secret, shown once) for assistants such
+ * as Gemini that ask for OAuth Client ID and Client Secret in their custom connector UI.
+ * First approval still requires a one-time connect code (`approved_at` starts unset).
+ */
+export function createOAuthClient(options: { name?: string; preset?: OAuthClientPreset; redirectUris?: string[] } = {}): CreatedOAuthClient {
+	const preset = options.preset ? OAUTH_CLIENT_PRESETS[options.preset] : undefined;
+	const explicitUris = (options.redirectUris ?? []).map((u) => u.trim()).filter(Boolean);
+	for (const uri of explicitUris) {
+		let parsed: URL;
+		try {
+			parsed = new URL(uri);
+		} catch {
+			throw new Error(`Invalid redirect URI: ${uri}`);
+		}
+		const isLoopback = parsed.protocol === "http:" && LOOPBACK.has(parsed.hostname);
+		if (parsed.hash || parsed.username || parsed.password || parsed.search || uri.length > 500 || (!isLoopback && (parsed.protocol !== "https:" || parsed.port))) {
+			throw new Error(`Redirect URI must be an https URL (without query or fragment) or http on localhost: ${uri}`);
+		}
+	}
+	const redirectUris = explicitUris.length ? [...new Set(explicitUris)] : [...(preset?.redirect_uris ?? [])];
+	const redirectHosts = explicitUris.length ? [] : [...(preset?.redirect_hosts ?? [])];
+	if (!redirectUris.length && !redirectHosts.length) {
+		throw new Error("Specify --for gemini|chatgpt|claude|grok or at least one --redirect-uri.");
+	}
+	const rawName = (options.name?.trim() || preset?.name || "OAuth client").slice(0, 100);
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this strips.
+	const clientName = rawName.replace(/[\x00-\x1f\x7f<>]/g, "") || "OAuth client";
+	const clientId = `tkc_${b64(16)}`;
+	const secret = `tks_${b64()}`;
+	change((state) => {
+		if (!makeRoomForClient(state, false)) {
+			throw new Error(`Too many registered clients. Remove unused ones with ${COMMAND_NAME} token revoke <client id>.`);
+		}
+		state.clients[clientId] = {
+			client_id: clientId,
+			client_secret_hash: sha(secret),
+			redirect_uris: redirectUris,
+			...(redirectHosts.length ? { redirect_hosts: redirectHosts } : {}),
+			owner_created: true,
+			client_name: clientName,
+			token_endpoint_auth_method: "client_secret_basic",
+			created_at: now(),
+		};
+	});
+	return {
+		client_id: clientId,
+		client_secret: secret,
+		client_name: clientName,
+		token_endpoint_auth_method: "client_secret_basic",
+		redirect_uris: redirectUris,
+		redirect_hosts: redirectHosts,
+	};
+}
+
 export function listClients(): ClientSummary[] {
 	const state = load();
 	const time = now();
@@ -401,7 +506,7 @@ export function listClients(): ClientSummary[] {
 		return {
 			client_id: c.client_id,
 			client_name: c.client_name,
-			redirect_hosts: [...new Set(c.redirect_uris.map((u) => new URL(u).host))],
+			redirect_hosts: [...new Set([...c.redirect_uris.map((u) => new URL(u).host), ...(c.redirect_hosts ?? [])])],
 			created: new Date(c.created_at * 1000).toISOString(),
 			last_used: c.last_used ? new Date(c.last_used * 1000).toISOString() : null,
 			grants: [...grants].map(([family, scopes]) => ({ id: familyId(family), scopes })),
@@ -536,14 +641,9 @@ export async function registerClient(config: OAuthConfig, body: unknown, source 
 	// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this strips.
 	const name = rawName.replace(/[\x00-\x1f\x7f<>]/g, "").slice(0, 100) || "MCP client";
 	await changeAsync((state) => {
-		const clients = Object.values(state.clients);
-		if (clients.length >= MAX_CLIENTS) {
-			// Evict the oldest client that never got a grant, at any age: a flood of registrations pushes
-			// out itself, never an approved connector, and never blocks a new registration.
-			const active = new Set(Object.values(state.tokens).map((t) => t.client_id));
-			const oldest = clients.filter((c) => !active.has(c.client_id) && c.last_used === undefined).sort((a, b) => a.created_at - b.created_at)[0];
-			if (!oldest) throw new OAuthError(400, "invalid_client_metadata", `Too many registered clients. Remove unused ones with ${COMMAND_NAME} token revoke <client id>.`);
-			delete state.clients[oldest.client_id];
+		// Evict the oldest unapproved DCR client, never an owner-created or approved connector.
+		if (!makeRoomForClient(state, false)) {
+			throw new OAuthError(400, "invalid_client_metadata", `Too many registered clients. Remove unused ones with ${COMMAND_NAME} token revoke <client id>.`);
 		}
 		state.clients[clientId] = {
 			client_id: clientId,
@@ -572,9 +672,22 @@ interface AuthorizeRequest {
 	client_id: string;
 	redirect_uri: string;
 	state?: string;
-	code_challenge: string;
+	code_challenge?: string;
 	resource: string;
 	exp: number;
+}
+
+function clientAllowsRedirect(config: OAuthConfig, registered: Client | undefined, redirectUri: string): boolean {
+	if (!registered || !redirectUri) return false;
+	if (registered.redirect_uris.includes(redirectUri)) return true;
+	if (!registered.redirect_hosts?.length) return false;
+	if (!redirectAllowed(config, redirectUri)) return false;
+	try {
+		const u = new URL(redirectUri);
+		return u.protocol === "https:" && !u.port && registered.redirect_hosts.includes(u.hostname.toLowerCase());
+	} catch {
+		return false;
+	}
 }
 
 export interface ConsentDetails {
@@ -602,7 +715,7 @@ export function validateAuthorize(config: OAuthConfig, params: URLSearchParams):
 	const registered = state.clients[clientId];
 	// Never redirect to an unverified URI.
 	if (!registered) throw new OAuthError(400, "invalid_client", "Unknown client. Remove the connector and add it again so it registers.");
-	if (!registered.redirect_uris.includes(redirectUri)) throw new OAuthError(400, "invalid_request", "The redirect URI doesn't match the registered client.");
+	if (!clientAllowsRedirect(config, registered, redirectUri)) throw new OAuthError(400, "invalid_request", "The redirect URI doesn't match the registered client.");
 	const fail = (error: string, description: string) => {
 		const url = new URL(redirectUri);
 		url.searchParams.set("error", error);
@@ -613,11 +726,27 @@ export function validateAuthorize(config: OAuthConfig, params: URLSearchParams):
 		return { redirect: url.href };
 	};
 	if (params.get("response_type") !== "code") return fail("unsupported_response_type", "Only response_type=code is supported.");
-	const challenge = params.get("code_challenge") ?? "";
-	if (params.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return fail("invalid_request", "PKCE with code_challenge_method=S256 is required.");
+	const rawChallenge = params.get("code_challenge") ?? "";
+	const rawMethod = params.get("code_challenge_method") ?? "";
+	const hasPkce = rawChallenge.length > 0 || rawMethod.length > 0;
+	let challenge: string | undefined;
+	if (hasPkce || !registered.client_secret_hash) {
+		const normalized = rawChallenge.endsWith("=") && rawChallenge.length === 44 ? rawChallenge.slice(0, 43) : rawChallenge;
+		if (rawMethod !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(normalized)) {
+			return fail("invalid_request", "PKCE with code_challenge_method=S256 is required.");
+		}
+		challenge = normalized;
+	}
 	const resource = params.get("resource") || resourceUrl(config);
 	if (resource.replace(/\/$/, "") !== resourceUrl(config)) return fail("invalid_target", "This server issues tokens only for its own MCP endpoint.");
-	const request: AuthorizeRequest = { client_id: clientId, redirect_uri: redirectUri, state: params.get("state") ?? undefined, code_challenge: challenge, resource: resourceUrl(config), exp: now() + REQUEST_TTL };
+	const request: AuthorizeRequest = {
+		client_id: clientId,
+		redirect_uri: redirectUri,
+		state: params.get("state") ?? undefined,
+		...(challenge ? { code_challenge: challenge } : {}),
+		resource: resourceUrl(config),
+		exp: now() + REQUEST_TTL,
+	};
 	return details(state, request);
 }
 
@@ -649,28 +778,28 @@ function details(state: State, request: AuthorizeRequest): ConsentDetails {
 	};
 }
 
-function signedRequest(state: State, signed: string): AuthorizeRequest {
+function signedRequest(config: OAuthConfig, state: State, signed: string): AuthorizeRequest {
 	const [blob = "", signature = ""] = signed.split(".");
 	const expected = createHmac("sha256", state.key).update(blob).digest();
 	const given = Buffer.from(signature, "base64url");
 	if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new OAuthError(400, "invalid_request", "The approval form is invalid. Start the connection again.");
 	const request = JSON.parse(Buffer.from(blob, "base64url").toString("utf8")) as AuthorizeRequest;
 	if (request.exp < now()) throw new OAuthError(400, "invalid_request", "The approval form expired. Start the connection again.");
-	if (!state.clients[request.client_id]?.redirect_uris.includes(request.redirect_uri)) throw new OAuthError(400, "invalid_client", "The client is no longer registered.");
+	if (!clientAllowsRedirect(config, state.clients[request.client_id], request.redirect_uri)) throw new OAuthError(400, "invalid_client", "The client is no longer registered.");
 	return request;
 }
 
 /** The consent page again, after a wrong passcode, from the already signed request. */
-export function describeSigned(signed: string, ticked?: string[]): ConsentDetails {
+export function describeSigned(config: OAuthConfig, signed: string, ticked?: string[]): ConsentDetails {
 	const state = load();
-	return { ...details(state, signedRequest(state, signed)), ticked };
+	return { ...details(state, signedRequest(config, state, signed)), ticked };
 }
 
 /** The consent POST: verify the signed request, the passcode and the scopes, then issue a single-use code. */
 export async function approveAuthorize(config: OAuthConfig, form: URLSearchParams, source = "unknown"): Promise<{ redirect: string }> {
 	const state = load();
 	resetLimitsOnNewPasscode(state);
-	const request = signedRequest(state, form.get("request") ?? "");
+	const request = signedRequest(config, state, form.get("request") ?? "");
 	// An approval form names the address it was opened on; approving it on another (an alias) would hand that address's code out here.
 	if (request.resource !== resourceUrl(config)) throw new OAuthError(400, "invalid_request", "The approval form is for another address of this server. Start the connection again.");
 	const back = (params: Record<string, string>) => {
@@ -784,8 +913,13 @@ export async function exchangeToken(params: URLSearchParams, authorization: stri
 			if (!saved || saved.expires < now() || saved.client_id !== registered.client_id || saved.key !== sha(state.key)) throw new OAuthError(400, "invalid_grant", "The authorization code is invalid, expired or already used.");
 			if (params.get("redirect_uri") !== saved.redirect_uri) throw new OAuthError(400, "invalid_grant", "redirect_uri doesn't match the authorization request.");
 			const verifier = params.get("code_verifier") ?? "";
-			if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || createHash("sha256").update(verifier).digest("base64url") !== saved.code_challenge) {
-				throw new OAuthError(400, "invalid_grant", "PKCE verification failed.");
+			if (saved.code_challenge) {
+				if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || createHash("sha256").update(verifier).digest("base64url") !== saved.code_challenge) {
+					throw new OAuthError(400, "invalid_grant", "PKCE verification failed.");
+				}
+			} else {
+				if (!registered.client_secret_hash) throw new OAuthError(400, "invalid_grant", "PKCE verification failed.");
+				if (verifier) throw new OAuthError(400, "invalid_request", "code_verifier provided for a flow that did not use PKCE.");
 			}
 			const resource = params.get("resource");
 			if (resource && resource.replace(/\/$/, "") !== saved.resource) throw new OAuthError(400, "invalid_target", "The resource doesn't match the authorization request.");
