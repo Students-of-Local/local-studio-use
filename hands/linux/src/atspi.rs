@@ -16,6 +16,8 @@ pub const TEXT: &str = "org.a11y.atspi.Text";
 pub const EDITABLE: &str = "org.a11y.atspi.EditableText";
 pub const VALUE: &str = "org.a11y.atspi.Value";
 pub const SELECTION: &str = "org.a11y.atspi.Selection";
+pub const TABLE: &str = "org.a11y.atspi.Table";
+pub const TABLE_CELL: &str = "org.a11y.atspi.TableCell";
 const NULL_PATH: &str = "/org/a11y/atspi/null";
 
 /// AtspiStateType bits.
@@ -61,6 +63,10 @@ pub struct Info {
     pub children: Vec<Obj>,
     /// Text of an editable or text element, or a Value's number.
     pub value: Option<String>,
+    /// Table dimensions `(rows, cols)` when the object exposes `org.a11y.atspi.Table`.
+    pub table_size: Option<(i32, i32)>,
+    /// Zero-based `(row, col)` coordinates when the object exposes `org.a11y.atspi.TableCell`.
+    pub cell_pos: Option<(i32, i32)>,
 }
 
 impl Info {
@@ -281,9 +287,62 @@ impl Atspi {
             ifaces,
             children: kids,
             value: None,
+            table_size: None,
+            cell_pos: None,
         };
-        info.value = self.value_of(o, &info).await;
+        let want_table = info.iface(TABLE);
+        let want_cell = info.iface(TABLE_CELL);
+        let val_f = self.value_of(o, &info);
+        let table_f = async {
+            if want_table {
+                self.table_size(o).await
+            } else {
+                None
+            }
+        };
+        let cell_f = async {
+            if want_cell {
+                self.cell_position(o).await
+            } else {
+                None
+            }
+        };
+        let (value, table_size, cell_pos) = futures_util::join!(val_f, table_f, cell_f);
+        info.value = value;
+        info.table_size = table_size;
+        info.cell_pos = cell_pos;
         Ok(info)
+    }
+
+    /// Lightweight post-click probe: role, states, and name with D-Bus errors propagated so teardown never looks like
+    /// a zeroed state change.
+    pub async fn click_probe(&self, o: &Obj) -> Result<(String, u64, String), String> {
+        let role_f = self.role(o);
+        let states_f = self.call::<_, Vec<u32>>(o, ACCESSIBLE, "GetState", &());
+        let name_f = self.prop(o, ACCESSIBLE, "Name");
+        let (role, raw_states, raw_name) = futures_util::join!(role_f, states_f, name_f);
+        let role = role?;
+        let v = raw_states?;
+        let states = v.first().copied().unwrap_or(0) as u64
+            | ((v.get(1).copied().unwrap_or(0) as u64) << 32);
+        let name = String::try_from(raw_name?).unwrap_or_default();
+        Ok((role, states, name))
+    }
+
+    pub async fn table_size(&self, o: &Obj) -> Option<(i32, i32)> {
+        let (r, c) = futures_util::join!(
+            self.prop(o, TABLE, "NRows"),
+            self.prop(o, TABLE, "NColumns")
+        );
+        let rows = r.ok().and_then(|v| i32::try_from(v).ok())?;
+        let cols = c.ok().and_then(|v| i32::try_from(v).ok())?;
+        (rows >= 0 && cols >= 0).then_some((rows, cols))
+    }
+
+    pub async fn cell_position(&self, o: &Obj) -> Option<(i32, i32)> {
+        let v = self.prop(o, TABLE_CELL, "Position").await.ok()?;
+        let (row, col): (i32, i32) = v.try_into().ok()?;
+        (row >= 0 && col >= 0).then_some((row, col))
     }
 
     /// The text an editable or text element holds, or a Value's number; None for anything else.
