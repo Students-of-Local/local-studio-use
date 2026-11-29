@@ -3421,12 +3421,16 @@ test("no password takes an agent's text the page moves there: a wrapper, a compo
 
 test("screenshot with annotate draws ref boxes off-page and lists clickable refs", async () => {
 	await go("");
+	const plainRaw = await mcp.callTool({ name: "screenshot", arguments: {} });
+	assert.equal(plainRaw.isError, undefined, JSON.stringify(plainRaw));
+	const plainImg = plainRaw.content.find((c) => c.type === "image");
 	const beforeCount = await js(`document.querySelectorAll("*").length`);
 	const raw = await mcp.callTool({ name: "screenshot", arguments: { annotate: true } });
 	assert.equal(raw.isError, undefined, JSON.stringify(raw));
 	const img = raw.content.find((c) => c.type === "image");
 	const txt = raw.content.find((c) => c.type === "text")?.text ?? "";
 	assert.ok(img && img.data.length > 200, "annotated image returned");
+	assert.notEqual(img.data, plainImg?.data, "annotated image pixels differ from unannotated screenshot");
 	assert.match(txt, /Annotated elements \(/);
 	const greetRef = /(e\d+) button "Greet"/.exec(txt)?.[1];
 	assert.ok(greetRef, `Greet ref in legend:\n${txt}`);

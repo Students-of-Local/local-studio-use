@@ -1032,6 +1032,7 @@ export const handlers: Record<string, Handler> = {
 			quality: num(params, "quality"),
 		});
 		if (params.annotate !== true) return shotPromise;
+		let annotationError: string | undefined;
 		const [shot, snap] = await Promise.all([
 			shotPromise,
 			snapshot(tabId, {
@@ -1039,9 +1040,12 @@ export const handlers: Record<string, Handler> = {
 				maxNodes: 150,
 				maxTextChars: 0,
 				skip: skipFor(ctx, tabId),
-			}).catch(() => undefined),
+			}).catch((err: unknown) => {
+				annotationError = err instanceof Error ? err.message : String(err);
+				return undefined;
+			}),
 		]);
-		if (!snap) return { ...shot, annotations: [] };
+		if (!snap) return { ...shot, annotations: [], ...(annotationError ? { annotationError } : {}) };
 		const { boxes, annotations } = computeAnnotationBoxes(snap.nodes, snap.viewport, shot, { fullPage, clip });
 		const annotated = await annotateImage(shot, boxes);
 		return { ...shot, ...annotated, annotations };
@@ -1661,27 +1665,7 @@ export const handlers: Record<string, Handler> = {
 	"console.read": async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		const capture = await enableConsoleCapture(tabId);
-		const raw = readConsole(tabId, params.clear === true);
-		const rule = skipFor(ctx, tabId);
-		let entries = raw;
-		if (raw.some((e) => e.frame)) {
-			const kept: typeof raw = [];
-			for (const e of raw) {
-				if (e.frame) {
-					if (await rule(e.frame)) continue;
-					let frame = e.frame;
-					try {
-						frame = new URL(e.frame).origin;
-					} catch {
-						/* keep raw frame label when unparseable */
-					}
-					kept.push({ ...e, frame });
-				} else {
-					kept.push(e);
-				}
-			}
-			entries = kept;
-		}
+		let entries = readConsole(tabId, params.clear === true);
 		if (params.onlyErrors === true) entries = entries.filter((e) => e.level === "error");
 		const pattern = str(params, "pattern");
 		if (pattern) {

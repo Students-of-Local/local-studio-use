@@ -848,9 +848,14 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 					width: number;
 					height: number;
 					annotations?: ScreenshotAnnotation[];
+					annotationError?: string;
 				};
 				const note = "Give click/drag/hover/scroll x/y in this image's pixels; they are mapped to the page for you.";
-				const legend = shot.annotations ? formatAnnotationsLegend(shot.annotations) : "";
+				const legend = shot.annotationError
+					? `\n\nAnnotation skipped: ${shot.annotationError}`
+					: shot.annotations
+						? formatAnnotationsLegend(shot.annotations)
+						: "";
 				return {
 					content: [
 						{ type: "image", data: shot.data, mimeType: shot.mimeType },

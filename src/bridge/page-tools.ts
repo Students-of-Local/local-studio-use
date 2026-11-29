@@ -362,12 +362,17 @@ interface Shot {
 	width: number;
 	height: number;
 	annotations?: ScreenshotAnnotation[];
+	annotationError?: string;
 }
 
 const SHOT_NOTE = "Give act x/y in this image's pixels; they are mapped to the page for you.";
 
 function shotContent(shot: Shot): PageContent[] {
-	const legend = shot.annotations ? formatAnnotationsLegend(shot.annotations) : "";
+	const legend = shot.annotationError
+		? `\n\nAnnotation skipped: ${shot.annotationError}`
+		: shot.annotations
+			? formatAnnotationsLegend(shot.annotations)
+			: "";
 	return [
 		{ type: "image", data: shot.data, mimeType: shot.mimeType },
 		{ type: "text", text: `${shot.width}x${shot.height} screenshot. ${SHOT_NOTE}${legend}` },

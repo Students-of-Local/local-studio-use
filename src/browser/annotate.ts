@@ -179,10 +179,16 @@ export async function annotateImage(
 	if (boxes.length === 0) return shot;
 	const bytes = Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0));
 	const bitmap = await createImageBitmap(new Blob([bytes], { type: shot.mimeType }));
-	const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+	const width = bitmap.width;
+	const height = bitmap.height;
+	const canvas = new OffscreenCanvas(width, height);
 	const ctx = canvas.getContext("2d");
-	if (!ctx) throw new Error("Failed to get canvas context");
-	ctx.drawImage(bitmap, 0, 0);
+	try {
+		if (!ctx) throw new Error("Failed to get canvas context");
+		ctx.drawImage(bitmap, 0, 0);
+	} finally {
+		bitmap.close();
+	}
 
 	const fontSize = 11;
 	const padX = 3;
@@ -206,7 +212,7 @@ export async function annotateImage(
 	for (const box of boxes) {
 		const textW = Math.ceil(ctx.measureText(box.ref).width);
 		const badgeW = textW + padX * 2;
-		const rect = placeBadge(box, badgeW, badgeH, bitmap.width, bitmap.height, used);
+		const rect = placeBadge(box, badgeW, badgeH, width, height, used);
 		used.push(rect);
 		ctx.fillStyle = colorForRole(box.role);
 		ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
@@ -223,5 +229,5 @@ export async function annotateImage(
 	for (let i = 0; i < buffer.length; i += 0x8000) {
 		binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
 	}
-	return { data: btoa(binary), mimeType: shot.mimeType, width: bitmap.width, height: bitmap.height };
+	return { data: btoa(binary), mimeType: shot.mimeType, width, height };
 }
