@@ -123,7 +123,7 @@ pub fn all() -> Vec<Tool> {
             req("value", Str, "The new value."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "press", read_only: false, summary: "Press keys on an element by ref, without posting input to the desktop: Return and Enter run its activate action, space presses it, Escape collapses an expanded control or cancels an enclosing dialog, ctrl+a selects all its text, BackSpace and Delete edit it, and plain characters are inserted at its caret. Other keys answer not_supported, because Linux gives no way to send them to a window in the background.", params: vec![
+        Tool { name: "press", read_only: false, summary: "Press keys on an element by ref, without posting input to the desktop: Return and Enter run its activate action, space presses it, ctrl+a selects all its text, BackSpace and Delete edit it, and plain characters are inserted at its caret. Other keys answer not_supported, because Linux gives no way to send them to a window in the background.", params: vec![
             req("ref", Str, REF_HELP),
             req("key", Str, "Key name with optional modifiers, like Return or ctrl+a; several keys separated by spaces (at most 64)."),
             p("wait", Int, WAIT_HELP),

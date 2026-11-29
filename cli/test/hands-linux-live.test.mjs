@@ -260,6 +260,8 @@ test("snapshot exposes table dimensions, cell coordinates in json, skeleton view
 	assert.match(skel, /skeleton view/);
 	assert.match(skel, /table "Items" \(40x1\)/);
 	assert.doesNotMatch(skel, /cell "Item 1"/);
+	const skelJson = (await ok("snapshot", { window: win, skeleton: true, format: "json" })).data;
+	assert.equal(skelJson.skeleton, true);
 	const id = skel.match(/^snapshot (\S+)/)[1];
 	const tableLine = skel.split("\n").find((l) => /table "Items"/.test(l));
 	const tableRef = `@${id}:e${tableLine.match(/\[(\d+)\]/)[1]}`;
@@ -271,6 +273,10 @@ test("snapshot exposes table dimensions, cell coordinates in json, skeleton view
 	assert.ok(firstCell, JSON.stringify(jsonSnap.tree.slice(0, 3)));
 	assert.equal(firstCell.row, 0);
 	assert.equal(firstCell.col, 0);
+	// root + since is explicitly rejected, and root/skeleton snapshots must not overwrite the window diff baseline.
+	assertError(await s.call("snapshot", { root: tableRef, since: "latest" }), "bad_arguments");
+	const diffAfterRoot = await rows({ window: win, since: "latest" });
+	assert.match(diffAfterRoot, /\(none\)/, `root/skeleton must preserve last_rows baseline:\n${diffAfterRoot}`);
 });
 
 test("snapshot since latest lists only what changed", { skip }, async () => {

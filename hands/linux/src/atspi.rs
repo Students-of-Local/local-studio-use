@@ -258,6 +258,10 @@ impl Atspi {
 
     /// Everything a row needs, in one concurrent round.
     pub async fn info(&self, o: &Obj, children: bool) -> Result<Info, String> {
+        self.info_opts(o, children, true).await
+    }
+
+    async fn info_opts(&self, o: &Obj, children: bool, query_cells: bool) -> Result<Info, String> {
         let role = self.role(o);
         let name = self.name(o);
         let desc = async {
@@ -291,7 +295,7 @@ impl Atspi {
             cell_pos: None,
         };
         let want_table = info.iface(TABLE);
-        let want_cell = info.iface(TABLE_CELL);
+        let want_cell = query_cells && info.iface(TABLE_CELL);
         let val_f = self.value_of(o, &info);
         let table_f = async {
             if want_table {
@@ -312,6 +316,16 @@ impl Atspi {
         info.table_size = table_size;
         info.cell_pos = cell_pos;
         Ok(info)
+    }
+
+    /// Lightweight post-click probe: only states and accessible name (no children, value, or table queries).
+    pub async fn click_probe(&self, o: &Obj) -> Result<(u64, String), String> {
+        let role = self.role(o);
+        let states = self.states(o);
+        let name = self.name(o);
+        let (role, states, name) = futures_util::join!(role, states, name);
+        role?;
+        Ok((states, name))
     }
 
     pub async fn table_size(&self, o: &Obj) -> Option<(i32, i32)> {
@@ -589,8 +603,18 @@ impl Atspi {
 
     /// The tree under `root`, read level by level with every call of a level in flight at once.
     pub async fn walk(&self, root: &Obj, max_depth: usize, cap: usize) -> Tree {
+        self.walk_mode(root, max_depth, cap, false).await
+    }
+
+    /// Skeleton tree walk: skips descending into data containers (`table`, `tree`, `tree table`, `list`) once their
+    /// container metadata and child count are read, preserving the node budget for sibling landmarks across the window.
+    pub async fn walk_skeleton(&self, root: &Obj, max_depth: usize, cap: usize) -> Tree {
+        self.walk_mode(root, max_depth, cap, true).await
+    }
+
+    async fn walk_mode(&self, root: &Obj, max_depth: usize, cap: usize, skeleton: bool) -> Tree {
         let mut tree = Tree { nodes: vec![] };
-        let Ok(info) = self.info(root, true).await else {
+        let Ok(info) = self.info_opts(root, true, !skeleton).await else {
             return tree;
         };
         tree.nodes.push(Node {
@@ -610,12 +634,22 @@ impl Atspi {
                 if !showing {
                     continue;
                 }
+                if skeleton
+                    && i != 0
+                    && matches!(
+                        tree.nodes[i].info.role.as_str(),
+                        "table" | "tree" | "tree table" | "list"
+                    )
+                {
+                    continue;
+                }
                 for c in tree.nodes[i].info.children.clone() {
                     next.push((i, c));
                 }
             }
             next.truncate(cap.saturating_sub(tree.nodes.len()));
-            let infos = join_all(next.iter().map(|(_, o)| self.info(o, true))).await;
+            let infos =
+                join_all(next.iter().map(|(_, o)| self.info_opts(o, true, !skeleton))).await;
             let mut new_level = vec![];
             for ((parent, obj), info) in next.into_iter().zip(infos) {
                 let Ok(info) = info else { continue };
