@@ -301,7 +301,7 @@ for (const theme of ["light", "dark"]) {
 			await page.getByRole("button", { name: "New code", exact: true }).click();
 			await page.locator("[data-connect-code]", { hasText: "TK-9PQM-4RTX" }).waitFor();
 			assert.match(await page.locator('[role="timer"]').textContent(), /Expires in (9:5\d|10:00)/);
-			assert.deepEqual(await page.locator("[data-assistant]").evaluateAll((els) => els.map((e) => e.dataset.assistant)), ["claude", "chatgpt", "grok"]);
+			assert.deepEqual(await page.locator("[data-assistant]").evaluateAll((els) => els.map((e) => e.dataset.assistant)), ["claude", "chatgpt", "grok", "gemini"]);
 			assert.match(await page.locator('[data-copy="address"] code').textContent(), /^https:\/\/laptop\.tail1a2b\.ts\.net:8443\/mcp$/);
 			assert.match(await page.locator("[data-no-passcode]").textContent(), /No passcode was made here/);
 			assert.match(await page.locator("[data-checks] summary").textContent(), /Every check passed/);
