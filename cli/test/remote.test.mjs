@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { writeTailscaleStub } from "./helpers/tailscale-stub.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { buildSync } from "esbuild";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "dist", "index.js");
@@ -656,7 +657,9 @@ test("serve --public-url: Gemini dynamic client registration and OAuth code exch
 		const r = spawnSync(process.execPath, [cli, ...args], { env: oenv, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" });
 		return { code: r.status, out: `${r.stdout}${r.stderr}` };
 	};
-	assert.equal(run(["token", "passcode"]).code, 0);
+	const passRes = run(["token", "passcode", "--json"]);
+	assert.equal(passRes.code, 0);
+	const durablePasscode = JSON.parse(passRes.out).passcode;
 	const srv = spawn(process.execPath, [cli, "serve", "--port", String(port), "--public-url", base], { env: oenv });
 	try {
 		await new Promise((resolve, reject) => {
@@ -737,6 +740,156 @@ test("serve --public-url: Gemini dynamic client registration and OAuth code exch
 		const names = (await mcp.listTools()).tools.map((t) => t.name);
 		assert.ok(names.includes("read_page"));
 		await mcp.close();
+
+		// Pre-registered Gemini OAuth client ID + secret: works for any Google redirect URI without PKCE,
+		// still requires a connect code on first approval, and still blocks non-Google redirect hosts.
+		const oauthModule = join(here, "..", "src", "oauth.ts");
+		const oauthBundle = join(home, "oauth-helper.mjs");
+		buildSync({ entryPoints: [oauthModule], outfile: oauthBundle, bundle: true, platform: "node", format: "esm" });
+		const createdRes = spawnSync(
+			process.execPath,
+			["--input-type=module", "-e", `import { createOAuthClient } from ${JSON.stringify(oauthBundle)}; console.log(JSON.stringify(createOAuthClient({ preset: "gemini" })));`],
+			{ env: oenv, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" },
+		);
+		assert.equal(createdRes.status, 0, `${createdRes.stdout}${createdRes.stderr}`);
+		const pre = JSON.parse(createdRes.stdout);
+		assert.match(pre.client_id, /^tkc_/);
+		assert.match(pre.client_secret, /^tks_/);
+		assert.equal(pre.client_name, "Gemini");
+
+		// Unauthorized host is still refused even for a pre-registered Gemini client.
+		assert.equal(
+			(await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pre.client_id, redirect_uri: "https://evil.googleusercontent.com/r/x" })}`)).status,
+			400,
+		);
+		// Public DCR client still cannot skip PKCE.
+		const pubReg = await (await register(["https://claude.ai/api/mcp/auth_callback"])).json();
+		const pubNoPkce = await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pubReg.client_id, redirect_uri: "https://claude.ai/api/mcp/auth_callback" })}`, { redirect: "manual" });
+		assert.equal(pubNoPkce.status, 302);
+		assert.match(pubNoPkce.headers.get("location") ?? "", /error=invalid_request/);
+
+		// Confidential Gemini client without PKCE on a brand-new user_bound_custom-mcp callback.
+		const dynamicCallback = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-9988776655443322";
+		const preConsent = await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pre.client_id, redirect_uri: dynamicCallback, state: "g2" })}`);
+		assert.equal(preConsent.status, 200);
+		const preSigned = /name="request" value="([^"]+)"/.exec(await preConsent.text())?.[1];
+		assert.ok(preSigned);
+		// First approval rejects the durable passcode alone and re-renders the consent form (describeSigned).
+		const wrongPass = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", preSigned], ["passcode", durablePasscode], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		assert.equal(wrongPass.status, 401);
+		assert.match(await wrongPass.text(), /one-time connect code/);
+
+		const preCode = /TK-[A-Z0-9]{4}-[A-Z0-9]{4}/.exec(run(["token", "approval-code"]).out)?.[0];
+		const preApprove = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", preSigned], ["passcode", preCode], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		assert.equal(preApprove.status, 302);
+		const preAuthCode = new URL(preApprove.headers.get("location")).searchParams.get("code");
+		assert.ok(preAuthCode);
+		// Wrong client_secret is refused on /token.
+		const badSecretTok = await fetch(`${base}/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code: preAuthCode,
+				redirect_uri: dynamicCallback,
+				client_id: pre.client_id,
+				client_secret: "tks_wrong",
+			}),
+		});
+		assert.equal(badSecretTok.status, 401);
+
+		// Re-issue a code (single-use code was consumed above) and reject stray code_verifier when PKCE was not used.
+		const preConsent2 = await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pre.client_id, redirect_uri: dynamicCallback, state: "g3" })}`);
+		const preSigned2 = /name="request" value="([^"]+)"/.exec(await preConsent2.text())?.[1];
+		const preApprove2 = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", preSigned2], ["passcode", durablePasscode], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		const preAuthCode2 = new URL(preApprove2.headers.get("location")).searchParams.get("code");
+		const strayVerifier = await fetch(`${base}/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code: preAuthCode2,
+				redirect_uri: dynamicCallback,
+				client_id: pre.client_id,
+				client_secret: pre.client_secret,
+				code_verifier: verifier,
+			}),
+		});
+		assert.equal(strayVerifier.status, 400);
+
+		// Valid non-PKCE client_secret_post exchange works and calls /mcp.
+		const preConsent3 = await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pre.client_id, redirect_uri: dynamicCallback, state: "g4" })}`);
+		const preSigned3 = /name="request" value="([^"]+)"/.exec(await preConsent3.text())?.[1];
+		const preApprove3 = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", preSigned3], ["passcode", durablePasscode], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		const preAuthCode3 = new URL(preApprove3.headers.get("location")).searchParams.get("code");
+		const preTok = await fetch(`${base}/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code: preAuthCode3,
+				redirect_uri: dynamicCallback,
+				client_id: pre.client_id,
+				client_secret: pre.client_secret,
+			}),
+		});
+		assert.equal(preTok.status, 200);
+		const preGrant = await preTok.json();
+		assert.match(preGrant.access_token, /^tko_/);
+		const preMcp = new Client({ name: "gemini-pre-test", version: "0.0.0" });
+		await preMcp.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${preGrant.access_token}` } } }));
+		assert.ok((await preMcp.listTools()).tools.some((t) => t.name === "read_page"));
+		await preMcp.close();
+
+		// Confidential client with 44-char "=" padded S256 code_challenge verifies PKCE normally.
+		const paddedConsent = await fetch(`${base}/authorize?${new URLSearchParams({ response_type: "code", client_id: pre.client_id, redirect_uri: dynamicCallback, code_challenge: `${challenge}=`, code_challenge_method: "S256", state: "g5" })}`);
+		assert.equal(paddedConsent.status, 200);
+		const paddedSigned = /name="request" value="([^"]+)"/.exec(await paddedConsent.text())?.[1];
+		const paddedApprove = await fetch(`${base}/authorize`, {
+			method: "POST",
+			redirect: "manual",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams([["request", paddedSigned], ["passcode", durablePasscode], ["scope", "browser.read"], ["decision", "allow"]]),
+		});
+		const paddedCode = new URL(paddedApprove.headers.get("location")).searchParams.get("code");
+		const paddedTok = await fetch(`${base}/token`, {
+			method: "POST",
+			headers: { "content-type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				code: paddedCode,
+				redirect_uri: dynamicCallback,
+				client_id: pre.client_id,
+				client_secret: pre.client_secret,
+				code_verifier: verifier,
+			}),
+		});
+		assert.equal(paddedTok.status, 200);
+
+		// Listed by `token clients` and removable via `token revoke`.
+		const listed = JSON.parse(run(["token", "clients", "--json"]).out);
+		assert.ok(listed.some((cl) => cl.client_id === pre.client_id && cl.redirect_hosts.includes("oauth-redirect.googleusercontent.com")));
+		assert.equal(run(["token", "revoke", pre.client_id]).code, 0);
 	} finally {
 		srv.kill();
 	}
