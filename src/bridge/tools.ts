@@ -24,7 +24,7 @@ import {
 	networkCapturing,
 	openDialog,
 	pressKey,
-	readConsole,
+	readConsoleFiltered,
 	readNetwork,
 	readNetworkDetail,
 	reattach,
@@ -1677,8 +1677,10 @@ export const handlers: Record<string, Handler> = {
 
 	"console.read": async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
-		const capture = await enableConsoleCapture(tabId);
-		let entries = readConsole(tabId, params.clear === true);
+		const rule = skipFor(ctx, tabId);
+		const allowFrame = async (url: string) => !(await rule(url));
+		const capture = await enableConsoleCapture(tabId, allowFrame);
+		let entries = await readConsoleFiltered(tabId, params.clear === true, allowFrame);
 		if (params.onlyErrors === true) entries = entries.filter((e) => e.level === "error");
 		const pattern = str(params, "pattern");
 		if (pattern) {

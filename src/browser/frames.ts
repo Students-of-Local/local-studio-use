@@ -9,7 +9,7 @@
  * the top document. A frame's elements get refs with the frame's tag in front ("fk3z9e123"); the
  * tag is a hash of the frame's id, so a ref finds its frame again with no state kept here.
  */
-import { cdpSend, cdpSendSession, onDebuggerSessionEnd } from "./cdp.js";
+import { cdpSend, cdpSendSession, getIframeChildren, primeIframeAutoAttach } from "./cdp.js";
 
 export interface PageFrame {
 	/** Ref prefix: "f" and four base-36 characters. */
@@ -99,67 +99,8 @@ export interface Missed {
 	tags: Set<string>;
 }
 
-interface Child {
-	sessionId: string;
-	url: string;
-	/** The session that announced it: the tab's (undefined) or a parent frame's. */
-	parent?: string;
-}
-
-/** Out-of-process frames per tab: target id (the frame's id) to its session. */
-const children = new Map<number, Map<string, Child>>();
-/** Tabs whose auto-attach this worker turned on, so every frame was announced to it. */
-const primed = new Set<number>();
-let installed = false;
-
-const AUTO = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
-
-function install(): void {
-	if (installed) return;
-	installed = true;
-	chrome.debugger.onEvent.addListener((source, method, params) => {
-		const tabId = source.tabId;
-		if (tabId === undefined) return;
-		if (method === "Target.attachedToTarget") {
-			const p = params as { sessionId?: string; targetInfo?: { targetId?: string; type?: string; url?: string } };
-			if (p.targetInfo?.type !== "iframe" || !p.sessionId || !p.targetInfo.targetId) return;
-			const map = children.get(tabId) ?? new Map<string, Child>();
-			children.set(tabId, map);
-			map.set(p.targetInfo.targetId, {
-				sessionId: p.sessionId,
-				url: p.targetInfo.url ?? "",
-				parent: source.sessionId,
-			});
-			// A frame inside it announces its own frames. A box it opens keeps its session (cdp.ts PageDialog.sessionId).
-			void cdpSendSession(tabId, p.sessionId, "Target.setAutoAttach", AUTO).catch(() => undefined);
-			void cdpSendSession(tabId, p.sessionId, "Page.enable").catch(() => undefined);
-		} else if (method === "Target.detachedFromTarget") {
-			const p = params as { sessionId?: string };
-			const map = children.get(tabId);
-			for (const [id, c] of map ?? []) if (c.sessionId === p.sessionId) map?.delete(id);
-		} else if (method === "Target.targetInfoChanged") {
-			const p = params as { targetInfo?: { targetId?: string; url?: string } };
-			const c = p.targetInfo?.targetId ? children.get(tabId)?.get(p.targetInfo.targetId) : undefined;
-			if (c && p.targetInfo?.url) c.url = p.targetInfo.url;
-		}
-	});
-	const forget = (tabId: number) => {
-		children.delete(tabId);
-		primed.delete(tabId);
-	};
-	onDebuggerSessionEnd(forget);
-	chrome.tabs.onRemoved.addListener(forget);
-}
-
-async function prime(tabId: number): Promise<void> {
-	install();
-	if (primed.has(tabId)) return;
-	// A worker that restarted lost the sessions while the browser kept auto-attach on: off and on
-	// again, so each frame is announced to this worker.
-	await cdpSend(tabId, "Target.setAutoAttach", { ...AUTO, autoAttach: false }).catch(() => undefined);
-	children.delete(tabId);
-	await cdpSend(tabId, "Target.setAutoAttach", AUTO);
-	primed.add(tabId);
+async function prime(tabId: number, rule: FrameRule): Promise<void> {
+	await primeIframeAutoAttach(tabId, async (url) => (await rule(url)) === undefined);
 }
 
 /** A short, stable tag for a frame id. */
@@ -195,7 +136,7 @@ export async function crossOriginFrames(
 	rule: FrameRule = FRAMES_CLOSED,
 ): Promise<PageFrame[] & { missed?: Missed }> {
 	const end = Date.now() + FRAMES_MS;
-	await prime(tabId);
+	await prime(tabId, rule);
 	// Announcements arrive just after auto-attach turns on: wait until every frame the browser
 	// knows of is accounted for, briefly.
 	const expected = (await chrome.webNavigation.getAllFrames({ tabId }).catch(() => null))?.length ?? 0;
@@ -222,7 +163,7 @@ async function collect(
 	const missed: Missed = { all: false, tags: new Set() };
 	// Every frame looked at or left out is counted, so the caller stops waiting once all are.
 	let seen = 0;
-	const kids = [...(children.get(tabId) ?? new Map<string, Child>())];
+	const kids = getIframeChildren(tabId);
 	const kidsOf = (sessionId: string | undefined) => kids.filter(([, c]) => c.parent === sessionId);
 	/** A frame not answered for: it, the frames in its tree and those in sessions inside it. */
 	const lost = (id: string, t?: TreeNode | null) => {
@@ -325,7 +266,9 @@ async function collect(
 	if (!top) return { frames, seen: Number.POSITIVE_INFINITY, missed: { all: true, tags: new Set() } };
 	await session(undefined, top.frameTree, undefined);
 	if (fast.length) await new Promise((done) => setTimeout(done, Math.min(DETACH_MS, Math.max(0, end - Date.now()))));
-	for (const [id, unknown] of fast) if (children.get(tabId)?.has(id)) unknown();
+	for (const [id, unknown] of fast) {
+		if (getIframeChildren(tabId).some(([k]) => k === id)) unknown();
+	}
 	return { frames, seen, missed };
 }
 
