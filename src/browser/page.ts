@@ -8,7 +8,7 @@
 import { isGuardedUrl } from "../bridge/permissions.js";
 import { type HardLimit, textLimit } from "../bridge/risk-rules.js";
 import type { SignInFields, SignInValues } from "../handback/sign-in.js";
-import { cdpSend, cdpSendSession, isRestrictedUrl } from "./cdp.js";
+import { cdpSend, cdpSendSession, isRestrictedUrl, restrictedReason } from "./cdp.js";
 import {
 	bounded,
 	crossOriginFrames,
@@ -67,7 +67,7 @@ export async function runInPage<T = unknown>(
 ): Promise<T> {
 	const tab = await chrome.tabs.get(tabId);
 	if (tab.url && isRestrictedUrl(tab.url)) {
-		throw new Error(`Cannot run scripts on ${tab.url}: browser-internal pages are protected.`);
+		throw new Error(`Cannot run scripts on ${tab.url}: ${restrictedReason(tab.url)}.`);
 	}
 	const wrapped = wrapCode(code);
 	// userScripts needs the "Allow user scripts" toggle; without it, evaluate through the

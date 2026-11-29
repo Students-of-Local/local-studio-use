@@ -16,6 +16,10 @@ const bannedTabs = new Set<number>();
 const attachedTabs = new Set<number>();
 let listenersInstalled = false;
 
+export function isWebStoreUrl(url: string): boolean {
+	return url.startsWith("https://chrome.google.com/webstore") || url.startsWith("https://chromewebstore.google.com");
+}
+
 export function isRestrictedUrl(url: string): boolean {
 	return (
 		url.startsWith("chrome://") ||
@@ -27,9 +31,15 @@ export function isRestrictedUrl(url: string): boolean {
 		url.startsWith("opera://") ||
 		url.startsWith("about:") ||
 		url.startsWith("devtools://") ||
-		url.startsWith("https://chrome.google.com/webstore") ||
-		url.startsWith("https://chromewebstore.google.com")
+		isWebStoreUrl(url)
 	);
+}
+
+/** Why Chrome refuses extensions on a restricted URL, in plain words for the error message. */
+export function restrictedReason(url: string): string {
+	return isWebStoreUrl(url)
+		? "Chrome blocks extensions on the Chrome Web Store"
+		: "browser-internal pages are protected";
 }
 
 // ---- JavaScript dialogs ---------------------------------------------------------
@@ -1028,24 +1038,64 @@ export interface NetworkEntry {
 
 const consoleBuffers = new Map<number, ConsoleBuffer>();
 const networkBuffers = new Map<number, Map<string, NetworkEntry>>();
-let captureListenerInstalled = false;
+/** Out-of-process iframe sessions per tab (sessionId -> targetId + URL) for cross-origin console capture. */
+const iframeSessions = new Map<number, Map<string, { targetId: string; url: string }>>();
+const IFRAME_AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+const isWebFrameUrl = (url: string) => /^(https?|file):/i.test(url);
+let captureListenerOn: unknown;
 
 function installCaptureListener(): void {
-	if (captureListenerInstalled) return;
-	captureListenerInstalled = true;
+	if (captureListenerOn === chrome.debugger) return;
+	captureListenerOn = chrome.debugger;
+	iframeSessions.clear();
 	chrome.debugger.onEvent.addListener((source, method, params) => {
 		const tabId = source.tabId;
 		if (tabId === undefined) return;
 		const p = (params ?? {}) as Record<string, unknown>;
-		// A frame's own session (frames.ts) detaching or crashing is that frame's, not the tab's.
-		if ((source as { sessionId?: string }).sessionId) return;
-		if (method === "Inspector.detached") {
-			noteCaptureStopped(tabId, `the page's inspector detached (${String(p.reason ?? "unknown reason")})`);
-		} else if (method === "Inspector.targetCrashed") {
-			noteCaptureStopped(tabId, "the page crashed");
-		} else if (method === "Runtime.consoleAPICalled") {
+		const sessionId = (source as { sessionId?: string }).sessionId;
+		if (method === "Target.attachedToTarget") {
+			const info = p.targetInfo as { targetId?: string; type?: string; url?: string } | undefined;
+			const childSession = typeof p.sessionId === "string" ? p.sessionId : undefined;
+			if (info?.type !== "iframe" || !childSession || !info.targetId) return;
+			const url = info.url ?? "";
+			const map = iframeSessions.get(tabId) ?? new Map<string, { targetId: string; url: string }>();
+			iframeSessions.set(tabId, map);
+			map.set(childSession, { targetId: info.targetId, url });
+			if (consoleBuffers.has(tabId) && (!url || url === "about:blank" || isWebFrameUrl(url))) {
+				void cdpSendSession(tabId, childSession, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).catch(() => undefined);
+				void cdpSendSession(tabId, childSession, "Runtime.enable").catch(() => undefined);
+			}
+			return;
+		}
+		if (method === "Target.detachedFromTarget") {
+			const childSession = typeof p.sessionId === "string" ? p.sessionId : undefined;
+			if (childSession) iframeSessions.get(tabId)?.delete(childSession);
+			return;
+		}
+		if (method === "Target.targetInfoChanged") {
+			const info = p.targetInfo as { targetId?: string; url?: string } | undefined;
+			if (!info?.targetId || !info.url) return;
+			const map = iframeSessions.get(tabId);
+			if (!map) return;
+			for (const [sid, entry] of map) {
+				if (entry.targetId !== info.targetId) continue;
+				const prev = entry.url;
+				entry.url = info.url;
+				if (consoleBuffers.has(tabId) && !isWebFrameUrl(prev) && isWebFrameUrl(info.url)) {
+					void cdpSendSession(tabId, sid, "Runtime.enable").catch(() => undefined);
+				}
+			}
+			return;
+		}
+		if (method === "Runtime.consoleAPICalled") {
 			const buf = consoleBuffers.get(tabId);
 			if (!buf) return;
+			let frame: string | undefined;
+			if (sessionId) {
+				const url = iframeSessions.get(tabId)?.get(sessionId)?.url ?? "";
+				if (!isWebFrameUrl(url)) return;
+				frame = url;
+			}
 			const args = (p.args as Array<{ value?: unknown; description?: string }>) ?? [];
 			const text = args.map((a) => (a.value !== undefined ? String(a.value) : (a.description ?? ""))).join(" ");
 			buf.add({
@@ -1053,10 +1103,19 @@ function installCaptureListener(): void {
 				text,
 				timestamp: typeof p.timestamp === "number" ? p.timestamp : Date.now(),
 				contextId: typeof p.executionContextId === "number" ? p.executionContextId : undefined,
+				...(frame ? { frame } : {}),
 			});
-		} else if (method === "Runtime.exceptionThrown") {
+			return;
+		}
+		if (method === "Runtime.exceptionThrown") {
 			const buf = consoleBuffers.get(tabId);
 			if (!buf) return;
+			let frame: string | undefined;
+			if (sessionId) {
+				const url = iframeSessions.get(tabId)?.get(sessionId)?.url ?? "";
+				if (!isWebFrameUrl(url)) return;
+				frame = url;
+			}
 			const details = p.exceptionDetails as
 				| { text?: string; exception?: { description?: string }; executionContextId?: number }
 				| undefined;
@@ -1065,7 +1124,16 @@ function installCaptureListener(): void {
 				text: details?.exception?.description ?? details?.text ?? "Uncaught exception",
 				timestamp: typeof p.timestamp === "number" ? p.timestamp : Date.now(),
 				contextId: details?.executionContextId,
+				...(frame ? { frame } : {}),
 			});
+			return;
+		}
+		// A frame's own session (frames.ts) detaching or crashing is that frame's, not the tab's.
+		if (sessionId) return;
+		if (method === "Inspector.detached") {
+			noteCaptureStopped(tabId, `the page's inspector detached (${String(p.reason ?? "unknown reason")})`);
+		} else if (method === "Inspector.targetCrashed") {
+			noteCaptureStopped(tabId, "the page crashed");
 		} else if (method === "Network.requestWillBeSent") {
 			const buf = networkBuffers.get(tabId);
 			if (!buf) return;
@@ -1097,6 +1165,7 @@ function installCaptureListener(): void {
 	chrome.tabs.onRemoved.addListener((tabId) => {
 		consoleBuffers.delete(tabId);
 		networkBuffers.delete(tabId);
+		iframeSessions.delete(tabId);
 		pendingGaps.delete(tabId);
 		void forgetCaptureMarker(tabId);
 	});
@@ -1156,6 +1225,7 @@ export function onDebuggerSessionEnd(fn: (tabId: number) => void): void {
 
 /** Record that capture on this tab ended just now, for each kind that was on. */
 function noteCaptureStopped(tabId: number, reason: string): void {
+	iframeSessions.delete(tabId);
 	for (const fn of sessionEndWatchers) fn(tabId);
 	const gap: CaptureGap = { at: Date.now(), reason };
 	const kinds: CaptureKind[] = [];
@@ -1253,6 +1323,13 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 			// Runtime still on there would not replay. Off and on makes the browser send its history.
 			if (gaps.length > 0) await sendRaw(tabId, "Runtime.disable").catch(() => undefined);
 			await send(tabId, "Runtime.enable");
+			// Auto-attach out-of-process iframes so cross-origin frame console logs and exceptions are captured too.
+			await sendRaw(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).catch(() => undefined);
+			for (const [sid, entry] of iframeSessions.get(tabId) ?? []) {
+				if (!entry.url || entry.url === "about:blank" || isWebFrameUrl(entry.url)) {
+					void cdpSendSession(tabId, sid, "Runtime.enable").catch(() => undefined);
+				}
+			}
 		}
 	} catch (err) {
 		// Not capturing: keep what was reported, so the next read tries again and says it.

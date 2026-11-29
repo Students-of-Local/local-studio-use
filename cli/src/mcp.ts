@@ -11,7 +11,14 @@ import { ASK_USER_INSTRUCTION, registerAskUser } from "./ask.ts";
 import { registerLinks } from "./links.ts";
 import { waitForUser } from "./handback.ts";
 import { type FilesTool, registerFiles } from "./files-tool.ts";
-import { formatNodes, formatSnapshot, oneLine, type SnapNode } from "../../src/bridge/format.ts";
+import {
+	formatAnnotationsLegend,
+	formatNodes,
+	formatSnapshot,
+	oneLine,
+	type ScreenshotAnnotation,
+	type SnapNode,
+} from "../../src/bridge/format.ts";
 import { FILE_ASK_TIMEOUT_MS } from "../../src/bridge/protocol.ts";
 import { byteSize } from "./saved-files.ts";
 import { registerThreadTools, THREADS_INSTRUCTION } from "./threads.ts";
@@ -821,15 +828,16 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"screenshot",
 		{
 			title: "Screenshot",
-			description: "JPEG of your tab, even while hidden. For layout, charts and canvas apps; read_page and get_page_text are cheaper for text. Its pixel x/y can go straight to click, drag, hover and scroll. Example: {} or {\"fullPage\":true}",
+			description: "JPEG of your tab, even while hidden. For layout, charts and canvas; read_page is cheaper for text. Pixel x/y go to click/drag/hover/scroll. Example: {} or {\"annotate\":true}",
 			inputSchema: {
 				tabId,
-				fullPage: z.boolean().optional().describe("Capture the whole page, not just the viewport"),
+				fullPage: z.boolean().optional().describe("Capture the whole page"),
+				annotate: z.boolean().optional().describe("Draw ref boxes onto the image"),
 				maxWidth: z
 					.number()
 					.int()
 					.optional()
-					.describe("Image width (default: viewport width, max 1280, so its x/y can be clicked)"),
+					.describe("Image width (default: viewport width, max 1280)"),
 			},
 		},
 		async (args) => {
@@ -839,12 +847,14 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 					mimeType: string;
 					width: number;
 					height: number;
+					annotations?: ScreenshotAnnotation[];
 				};
 				const note = "Give click/drag/hover/scroll x/y in this image's pixels; they are mapped to the page for you.";
+				const legend = shot.annotations ? formatAnnotationsLegend(shot.annotations) : "";
 				return {
 					content: [
 						{ type: "image", data: shot.data, mimeType: shot.mimeType },
-						{ type: "text", text: `${shot.width}x${shot.height} screenshot. ${note}` },
+						{ type: "text", text: `${shot.width}x${shot.height} screenshot. ${note}${legend}` },
 					],
 				};
 			} catch (err) {

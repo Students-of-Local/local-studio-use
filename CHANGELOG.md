@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page and capture iframe console logs.
 - One list of chats with the Local Studio app. Side panel chats are threads in the app and go on in either place; the app's threads are in Past
   chats. Settings > Privacy > "Same chats in the Local Studio app" turns it off. Decision D75.
 - Agents can open a settings page for you (`open_settings`) and give you buttons that open an app, a file, a folder or a page of your computer's

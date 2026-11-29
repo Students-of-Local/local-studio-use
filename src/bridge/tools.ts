@@ -4,6 +4,7 @@
  * changes the active tab except `tabs.show`.
  */
 
+import { annotateImage, computeAnnotationBoxes } from "../browser/annotate.js";
 import { CaptureError } from "../browser/capture.js";
 import { captures } from "../browser/capture-chrome.js";
 import {
@@ -1022,14 +1023,28 @@ export const handlers: Record<string, Handler> = {
 	screenshot: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		const clip = params.clip as { x: number; y: number; width: number; height: number } | undefined;
-		const shot = await captureScreenshot(tabId, {
+		const fullPage = params.fullPage === true;
+		const shotPromise = captureScreenshot(tabId, {
 			maxWidth: num(params, "maxWidth"),
-			fullPage: params.fullPage === true,
+			fullPage,
 			clip,
 			format: str(params, "format") === "png" ? "png" : "jpeg",
 			quality: num(params, "quality"),
 		});
-		return shot;
+		if (params.annotate !== true) return shotPromise;
+		const [shot, snap] = await Promise.all([
+			shotPromise,
+			snapshot(tabId, {
+				filter: "interactive",
+				maxNodes: 150,
+				maxTextChars: 0,
+				skip: skipFor(ctx, tabId),
+			}).catch(() => undefined),
+		]);
+		if (!snap) return { ...shot, annotations: [] };
+		const { boxes, annotations } = computeAnnotationBoxes(snap.nodes, snap.viewport, shot, { fullPage, clip });
+		const annotated = await annotateImage(shot, boxes);
+		return { ...shot, ...annotated, annotations };
 	},
 
 	"screencast.start": async (ctx, params) => {
@@ -1646,7 +1661,27 @@ export const handlers: Record<string, Handler> = {
 	"console.read": async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		const capture = await enableConsoleCapture(tabId);
-		let entries = readConsole(tabId, params.clear === true);
+		const raw = readConsole(tabId, params.clear === true);
+		const rule = skipFor(ctx, tabId);
+		let entries = raw;
+		if (raw.some((e) => e.frame)) {
+			const kept: typeof raw = [];
+			for (const e of raw) {
+				if (e.frame) {
+					if (await rule(e.frame)) continue;
+					let frame = e.frame;
+					try {
+						frame = new URL(e.frame).origin;
+					} catch {
+						/* keep raw frame label when unparseable */
+					}
+					kept.push({ ...e, frame });
+				} else {
+					kept.push(e);
+				}
+			}
+			entries = kept;
+		}
 		if (params.onlyErrors === true) entries = entries.filter((e) => e.level === "error");
 		const pattern = str(params, "pattern");
 		if (pattern) {

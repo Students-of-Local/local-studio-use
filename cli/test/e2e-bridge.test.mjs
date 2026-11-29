@@ -3418,3 +3418,20 @@ test("no password takes an agent's text the page moves there: a wrapper, a compo
 	await tool("type", { selector: "#note", text: "x" });
 	assert.deepEqual(await js(`[document.getElementById("nick").value, document.getElementById("show").checked, document.getElementById("note").textContent.includes("x")]`), ["Al", true, true]);
 });
+
+test("screenshot with annotate draws ref boxes off-page and lists clickable refs", async () => {
+	await go("");
+	const beforeCount = await js(`document.querySelectorAll("*").length`);
+	const raw = await mcp.callTool({ name: "screenshot", arguments: { annotate: true } });
+	assert.equal(raw.isError, undefined, JSON.stringify(raw));
+	const img = raw.content.find((c) => c.type === "image");
+	const txt = raw.content.find((c) => c.type === "text")?.text ?? "";
+	assert.ok(img && img.data.length > 200, "annotated image returned");
+	assert.match(txt, /Annotated elements \(/);
+	const greetRef = /(e\d+) button "Greet"/.exec(txt)?.[1];
+	assert.ok(greetRef, `Greet ref in legend:\n${txt}`);
+	const afterCount = await js(`document.querySelectorAll("*").length`);
+	assert.equal(afterCount, beforeCount, "annotate does not mutate the page DOM");
+	await tool("click", { ref: greetRef });
+	assert.equal(await js(`document.getElementById("out").textContent`), "Hello, !");
+});
