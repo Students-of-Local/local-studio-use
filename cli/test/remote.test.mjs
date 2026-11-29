@@ -14,7 +14,6 @@ import { fileURLToPath } from "node:url";
 import { writeTailscaleStub } from "./helpers/tailscale-stub.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { buildSync } from "esbuild";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "dist", "index.js");
@@ -741,18 +740,13 @@ test("serve --public-url: Gemini dynamic client registration and OAuth code exch
 		assert.ok(names.includes("read_page"));
 		await mcp.close();
 
-		// Pre-registered Gemini OAuth client ID + secret: works for any Google redirect URI without PKCE,
+		// Pre-registered Gemini OAuth client ID + secret via CLI `token oauth-client`: works for any Google redirect URI without PKCE,
 		// still requires a connect code on first approval, and still blocks non-Google redirect hosts.
-		const oauthModule = join(here, "..", "src", "oauth.ts");
-		const oauthBundle = join(home, "oauth-helper.mjs");
-		buildSync({ entryPoints: [oauthModule], outfile: oauthBundle, bundle: true, platform: "node", format: "esm" });
-		const createdRes = spawnSync(
-			process.execPath,
-			["--input-type=module", "-e", `import { createOAuthClient } from ${JSON.stringify(oauthBundle)}; console.log(JSON.stringify(createOAuthClient({ preset: "gemini" })));`],
-			{ env: oenv, encoding: "utf8", timeout: 10_000, killSignal: "SIGKILL" },
-		);
-		assert.equal(createdRes.status, 0, `${createdRes.stdout}${createdRes.stderr}`);
-		const pre = JSON.parse(createdRes.stdout);
+		assert.equal(run(["token", "oauth-client", "--redirect-uri", ","]).code, 2, "blank --redirect-uri fails closed");
+		assert.equal(run(["token", "oauth-client", "--for", "gemini", "--redirect-uri", "https://example.com/cb"]).code, 2, "--for and --redirect-uri are mutually exclusive");
+		const createdRes = run(["token", "oauth-client", "--for", "gemini", "--json"]);
+		assert.equal(createdRes.code, 0, createdRes.out);
+		const pre = JSON.parse(createdRes.out);
 		assert.match(pre.client_id, /^tkc_/);
 		assert.match(pre.client_secret, /^tks_/);
 		assert.equal(pre.client_name, "Gemini");
