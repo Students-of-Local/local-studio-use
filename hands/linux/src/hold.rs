@@ -170,8 +170,15 @@ mod tests {
         pub struct Dir(pub std::path::PathBuf);
         impl Dir {
             pub fn new() -> Self {
-                let p = std::env::temp_dir().join(format!(
-                    "local-studio-hold-test-{}-{}",
+                // Unix socket paths are limited to SUN_LEN (~108 bytes); fall back to /tmp when TMPDIR is long.
+                let base = std::env::temp_dir();
+                let base = if base.to_string_lossy().len() > 56 {
+                    std::path::PathBuf::from("/tmp")
+                } else {
+                    base
+                };
+                let p = base.join(format!(
+                    "ls-hold-{}-{}",
                     std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

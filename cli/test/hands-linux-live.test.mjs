@@ -339,10 +339,22 @@ test("shot pictures the window as a labeled PNG, and under Default only when not
 	}
 });
 
-test("on wlroots, shot under Default refuses: grim would show whatever covers the window", { skip: skip || (process.env.SWAYSOCK ? false : "sway only") }, async () => {
+test("on wlroots, shot under Default captures via per-window Wayland buffer when supported, or refuses grim", { skip: skip || (process.env.SWAYSOCK ? false : "sway only") }, async () => {
 	const answer = await s.call("shot", { window: win });
-	assertError(answer, "not_supported");
-	assert.match(answer.envelope.error.message, /under default access/);
+	if (answer.envelope?.ok) {
+		const { data } = answer.envelope;
+		const { result } = answer;
+		assert.equal(result.content.length, 3);
+		assert.match(result.content[1].text, /untrusted/);
+		assert.equal(result.content[2].type, "image");
+		assert.equal(result.content[2].mimeType, "image/png");
+		assert.ok(existsSync(data.path));
+		assert.equal([...readFileSync(data.path).subarray(1, 4)].map((c) => String.fromCharCode(c)).join(""), "PNG");
+		assert.ok(data.width > 100 && data.height > 100, JSON.stringify(data));
+	} else {
+		assertError(answer, "not_supported");
+		assert.match(answer.envelope.error.message, /under default access|can't capture window/);
+	}
 });
 
 test("the person's window is off limits under Default and open under Full", { skip }, async () => {

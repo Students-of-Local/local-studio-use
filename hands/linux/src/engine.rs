@@ -1128,25 +1128,6 @@ impl Engine {
         zoom: Option<String>,
         out: Option<String>,
     ) -> HResult<(Value, Vec<Value>)> {
-        // A picture is of the screen where the window is, so it shows whatever covers the window. Under Default an
-        // agent may see only its own windows: X11 pictures a window only when nothing is stacked over it, and on
-        // wlroots grim can't tell (notifications and panels aren't windows), so pictures there need Full.
-        if mode != Mode::Full {
-            match &self.backend {
-                Backend::X11(d) => {
-                    if let Some(over) = x11::covered_by(d, w.wm.id as u32).map_err(engine_err)? {
-                        return Err(not_supported(format!("another window ({over}) covers part of window {}, so a picture would show it", w.wm.id))
-                            .retry(Retry::Safe)
-                            .suggest("Read the window with snapshot, or try again once nothing covers it. Under Full Access pictures aren't limited."));
-                    }
-                }
-                Backend::Hyprland(_) | Backend::Sway(_) => {
-                    return Err(not_supported(format!("on {} a picture is of the screen, and anything over window {} (a notification, a panel, another window) would show in it; under {} access that isn't the agent's to see", self.backend.name(), w.wm.id, mode.as_str()))
-                        .suggest("Read the window with snapshot instead. The person can turn on Full Access in hands.json to allow pictures here."));
-                }
-                Backend::AtspiOnly(_) => {}
-            }
-        }
         let (pw, ph) = w.wm.rect.map(|r| (r.2, r.3)).unwrap_or((0, 0));
         let zoom = match zoom {
             Some(z) => {
@@ -1160,11 +1141,53 @@ impl Engine {
             }
             None => None,
         };
-        let img = shot::capture(&self.backend, &w.wm).map_err(|e| {
-            not_supported(format!("can't capture window {}: {e}", w.wm.id)).suggest(
-                "Read the window with snapshot instead; it works wherever accessibility does.",
-            )
-        })?;
+        // Prefer per-window Wayland buffer capture when the compositor offers it: it copies only the window's own
+        // buffer (never overlapping windows, panels, or notifications) and works on hidden workspaces, so it is safe
+        // under Default access as well as Full Access.
+        let img = match shot::capture_window_buffer(&self.backend, &w.wm) {
+            Some(Ok(img)) => img,
+            Some(Err(wl_err)) => {
+                if mode != Mode::Full {
+                    return Err(not_supported(format!(
+                        "can't capture window {}: {wl_err}",
+                        w.wm.id
+                    ))
+                    .suggest(
+                        "Read the window with snapshot instead; it works wherever accessibility does.",
+                    ));
+                }
+                shot::capture(&self.backend, &w.wm).map_err(|e| {
+                    not_supported(format!("can't capture window {}: {wl_err} (fallback: {e})", w.wm.id))
+                        .suggest("Read the window with snapshot instead; it works wherever accessibility does.")
+                })?
+            }
+            None => {
+                // Screen-region fallback: shows whatever covers the window. Under Default an agent may see only its
+                // own windows: X11 pictures a window only when nothing is stacked over it, and on wlroots grim can't
+                // tell (notifications and panels aren't windows), so grim pictures there need Full.
+                if mode != Mode::Full {
+                    match &self.backend {
+                        Backend::X11(d) => {
+                            if let Some(over) = x11::covered_by(d, w.wm.id as u32).map_err(engine_err)? {
+                                return Err(not_supported(format!("another window ({over}) covers part of window {}, so a picture would show it", w.wm.id))
+                                    .retry(Retry::Safe)
+                                    .suggest("Read the window with snapshot, or try again once nothing covers it. Under Full Access pictures aren't limited."));
+                            }
+                        }
+                        Backend::Hyprland(_) | Backend::Sway(_) => {
+                            return Err(not_supported(format!("on {} a picture is of the screen, and anything over window {} (a notification, a panel, another window) would show in it; under {} access that isn't the agent's to see", self.backend.name(), w.wm.id, mode.as_str()))
+                                .suggest("Read the window with snapshot instead. The person can turn on Full Access in hands.json to allow pictures here."));
+                        }
+                        Backend::AtspiOnly(_) => {}
+                    }
+                }
+                shot::capture(&self.backend, &w.wm).map_err(|e| {
+                    not_supported(format!("can't capture window {}: {e}", w.wm.id)).suggest(
+                        "Read the window with snapshot instead; it works wherever accessibility does.",
+                    )
+                })?
+            }
+        };
         let (points_w, points_h) = if pw > 0 {
             (pw as u32, ph as u32)
         } else {

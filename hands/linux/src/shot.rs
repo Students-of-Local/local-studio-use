@@ -1,7 +1,9 @@
-//! Window pictures: X11's own GetImage, or grim on wlroots compositors (Hyprland, Sway) for a window on screen. Saved
-//! whole as PNG; the MCP copy is cropped to `zoom` and fitted to 1280 pixels.
+//! Window pictures: per-window Wayland buffer capture (`hyprland_toplevel_export_manager_v1` or
+//! `ext_image_copy_capture_manager_v1`), X11's own GetImage, or grim on wlroots compositors (Hyprland, Sway) for a
+//! window on screen under Full Access. Saved whole as PNG; the MCP copy is cropped to `zoom` and fitted to 1280 pixels.
 
 use crate::desktop::{x11, Backend, WmWindow};
+use crate::wl::{self, CaptureAttempt};
 use std::io::Cursor;
 use std::process::{Command, Stdio};
 
@@ -17,15 +19,46 @@ pub struct Image {
 pub fn available(backend: &Backend) -> Result<String, String> {
     match backend {
         Backend::X11(_) => Ok("X11 gives pictures of windows on the current desktop".into()),
-        Backend::Hyprland(_) | Backend::Sway(_) => Command::new("grim")
-            .arg("-h")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|_| "grim captures windows that are on screen".into())
-            .map_err(no_grim),
-        Backend::AtspiOnly(d) => Err(portal_only(d)),
+        Backend::Hyprland(_) | Backend::Sway(_) => {
+            if let Some(proto) = wl::window_capture_protocol() {
+                return Ok(format!(
+                    "Wayland {proto} captures each window's own buffer (even on hidden workspaces)"
+                ));
+            }
+            Command::new("grim")
+                .arg("-h")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|_| "grim captures windows that are on screen".into())
+                .map_err(no_grim)
+        }
+        Backend::AtspiOnly(d) => {
+            if let Some(proto) = wl::window_capture_protocol() {
+                return Ok(format!("Wayland {proto} captures each window's own buffer"));
+            }
+            Err(portal_only(d))
+        }
+    }
+}
+
+/// Direct per-window Wayland buffer capture (never shows overlapping windows, panels, or notifications, and works on
+/// hidden workspaces). Returns `None` when the backend or compositor does not advertise a window-capture protocol.
+pub fn capture_window_buffer(backend: &Backend, w: &WmWindow) -> Option<Result<Image, String>> {
+    let hypr_handle = match backend {
+        Backend::Hyprland(_) => Some(w.id as u32),
+        Backend::Sway(_) | Backend::AtspiOnly(_) => None,
+        Backend::X11(_) => return None,
+    };
+    match wl::capture_window(hypr_handle, &w.app, &w.title) {
+        CaptureAttempt::Captured(f) => Some(Ok(Image {
+            w: f.w,
+            h: f.h,
+            rgba: f.rgba,
+        })),
+        CaptureAttempt::Failed(e) => Some(Err(e)),
+        CaptureAttempt::Unsupported => None,
     }
 }
 
@@ -34,7 +67,11 @@ fn no_grim(e: std::io::Error) -> String {
 }
 
 fn portal_only(desktop: &str) -> String {
-    let desktop = if desktop == "unknown" { "this desktop" } else { desktop };
+    let desktop = if desktop == "unknown" {
+        "this desktop"
+    } else {
+        desktop
+    };
     format!("{desktop} on Wayland lets only its own screenshot portal capture windows, and that asks the person each time")
 }
 
@@ -43,7 +80,10 @@ pub fn capture(backend: &Backend, w: &WmWindow) -> Result<Image, String> {
     match backend {
         Backend::X11(d) => {
             if !w.visible {
-                return Err("the window isn't mapped on the current desktop, so X11 has no pixels for it".into());
+                return Err(
+                    "the window isn't mapped on the current desktop, so X11 has no pixels for it"
+                        .into(),
+                );
             }
             let (iw, ih, rgba) = x11::capture(d, w.id as u32)?;
             Ok(Image { w: iw, h: ih, rgba })
@@ -55,15 +95,28 @@ pub fn capture(backend: &Backend, w: &WmWindow) -> Result<Image, String> {
                     w.workspace.as_deref().map(|x| format!("workspace {x}")).unwrap_or_else(|| "no visible workspace".into())
                 ));
             }
-            let (x, y, ww, hh) = w.rect.ok_or("the window manager gave no position for the window")?;
+            let (x, y, ww, hh) = w
+                .rect
+                .ok_or("the window manager gave no position for the window")?;
             let out = Command::new("grim")
-                .args(["-s", "1", "-t", "png", "-g", &format!("{x},{y} {ww}x{hh}"), "-"])
+                .args([
+                    "-s",
+                    "1",
+                    "-t",
+                    "png",
+                    "-g",
+                    &format!("{x},{y} {ww}x{hh}"),
+                    "-",
+                ])
                 .stdin(Stdio::null())
                 .stderr(Stdio::piped())
                 .output()
                 .map_err(no_grim)?;
             if !out.status.success() {
-                return Err(format!("grim failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                return Err(format!(
+                    "grim failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
             }
             decode(&out.stdout)
         }

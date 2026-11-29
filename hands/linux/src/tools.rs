@@ -95,7 +95,7 @@ pub fn all() -> Vec<Tool> {
             p("property", Str, "value (default), text, title, role, bounds or states."),
             p("copy", Bool, "Also hold the text on this session's agent clipboard, for type with paste: true. Never the desktop clipboard."),
         ]},
-        Tool { name: "shot", read_only: false, summary: "Capture one window as a PNG, saved in Local Studio's shots folder. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Works where the window is on screen (X11, wlroots with grim); GNOME and KDE on Wayland answer not_supported. Example: {\"window\":4211,\"zoom\":\"0,0,400,300\"}", params: vec![
+        Tool { name: "shot", read_only: false, summary: "Capture one window as a PNG, saved in Local Studio's shots folder. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Uses per-window compositor buffer capture on Wayland when available (Hyprland, Sway 1.11+, KDE 6.2+, GNOME 47+), X11 GetImage, or grim under Full Access. Example: {\"window\":4211,\"zoom\":\"0,0,400,300\"}", params: vec![
             req("window", Int, "Window id."),
             p("out", Str, "A file name (no folder) for the PNG."),
             p("zoom", Str, "Only this region of the window, x,y,width,height in window points, like \"0,0,400,300\". Crops the MCP image; the saved file stays whole."),
