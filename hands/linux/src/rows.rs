@@ -20,6 +20,10 @@ pub struct Row {
     pub key: String,
     pub parent: Option<usize>,
     pub interactive: bool,
+    pub table_size: Option<(i32, i32)>,
+    pub cell_pos: Option<(i32, i32)>,
+    /// True when the cell belongs to a multi-column table so rows format shows its `rXcY` coordinate.
+    pub multi_col_cell: bool,
     pub obj: Obj,
 }
 
@@ -32,6 +36,14 @@ impl Row {
         }
         if !self.value.is_empty() && self.value != self.name {
             s += &format!(" ={}", shown_value(&self.value));
+        }
+        if let Some((r, c)) = self.table_size {
+            s += &format!(" ({r}x{c})");
+        }
+        if self.multi_col_cell {
+            if let Some((r, c)) = self.cell_pos {
+                s += &format!(" r{r}c{c}");
+            }
         }
         if !self.states.is_empty() {
             s += &format!(" ({})", self.states.join(","));
@@ -146,6 +158,7 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
         parent: Option<usize>,
         path: &str,
         title: &str,
+        in_multi_col: bool,
         out: &mut Vec<Row>,
         siblings: &mut HashMap<String, usize>,
     ) {
@@ -158,9 +171,20 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
             name = info.description.trim().to_string();
         }
         // The title bar's label repeats the window title, which the header already prints.
-        let echo = !act && value.is_empty() && name == title && !title.is_empty();
-        let shown = i != 0 && (act || !name.is_empty() || !value.is_empty()) && !echo;
+        let echo = !act
+            && value.is_empty()
+            && info.table_size.is_none()
+            && info.cell_pos.is_none()
+            && name == title
+            && !title.is_empty();
+        let shown = i != 0
+            && (act || !name.is_empty() || !value.is_empty() || info.table_size.is_some())
+            && !echo;
         let (mut cdepth, mut cparent, mut cpath) = (depth, parent, path.to_string());
+        let child_multi_col = match info.table_size {
+            Some((_, cols)) => cols > 1,
+            None => in_multi_col,
+        };
         if shown {
             let role = short_role(&info.role, Some(info));
             let slot = format!(
@@ -181,6 +205,9 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
                 key: key.clone(),
                 parent,
                 interactive: act,
+                table_size: info.table_size,
+                cell_pos: info.cell_pos,
+                multi_col_cell: in_multi_col && info.cell_pos.is_some(),
                 obj: n.obj.clone(),
             });
             cdepth = depth + 1;
@@ -188,11 +215,46 @@ pub fn rows(tree: &Tree, title: &str) -> Vec<Row> {
             cpath = key;
         }
         for &k in &n.kids {
-            walk(tree, k, cdepth, cparent, &cpath, title, out, siblings);
+            walk(
+                tree,
+                k,
+                cdepth,
+                cparent,
+                &cpath,
+                title,
+                child_multi_col,
+                out,
+                siblings,
+            );
         }
     }
     if !tree.nodes.is_empty() {
-        walk(tree, 0, 0, None, "", title, &mut out, &mut siblings);
+        let root_multi_col = if tree.nodes[0].info.table_size.is_some() {
+            tree.nodes[0].info.table_size.is_some_and(|(_, c)| c > 1)
+        } else {
+            // Subtree rooted inside a table (e.g., snapshot { root: rowRef }): preserve rXcY when cells have col > 0.
+            !tree
+                .nodes
+                .iter()
+                .skip(1)
+                .any(|n| n.info.table_size.is_some())
+                && tree
+                    .nodes
+                    .iter()
+                    .skip(1)
+                    .any(|n| n.info.cell_pos.is_some_and(|(_, c)| c > 0))
+        };
+        walk(
+            tree,
+            0,
+            0,
+            None,
+            "",
+            title,
+            root_multi_col,
+            &mut out,
+            &mut siblings,
+        );
     }
     out
 }
@@ -300,6 +362,14 @@ pub fn json_tree(rows: &[Row], snapshot: &str) -> Value {
             json!({"ref": format!("@{snapshot}:e{}", r.number), "role": r.role, "name": r.name});
         if !r.value.is_empty() {
             v["value"] = json!(r.value);
+        }
+        if let Some((rows_n, cols_n)) = r.table_size {
+            v["rows"] = json!(rows_n);
+            v["cols"] = json!(cols_n);
+        }
+        if let Some((row_i, col_i)) = r.cell_pos {
+            v["row"] = json!(row_i);
+            v["col"] = json!(col_i);
         }
         if !r.states.is_empty() {
             v["states"] = json!(r.states);
@@ -422,5 +492,94 @@ mod tests {
         let v = "x".repeat(130);
         assert!(shown_value(&v).ends_with("…(+10 chars; get value for all)"));
         assert_eq!(shown_value("3.5"), "3.5");
+    }
+
+    #[test]
+    fn table_dimensions_and_2d_cell_coords_render_and_export_to_json() {
+        let mut table = n("table", "Budget", &[], None, Some(0));
+        table.info.table_size = Some((2, 3));
+        let mut cell_a = n("table cell", "Rent", &[], None, Some(1));
+        cell_a.info.cell_pos = Some((0, 0));
+        let mut cell_b = n("table cell", "1200", &[], None, Some(1));
+        cell_b.info.cell_pos = Some((0, 1));
+        let mut list = n("table", "Items", &[], None, Some(0));
+        list.info.table_size = Some((40, 1));
+        let mut item = n("table cell", "Item 1", &[], None, Some(4));
+        item.info.cell_pos = Some((0, 0));
+
+        let mut t = Tree {
+            nodes: vec![
+                n("frame", "App", &[], None, None),
+                table,
+                cell_a,
+                cell_b,
+                list,
+                item,
+            ],
+        };
+        t.nodes[0].kids = vec![1, 4];
+        t.nodes[1].kids = vec![2, 3];
+        t.nodes[4].kids = vec![5];
+
+        let r = rows(&t, "App");
+        let lines: Vec<String> = r.iter().map(Row::line).collect();
+        assert_eq!(
+            lines,
+            vec![
+                "[1] table \"Budget\" (2x3)",
+                "  [2] cell \"Rent\" r0c0",
+                "  [3] cell \"1200\" r0c1",
+                "[4] table \"Items\" (40x1)",
+                "  [5] cell \"Item 1\"",
+            ]
+        );
+        let jt = json_tree(&r, "s1");
+        assert_eq!(jt[0]["rows"], json!(2));
+        assert_eq!(jt[0]["cols"], json!(3));
+        assert_eq!(jt[0]["children"][1]["row"], json!(0));
+        assert_eq!(jt[0]["children"][1]["col"], json!(1));
+        assert_eq!(jt[1]["children"][0]["row"], json!(0));
+        assert_eq!(jt[1]["children"][0]["col"], json!(0));
+    }
+
+    #[test]
+    fn table_echo_blank_cells_and_row_rooted_multi_col_coords() {
+        let mut t = Tree {
+            nodes: vec![
+                n("frame", "Budget", &[], None, None),
+                n("table", "Budget", &[], None, Some(0)),
+                n("table row", "Row 0", &[], None, Some(1)),
+                n("table cell", "Rent", &[], None, Some(2)),
+                n("table cell", "", &[], None, Some(2)),
+            ],
+        };
+        t.nodes[1].info.table_size = Some((1, 2));
+        t.nodes[3].info.cell_pos = Some((0, 0));
+        t.nodes[4].info.cell_pos = Some((0, 1));
+        t.nodes[0].kids = vec![1];
+        t.nodes[1].kids = vec![2];
+        t.nodes[2].kids = vec![3, 4];
+
+        let r = rows(&t, "Budget");
+        assert!(r.iter().any(|x| x.role == "table" && x.name == "Budget"));
+        assert!(!r.iter().any(|x| x.role == "cell" && x.name.is_empty()));
+
+        // Subtree rooted on a table row preserves multi-column rXcY coordinates.
+        let mut sub = Tree {
+            nodes: vec![
+                n("table row", "Row 0", &[], None, None),
+                n("table cell", "Rent", &[], None, Some(0)),
+                n("table cell", "1200", &[], None, Some(0)),
+            ],
+        };
+        sub.nodes[1].info.cell_pos = Some((0, 0));
+        sub.nodes[2].info.cell_pos = Some((0, 1));
+        sub.nodes[0].kids = vec![1, 2];
+        let sub_rows = rows(&sub, "");
+        let sub_lines: Vec<String> = sub_rows.iter().map(Row::line).collect();
+        assert_eq!(
+            sub_lines,
+            vec!["[1] cell \"Rent\" r0c0", "[2] cell \"1200\" r0c1"]
+        );
     }
 }

@@ -1036,46 +1036,446 @@ export interface NetworkEntry {
 	failed?: string;
 }
 
+export const IFRAME_AUTO_ATTACH = {
+	autoAttach: true,
+	waitForDebuggerOnStart: false,
+	flatten: true,
+	filter: [{ type: "iframe", exclude: false }, { exclude: true }],
+} as const;
+
+const IFRAME_AUTO_ATTACH_OFF = {
+	autoAttach: false,
+	waitForDebuggerOnStart: false,
+	flatten: true,
+} as const;
+
+export type ConsoleFrameAllow = (url: string) => boolean | Promise<boolean>;
+
+export interface IframeChild {
+	sessionId: string;
+	url: string;
+	/** The session that announced it: the tab's (undefined) or a parent frame's. */
+	parent?: string;
+}
+
+interface IframeSession {
+	targetId: string;
+	url: string;
+	parentSessionId?: string;
+	autoAttachActive: boolean;
+	runtimeActive: boolean;
+	op: Promise<void>;
+}
+
 const consoleBuffers = new Map<number, ConsoleBuffer>();
+const activeConsoleTabs = new Set<number>();
+const consoleFrameAllow = new Map<number, ConsoleFrameAllow>();
 const networkBuffers = new Map<number, Map<string, NetworkEntry>>();
-let captureListenerInstalled = false;
+/** Single owner of out-of-process iframe sessions per tab (sessionId -> IframeSession). */
+const iframeSessions = new Map<number, Map<string, IframeSession>>();
+const primedIframeTabs = new Set<number>();
+const primingIframeTabs = new Map<number, Promise<void>>();
+const isWebFrameUrl = (url: string) => /^(https?|file):/i.test(url);
+let captureListenerOn: unknown;
+
+/** Live out-of-process iframe sessions for `tabId`, keyed by targetId for `frames.ts`. */
+export function getIframeChildren(tabId: number): Array<[string, IframeChild]> {
+	const map = iframeSessions.get(tabId);
+	if (!map) return [];
+	const out: Array<[string, IframeChild]> = [];
+	for (const [sessionId, entry] of map) {
+		out.push([entry.targetId, { sessionId, url: entry.url, parent: entry.parentSessionId }]);
+	}
+	return out;
+}
+
+/**
+ * Turn on flattened iframe-only `Target.setAutoAttach` once per debugger session so `frames.ts` and
+ * console capture share one child-session registry without detaching each other's sessions.
+ * When `allowNested` is passed (by `frames.ts`), also re-enables nested auto-attach on tracked
+ * sessions whose web ancestors are currently allowed without touching `Runtime`.
+ */
+export async function primeIframeAutoAttach(tabId: number, allowNested?: ConsoleFrameAllow): Promise<void> {
+	installCaptureListener();
+	if (!primedIframeTabs.has(tabId)) {
+		const existing = primingIframeTabs.get(tabId);
+		if (existing) {
+			await existing;
+		} else {
+			let run!: Promise<void>;
+			run = (async () => {
+				// A worker that restarted lost the sessions while the browser kept auto-attach on: off and on
+				// again so every live iframe is announced to this worker once. Omit `filter` when disabling so
+				// Chromium always turns auto-attach off and re-announces existing OOPIFs on the next call.
+				await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).catch(() => undefined);
+				iframeSessions.delete(tabId);
+				await cdpSend(tabId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH);
+				if (primingIframeTabs.get(tabId) === run) primedIframeTabs.add(tabId);
+			})().finally(() => {
+				if (primingIframeTabs.get(tabId) === run) primingIframeTabs.delete(tabId);
+			});
+			primingIframeTabs.set(tabId, run);
+			await run;
+		}
+	}
+	if (allowNested) {
+		const map = iframeSessions.get(tabId);
+		if (!map) return;
+		const ordered = [...map.keys()].sort((a, b) => iframeDepth(map, a) - iframeDepth(map, b));
+		for (const sid of ordered) {
+			const entry = map.get(sid);
+			if (!entry || entry.autoAttachActive) continue;
+			const chain = getIframeUrlChain(tabId, sid);
+			if (!chain) continue;
+			let barred = false;
+			for (const url of chain) {
+				if (!isWebFrameUrl(url)) continue;
+				try {
+					if (!(await allowNested(url))) {
+						barred = true;
+						break;
+					}
+				} catch {
+					barred = true;
+					break;
+				}
+			}
+			if (barred || iframeSessions.get(tabId)?.get(sid) !== entry || entry.autoAttachActive) continue;
+			const ok = await cdpSendSession(tabId, sid, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+				() => true,
+				() => false,
+			);
+			if (ok) entry.autoAttachActive = true;
+		}
+	}
+}
+
+/**
+ * Returns `[leafUrl, ...ancestorUrls]` walking up to the top document, or `undefined` (fail closed)
+ * if the session is missing, cyclic, or has an orphaned parentSessionId not present in `iframeSessions`.
+ */
+function getIframeUrlChain(tabId: number, sessionId: string): string[] | undefined {
+	const map = iframeSessions.get(tabId);
+	if (!map) return undefined;
+	const urls: string[] = [];
+	const seen = new Set<string>();
+	let cur: string | undefined = sessionId;
+	while (cur) {
+		if (seen.has(cur)) return undefined;
+		seen.add(cur);
+		const entry = map.get(cur);
+		if (!entry) return undefined;
+		urls.push(entry.url);
+		cur = entry.parentSessionId;
+	}
+	return urls.length > 0 ? urls : undefined;
+}
+
+function iframeDepth(map: Map<string, IframeSession>, sessionId: string): number {
+	let depth = 0;
+	const seen = new Set<string>();
+	let cur: string | undefined = sessionId;
+	while (cur && !seen.has(cur)) {
+		seen.add(cur);
+		const entry = map.get(cur);
+		if (!entry?.parentSessionId) break;
+		depth++;
+		cur = entry.parentSessionId;
+	}
+	return depth;
+}
+
+function removeIframeSubtree(tabId: number, sessionId: string): void {
+	const map = iframeSessions.get(tabId);
+	if (!map) return;
+	const queue = [sessionId];
+	while (queue.length > 0) {
+		const sid = queue.pop() as string;
+		if (!map.delete(sid)) continue;
+		for (const [childSid, entry] of map) {
+			if (entry.parentSessionId === sid) queue.push(childSid);
+		}
+	}
+}
+
+async function resolveIframeUrl(tabId: number, sessionId: string, entry: IframeSession): Promise<void> {
+	if (entry.url && entry.url !== "about:blank") return;
+	const tree = await cdpSendSession<{ frameTree?: { frame?: { url?: string } } }>(
+		tabId,
+		sessionId,
+		"Page.getFrameTree",
+	).catch(() => undefined);
+	const seeded = tree?.frameTree?.frame?.url;
+	// Only populate from Page.getFrameTree if a live Page.frameNavigated hasn't already delivered a web URL.
+	if ((!entry.url || entry.url === "about:blank") && typeof seeded === "string" && isWebFrameUrl(seeded)) {
+		entry.url = seeded;
+	}
+}
+
+/**
+ * Serialized, fail-closed reconciliation for one OOPIF session: resolves blank URLs, verifies every URL
+ * in the ancestor chain is an allowed web URL (failing closed if `consoleFrameAllow` is absent or any
+ * ancestor is unresolved/orphaned/barred), and enables or disables Runtime accordingly.
+ */
+function reconcileIframeSession(tabId: number, sessionId: string, forceReplay: boolean): Promise<void> {
+	const entry = iframeSessions.get(tabId)?.get(sessionId);
+	if (!entry) return Promise.resolve();
+	const run = entry.op
+		.then(async () => {
+			if (!activeConsoleTabs.has(tabId)) return;
+			const cur = iframeSessions.get(tabId)?.get(sessionId);
+			if (!cur) return;
+			// Ensure parent session finished its own URL resolution / guard check before evaluating child.
+			if (cur.parentSessionId) {
+				const parent = iframeSessions.get(tabId)?.get(cur.parentSessionId);
+				if (parent) await parent.op;
+			}
+			await resolveIframeUrl(tabId, sessionId, cur);
+			const chain = getIframeUrlChain(tabId, sessionId);
+			const allow = consoleFrameAllow.get(tabId);
+			let allowed = Boolean(chain && allow);
+			let policyDenied = false;
+			if (chain && allow) {
+				for (const url of chain) {
+					if (!isWebFrameUrl(url)) {
+						allowed = false;
+						continue;
+					}
+					try {
+						if (!(await allow(url))) {
+							allowed = false;
+							policyDenied = true;
+							break;
+						}
+					} catch {
+						allowed = false;
+						policyDenied = true;
+						break;
+					}
+				}
+			}
+			if (!activeConsoleTabs.has(tabId) || iframeSessions.get(tabId)?.get(sessionId) !== cur) return;
+			if (!allowed) {
+				if (cur.runtimeActive) {
+					const ok = await cdpSendSession(tabId, sessionId, "Runtime.disable").then(
+						() => true,
+						() => false,
+					);
+					if (ok) cur.runtimeActive = false;
+				}
+				// Stop auto-attaching grandchildren only when a web URL in the chain is actively barred by policy
+				// (not on unresolved/sandboxed non-web intermediates like about:blank or about:srcdoc).
+				if (cur.autoAttachActive && policyDenied) {
+					const ok = await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH_OFF).then(
+						() => true,
+						() => false,
+					);
+					if (ok) cur.autoAttachActive = false;
+				}
+				return;
+			}
+			// Re-verify policy and ancestor chain did not change while awaiting async `allow(url)`.
+			if (consoleFrameAllow.get(tabId) !== allow) return;
+			const latestChain = getIframeUrlChain(tabId, sessionId);
+			if (
+				!chain ||
+				!latestChain ||
+				latestChain.length !== chain.length ||
+				latestChain.some((u, i) => u !== chain[i])
+			)
+				return;
+			if (!cur.autoAttachActive) {
+				const ok = await cdpSendSession(tabId, sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+					() => true,
+					() => false,
+				);
+				if (ok) cur.autoAttachActive = true;
+			}
+			if (forceReplay) {
+				const disabled = await cdpSendSession(tabId, sessionId, "Runtime.disable").then(
+					() => true,
+					() => false,
+				);
+				if (disabled) cur.runtimeActive = false;
+				consoleBuffers.get(tabId)?.startReplay(Date.now(), true, cur.targetId);
+				const enabled = await cdpSendSession(tabId, sessionId, "Runtime.enable").then(
+					() => true,
+					() => false,
+				);
+				if (enabled) cur.runtimeActive = true;
+			} else if (!cur.runtimeActive) {
+				consoleBuffers.get(tabId)?.startReplay(Date.now(), false, cur.targetId);
+				const enabled = await cdpSendSession(tabId, sessionId, "Runtime.enable").then(
+					() => true,
+					() => false,
+				);
+				if (enabled) cur.runtimeActive = true;
+			}
+		})
+		.catch(() => undefined);
+	entry.op = run;
+	return run;
+}
+
+/** Reconcile all tracked OOPIF sessions top-down (parents before children), including newly attached grandchildren. */
+async function reconcileAllIframes(tabId: number, forceReplay: boolean): Promise<void> {
+	if (!activeConsoleTabs.has(tabId) || !consoleBuffers.has(tabId) || !consoleFrameAllow.has(tabId)) return;
+	const visited = new Set<string>();
+	for (let pass = 0; pass < 6; pass++) {
+		const map = iframeSessions.get(tabId);
+		if (!map) break;
+		const pending = [...map.keys()]
+			.filter((sid) => !visited.has(sid))
+			.sort((a, b) => iframeDepth(map, a) - iframeDepth(map, b));
+		if (pending.length === 0) break;
+		for (const sid of pending) {
+			visited.add(sid);
+			await reconcileIframeSession(tabId, sid, forceReplay);
+		}
+	}
+}
+
+/** Reconcile one session and all of its descendants top-down (after a navigation changes its URL). */
+async function reconcileSubtree(tabId: number, rootSessionId: string, forceReplay: boolean): Promise<void> {
+	const map = iframeSessions.get(tabId);
+	if (!map) return;
+	const subtree = new Set<string>([rootSessionId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const [sid, entry] of map) {
+			if (!subtree.has(sid) && entry.parentSessionId && subtree.has(entry.parentSessionId)) {
+				subtree.add(sid);
+				grew = true;
+			}
+		}
+	}
+	const ordered = [...subtree].sort((a, b) => iframeDepth(map, a) - iframeDepth(map, b));
+	for (const sid of ordered) {
+		await reconcileIframeSession(tabId, sid, forceReplay);
+	}
+}
+
+function recordConsoleEvent(
+	tabId: number,
+	sessionId: string | undefined,
+	base: { level: string; text: string; timestamp: number; contextId?: number },
+): void {
+	const buf = consoleBuffers.get(tabId);
+	if (!buf) return;
+	if (!sessionId) {
+		buf.add(base);
+		return;
+	}
+	const entry = iframeSessions.get(tabId)?.get(sessionId);
+	const chain = getIframeUrlChain(tabId, sessionId);
+	if (!entry || !chain || !chain.every((u) => isWebFrameUrl(u))) return;
+	buf.add({
+		...base,
+		targetId: entry.targetId,
+		frameUrl: chain[0],
+		...(chain.length > 1 ? { ancestorUrls: chain.slice(1) } : {}),
+	});
+}
 
 function installCaptureListener(): void {
-	if (captureListenerInstalled) return;
-	captureListenerInstalled = true;
+	if (captureListenerOn === chrome.debugger) return;
+	captureListenerOn = chrome.debugger;
 	chrome.debugger.onEvent.addListener((source, method, params) => {
 		const tabId = source.tabId;
 		if (tabId === undefined) return;
 		const p = (params ?? {}) as Record<string, unknown>;
-		// A frame's own session (frames.ts) detaching or crashing is that frame's, not the tab's.
-		if ((source as { sessionId?: string }).sessionId) return;
-		if (method === "Inspector.detached") {
-			noteCaptureStopped(tabId, `the page's inspector detached (${String(p.reason ?? "unknown reason")})`);
-		} else if (method === "Inspector.targetCrashed") {
-			noteCaptureStopped(tabId, "the page crashed");
-		} else if (method === "Runtime.consoleAPICalled") {
-			const buf = consoleBuffers.get(tabId);
-			if (!buf) return;
+		const sessionId = (source as { sessionId?: string }).sessionId;
+		if (method === "Target.attachedToTarget") {
+			const info = p.targetInfo as { targetId?: string; type?: string; url?: string } | undefined;
+			const childSession = typeof p.sessionId === "string" ? p.sessionId : undefined;
+			if (info?.type !== "iframe" || !childSession || !info.targetId) return;
+			const map = iframeSessions.get(tabId) ?? new Map<string, IframeSession>();
+			iframeSessions.set(tabId, map);
+			// Ignore duplicate delivery of the exact same sessionId.
+			if (map.has(childSession)) return;
+			// If Chromium attached a replacement sessionId for the same targetId before detaching the old one,
+			// supersede the old entry so its subsequent Target.detachedFromTarget cannot wipe the live session.
+			for (const [oldSid, existing] of map) {
+				if (existing.targetId === info.targetId) {
+					map.delete(oldSid);
+					for (const child of map.values()) {
+						if (child.parentSessionId === oldSid) child.parentSessionId = childSession;
+					}
+					break;
+				}
+			}
+			const url = info.url ?? "";
+			const entry: IframeSession = {
+				targetId: info.targetId,
+				url,
+				parentSessionId: sessionId,
+				autoAttachActive: false,
+				runtimeActive: false,
+				op: Promise.resolve(),
+			};
+			map.set(childSession, entry);
+			// Page.enable keeps live frameNavigated URLs and frame-owned dialogs (PageDialog.sessionId) working.
+			void cdpSendSession(tabId, childSession, "Page.enable").catch(() => undefined);
+			if (activeConsoleTabs.has(tabId) && consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
+				void reconcileIframeSession(tabId, childSession, false);
+			} else {
+				// frames.ts discovery without active console capture: allow nested frame announcements.
+				void cdpSendSession(tabId, childSession, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).then(
+					() => {
+						if (iframeSessions.get(tabId)?.get(childSession) === entry) entry.autoAttachActive = true;
+					},
+					() => undefined,
+				);
+			}
+			return;
+		}
+		if (method === "Target.detachedFromTarget") {
+			const childSession = typeof p.sessionId === "string" ? p.sessionId : undefined;
+			if (childSession) removeIframeSubtree(tabId, childSession);
+			return;
+		}
+		if (method === "Page.frameNavigated" && sessionId) {
+			const frame = p.frame as { id?: string; url?: string } | undefined;
+			const entry = iframeSessions.get(tabId)?.get(sessionId);
+			// In Chromium CDP, an OOPIF's local root frame has frame.id === targetId (and carries parentId).
+			if (entry && frame?.id === entry.targetId && typeof frame.url === "string") {
+				entry.url = frame.url;
+				if (activeConsoleTabs.has(tabId) && consoleBuffers.has(tabId) && consoleFrameAllow.has(tabId)) {
+					void reconcileSubtree(tabId, sessionId, false);
+				}
+			}
+			return;
+		}
+		if (method === "Runtime.consoleAPICalled") {
 			const args = (p.args as Array<{ value?: unknown; description?: string }>) ?? [];
 			const text = args.map((a) => (a.value !== undefined ? String(a.value) : (a.description ?? ""))).join(" ");
-			buf.add({
+			recordConsoleEvent(tabId, sessionId, {
 				level: String(p.type ?? "log"),
 				text,
 				timestamp: typeof p.timestamp === "number" ? p.timestamp : Date.now(),
 				contextId: typeof p.executionContextId === "number" ? p.executionContextId : undefined,
 			});
-		} else if (method === "Runtime.exceptionThrown") {
-			const buf = consoleBuffers.get(tabId);
-			if (!buf) return;
+			return;
+		}
+		if (method === "Runtime.exceptionThrown") {
 			const details = p.exceptionDetails as
 				| { text?: string; exception?: { description?: string }; executionContextId?: number }
 				| undefined;
-			buf.add({
+			recordConsoleEvent(tabId, sessionId, {
 				level: "error",
 				text: details?.exception?.description ?? details?.text ?? "Uncaught exception",
 				timestamp: typeof p.timestamp === "number" ? p.timestamp : Date.now(),
 				contextId: details?.executionContextId,
 			});
+			return;
+		}
+		// A frame's own session (frames.ts) detaching or crashing is that frame's, not the tab's.
+		if (sessionId) return;
+		if (method === "Inspector.detached") {
+			noteCaptureStopped(tabId, `the page's inspector detached (${String(p.reason ?? "unknown reason")})`);
+		} else if (method === "Inspector.targetCrashed") {
+			noteCaptureStopped(tabId, "the page crashed");
 		} else if (method === "Network.requestWillBeSent") {
 			const buf = networkBuffers.get(tabId);
 			if (!buf) return;
@@ -1106,7 +1506,12 @@ function installCaptureListener(): void {
 	});
 	chrome.tabs.onRemoved.addListener((tabId) => {
 		consoleBuffers.delete(tabId);
+		activeConsoleTabs.delete(tabId);
+		consoleFrameAllow.delete(tabId);
 		networkBuffers.delete(tabId);
+		iframeSessions.delete(tabId);
+		primedIframeTabs.delete(tabId);
+		primingIframeTabs.delete(tabId);
 		pendingGaps.delete(tabId);
 		void forgetCaptureMarker(tabId);
 	});
@@ -1166,6 +1571,11 @@ export function onDebuggerSessionEnd(fn: (tabId: number) => void): void {
 
 /** Record that capture on this tab ended just now, for each kind that was on. */
 function noteCaptureStopped(tabId: number, reason: string): void {
+	activeConsoleTabs.delete(tabId);
+	consoleFrameAllow.delete(tabId);
+	iframeSessions.delete(tabId);
+	primedIframeTabs.delete(tabId);
+	primingIframeTabs.delete(tabId);
 	for (const fn of sessionEndWatchers) fn(tabId);
 	const gap: CaptureGap = { at: Date.now(), reason };
 	const kinds: CaptureKind[] = [];
@@ -1217,7 +1627,11 @@ async function forgetCaptureMarker(tabId: number): Promise<void> {
  * capture ended since the last read of this kind (a detach, a crash, a worker restart); it has
  * attached again and turned capture back on by then, so what follows is live.
  */
-export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<CaptureReport | undefined> {
+export async function ensureCapture(
+	tabId: number,
+	kind: CaptureKind,
+	allowFrame?: ConsoleFrameAllow,
+): Promise<CaptureReport | undefined> {
 	installCdpListeners();
 	const buffers = kind === "console" ? consoleBuffers : networkBuffers;
 	const gaps: CaptureGap[] = [];
@@ -1248,7 +1662,14 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 	}
 	const pendingForTab = pendingGaps.get(tabId);
 	if (pendingForTab) pendingForTab[kind] = [];
-	if (known && gaps.length === 0) return undefined;
+	if (known && gaps.length === 0) {
+		if (kind === "console" && allowFrame && activeConsoleTabs.has(tabId)) {
+			consoleFrameAllow.set(tabId, allowFrame);
+			await primeIframeAutoAttach(tabId).catch(() => undefined);
+			await reconcileAllIframes(tabId, false);
+		}
+		return undefined;
+	}
 	// Attach again if needed (this throws, saying why, when the user cancelled the debugger),
 	// then turn the domain on in the fresh debugging session.
 	try {
@@ -1263,11 +1684,22 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 			// Runtime still on there would not replay. Off and on makes the browser send its history.
 			if (gaps.length > 0) await sendRaw(tabId, "Runtime.disable").catch(() => undefined);
 			await send(tabId, "Runtime.enable");
+			activeConsoleTabs.add(tabId);
+			if (allowFrame) consoleFrameAllow.set(tabId, allowFrame);
+			// Auto-attach out-of-process iframes (shared with frames.ts) and reconcile top-down only when a
+			// frame policy is registered so pre-existing cross-origin iframe logs replay before returning.
+			if (consoleFrameAllow.has(tabId)) {
+				await primeIframeAutoAttach(tabId).catch(() => undefined);
+				await reconcileAllIframes(tabId, gaps.length > 0);
+			}
 		}
 	} catch (err) {
 		// Not capturing: keep what was reported, so the next read tries again and says it.
-		if (!known) buffers.delete(tabId);
-		else if (gaps.length) {
+		if (kind === "console") activeConsoleTabs.delete(tabId);
+		if (!known) {
+			buffers.delete(tabId);
+			if (kind === "console") consoleFrameAllow.delete(tabId);
+		} else if (gaps.length) {
 			const pending = pendingGaps.get(tabId) ?? { console: [], network: [] };
 			pending[kind].unshift(...gaps);
 			pendingGaps.set(tabId, pending);
@@ -1284,13 +1716,28 @@ export async function ensureCapture(tabId: number, kind: CaptureKind): Promise<C
 	};
 }
 
-/** Start buffering console output for a tab (no-op if already on). */
-export async function enableConsoleCapture(tabId: number): Promise<CaptureReport | undefined> {
-	return ensureCapture(tabId, "console");
+/** Start buffering console output for a tab (no-op if already on), reconciling OOPIFs against `allowFrame`. */
+export async function enableConsoleCapture(
+	tabId: number,
+	allowFrame?: ConsoleFrameAllow,
+): Promise<CaptureReport | undefined> {
+	return ensureCapture(tabId, "console", allowFrame);
 }
 
+/** Read top-document console entries without a frame policy (fails closed on framed entries). */
 export function readConsole(tabId: number, clear = false): ConsoleEntry[] {
-	return consoleBuffers.get(tabId)?.read(clear, Date.now()) ?? [];
+	return consoleBuffers.get(tabId)?.read(clear, Date.now(), false) ?? [];
+}
+
+/** Read console entries, filtering framed entries across their URL and ancestor chain via `allowFrame`. */
+export async function readConsoleFiltered(
+	tabId: number,
+	clear: boolean,
+	allowFrame: ConsoleFrameAllow,
+): Promise<ConsoleEntry[]> {
+	const buf = consoleBuffers.get(tabId);
+	if (!buf) return [];
+	return buf.readFiltered(clear, Date.now(), allowFrame);
 }
 
 export async function enableNetworkCapture(tabId: number): Promise<CaptureReport | undefined> {

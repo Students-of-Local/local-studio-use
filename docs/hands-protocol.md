@@ -214,7 +214,7 @@ how long to wait while the person is using the app.
 | Verb | Read only | Required | Optional |
 | --- | --- | --- | --- |
 | `windows` | yes | | |
-| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `depth` integer, `screenshot` boolean, `zoom` string |
+| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `root` string, `depth` integer, `screenshot` boolean, `zoom` string |
 | `find` | yes | | `app`, `window` integer, `role`, `name`, `text`, `value`, `limit` integer |
 | `get` | yes | `ref` | `property` (value, text, title, role, bounds, states), `copy` boolean |
 | `shot` | no | `window` integer | `out` string, `zoom` string, `cursor` boolean |
@@ -238,13 +238,17 @@ What each answers in `data` (fields a helper may add to; Local Studio passes the
 - `windows`: `{agent_workspace: int|null, access: "read_only"|"default"|"full", windows: [{id, app, bundle?, pid, title, kind, scope, workspace?, in_use?, ...}]}`.
   `access` is the access the caller works under, after the connector cap.
 - `snapshot`: in rows, the rows as `content[0].text` (`[N] role "name" =value (states)`, indented under its parent, with a
-  header naming the window and snapshot id). In json, `{snapshot_id, window, tree, ...}`. With `screenshot: true`,
+  header naming the window and snapshot id; tables may add `(RxC)` and multi-column cells `rXcY`). In json,
+  `{snapshot_id, window, tree, root?, ...}` (table nodes may include `rows`/`cols`, cell nodes `row`/`col`). `root` reads
+  only that element's subtree without requiring `app`/`window`, cannot be combined with `since`, does not overwrite the
+  window's `since: "latest"` baseline, and answers `stale_ref` if the element is gone. With `screenshot: true`,
   `screenshot: {path, width, height, points: {width, height}}` and the image parts.
 - `find`: `{snapshot_id, window, count, matches: [{ref, role, name, ...}]}`.
 - `get`: `{ref, property, value, ...}`.
 - `shot`: `{path, width, height, points: {width, height}, cursor, window}` and the image parts.
 - acting verbs: `{action, ref?, verified: bool, evidence: {kind, ...}, target: {window, app, ...}, ...}`; `type` and
-  `set_value` evidence is `{kind: "value_readback", value, matches, changed}`. `opened: [...]` lists a dialog or sheet
+  `set_value` evidence is `{kind: "value_readback", value, matches, changed}`. `click` may include `evidence.effect`
+  (`opened_surface`, `element_gone`, `state_changed`, `name_changed`, `action_returned`). `opened: [...]` lists a dialog or sheet
   the action raised. A `click` by text adds `matched: {ref, role, label}`.
 - `run_steps`: `{steps: [{step, tool, ok, verified?, landed?, opened?, value?, error?}], done, of, complete, stopped?, note?, read?, read_error?}`.
   Every step is checked before any runs; the run stops at the first step that fails, isn't verified or raises a dialog.
