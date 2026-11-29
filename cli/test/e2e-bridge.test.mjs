@@ -3439,3 +3439,71 @@ test("screenshot with annotate draws ref boxes off-page and lists clickable refs
 	await tool("click", { ref: greetRef });
 	assert.equal(await js(`document.getElementById("out").textContent`), "Hello, !");
 });
+
+test("read_console captures pre-existing and dynamic cross-site OOPIF logs, avoids replay on read_page, and filters blocked frames", async () => {
+	const inner = createServer((req, res) => {
+		res.writeHead(200, { "content-type": "text/html" });
+		if (req.url.startsWith("/boot")) {
+			return res.end(
+				`<!doctype html><title>boot frame</title><button>Inner OK</button><script>console.log("oof-boot-log"); setTimeout(() => { throw new Error("oof-boot-err"); }, 10);</script>`,
+			);
+		}
+		if (req.url.startsWith("/dynamic")) {
+			return res.end(`<!doctype html><title>dyn frame</title><script>console.error("oof-dynamic-err");</script>`);
+		}
+		return res.end(`<!doctype html><title>blocked frame</title><script>console.error("oof-blocked-secret");</script>`);
+	});
+	await new Promise((r) => inner.listen(0, "127.0.0.1", r));
+	const port = inner.address().port;
+	const hostsWere = await sw("chrome.storage.local.get('bridge_allowed_hosts').then((d) => d.bridge_allowed_hosts ?? [])");
+	const setHosts = (hosts) => sw(`chrome.storage.local.set({ bridge_allowed_hosts: ${JSON.stringify(hosts)} }).then(() => true)`);
+	try {
+		await setHosts([...new Set([...hostsWere, "localhost"])]);
+		extraPages["/xo-console"] = `<!doctype html><title>OOPIF console</title>
+<iframe src="http://localhost:${port}/boot?token=secret" style="width:300px;height:100px"></iframe>`;
+		await go("xo-console");
+		await new Promise((r) => setTimeout(r, 200));
+
+		// First read_console must capture pre-existing OOPIF console log & exception with origin only (no query).
+		const first = JSON.parse(await tool("read_console", { clear: true }));
+		const bootLog = first.entries.find((e) => e.text.includes("oof-boot-log"));
+		assert.ok(bootLog, `expected oof-boot-log in ${JSON.stringify(first.entries)}`);
+		assert.equal(bootLog.frame, `http://localhost:${port}`, "frame stripped to origin");
+		assert.ok(
+			first.entries.some((e) => e.level === "error" && e.text.includes("oof-boot-err")),
+			`expected oof-boot-err in ${JSON.stringify(first.entries)}`,
+		);
+
+		// Running read_page (exercising frames.ts) after clear must NOT replay already-cleared OOPIF logs.
+		await tool("read_page", { filter: "all" });
+		const afterReadPage = JSON.parse(await tool("read_console", {}));
+		assert.equal(
+			afterReadPage.entries.some((e) => e.text.includes("oof-boot-log")),
+			false,
+			`read_page must not replay cleared iframe logs: ${JSON.stringify(afterReadPage.entries)}`,
+		);
+
+		// Dynamically inserted OOPIF must be captured via Page.frameNavigated / Target.attachedToTarget.
+		await js(`(() => { const f = document.createElement("iframe"); f.src = "http://localhost:${port}/dynamic"; document.body.appendChild(f); return true; })()`);
+		await new Promise((r) => setTimeout(r, 300));
+		const dyn = JSON.parse(await tool("read_console", { clear: true }));
+		const dynErr = dyn.entries.find((e) => e.text.includes("oof-dynamic-err"));
+		assert.ok(dynErr, `expected oof-dynamic-err in ${JSON.stringify(dyn.entries)}`);
+		assert.equal(dynErr.frame, `http://localhost:${port}`);
+
+		// Blocked cross-site host (localhost removed from allowed hosts): logs must be withheld.
+		await setHosts(hostsWere.filter((h) => h !== "localhost"));
+		await js(`(() => { const f = document.createElement("iframe"); f.src = "http://localhost:${port}/blocked"; document.body.appendChild(f); return true; })()`);
+		await new Promise((r) => setTimeout(r, 250));
+		const blocked = JSON.parse(await tool("read_console", {}));
+		assert.equal(
+			blocked.entries.some((e) => e.text.includes("oof-blocked-secret")),
+			false,
+			`blocked OOPIF log leaked: ${JSON.stringify(blocked.entries)}`,
+		);
+	} finally {
+		await setHosts(hostsWere);
+		inner.closeAllConnections();
+		await new Promise((r) => inner.close(r));
+	}
+});

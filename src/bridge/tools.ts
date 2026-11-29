@@ -1677,8 +1677,40 @@ export const handlers: Record<string, Handler> = {
 
 	"console.read": async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
-		const capture = await enableConsoleCapture(tabId);
-		let entries = readConsole(tabId, params.clear === true);
+		const rule = skipFor(ctx, tabId);
+		const allowFrame = async (url: string) => !(await rule(url));
+		const capture = await enableConsoleCapture(tabId, allowFrame);
+		const raw = readConsole(tabId, params.clear === true);
+		let entries = raw;
+		if (raw.some((e) => e.frame || e.frameAncestors)) {
+			const kept: typeof raw = [];
+			for (const e of raw) {
+				if (e.frame) {
+					const chain = [e.frame, ...(e.frameAncestors ?? [])];
+					let barred = false;
+					for (const u of chain) {
+						if (await rule(u)) {
+							barred = true;
+							break;
+						}
+					}
+					if (barred) continue;
+					let frame = e.frame;
+					try {
+						const parsed = new URL(e.frame);
+						frame = parsed.origin !== "null" ? parsed.origin : `${parsed.protocol}//`;
+					} catch {
+						/* keep raw frame label when unparseable */
+					}
+					const { frameAncestors: _, ...rest } = e;
+					kept.push({ ...rest, frame });
+				} else {
+					const { frameAncestors: _, ...rest } = e;
+					kept.push(rest);
+				}
+			}
+			entries = kept;
+		}
 		if (params.onlyErrors === true) entries = entries.filter((e) => e.level === "error");
 		const pattern = str(params, "pattern");
 		if (pattern) {

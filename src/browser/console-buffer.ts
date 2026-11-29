@@ -14,6 +14,10 @@ export interface ConsoleEntry {
 	timestamp: number;
 	/** The execution context (document) that logged it. */
 	contextId?: number;
+	/** Out-of-process iframe URL that logged this entry, omitted for the top document. */
+	frame?: string;
+	/** Ancestor iframe URLs above `frame` for guard filtering (stripped before returning to callers). */
+	frameAncestors?: string[];
 	/** The browser replayed it from the page's console history after capture had stopped. */
 	replayed?: boolean;
 }
@@ -46,6 +50,7 @@ export class ConsoleBuffer {
 				(e) =>
 					e.timestamp === entry.timestamp &&
 					e.contextId === entry.contextId &&
+					e.frame === entry.frame &&
 					e.level === entry.level &&
 					e.text === entry.text,
 			);

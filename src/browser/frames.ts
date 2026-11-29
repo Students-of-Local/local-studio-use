@@ -9,7 +9,7 @@
  * the top document. A frame's elements get refs with the frame's tag in front ("fk3z9e123"); the
  * tag is a hash of the frame's id, so a ref finds its frame again with no state kept here.
  */
-import { cdpSend, cdpSendSession, onDebuggerSessionEnd } from "./cdp.js";
+import { cdpSend, cdpSendSession, IFRAME_AUTO_ATTACH, onDebuggerSessionEnd, primeIframeAutoAttach } from "./cdp.js";
 
 export interface PageFrame {
 	/** Ref prefix: "f" and four base-36 characters. */
@@ -108,11 +108,7 @@ interface Child {
 
 /** Out-of-process frames per tab: target id (the frame's id) to its session. */
 const children = new Map<number, Map<string, Child>>();
-/** Tabs whose auto-attach this worker turned on, so every frame was announced to it. */
-const primed = new Set<number>();
 let installed = false;
-
-const AUTO = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
 
 function install(): void {
 	if (installed) return;
@@ -131,7 +127,7 @@ function install(): void {
 				parent: source.sessionId,
 			});
 			// A frame inside it announces its own frames. A box it opens keeps its session (cdp.ts PageDialog.sessionId).
-			void cdpSendSession(tabId, p.sessionId, "Target.setAutoAttach", AUTO).catch(() => undefined);
+			void cdpSendSession(tabId, p.sessionId, "Target.setAutoAttach", IFRAME_AUTO_ATTACH).catch(() => undefined);
 			void cdpSendSession(tabId, p.sessionId, "Page.enable").catch(() => undefined);
 		} else if (method === "Target.detachedFromTarget") {
 			const p = params as { sessionId?: string };
@@ -145,7 +141,6 @@ function install(): void {
 	});
 	const forget = (tabId: number) => {
 		children.delete(tabId);
-		primed.delete(tabId);
 	};
 	onDebuggerSessionEnd(forget);
 	chrome.tabs.onRemoved.addListener(forget);
@@ -153,13 +148,9 @@ function install(): void {
 
 async function prime(tabId: number): Promise<void> {
 	install();
-	if (primed.has(tabId)) return;
-	// A worker that restarted lost the sessions while the browser kept auto-attach on: off and on
-	// again, so each frame is announced to this worker.
-	await cdpSend(tabId, "Target.setAutoAttach", { ...AUTO, autoAttach: false }).catch(() => undefined);
-	children.delete(tabId);
-	await cdpSend(tabId, "Target.setAutoAttach", AUTO);
-	primed.add(tabId);
+	await primeIframeAutoAttach(tabId, () => {
+		children.delete(tabId);
+	});
 }
 
 /** A short, stable tag for a frame id. */
