@@ -404,3 +404,25 @@ test("a drained probe that never answers falls back to undrained looks and settl
 	assert.ok(r.ms < 1500, `took ${r.ms} ms: ${JSON.stringify({ r, kinds })}`);
 	assert.ok(!r.idle, `a fallback is no sign the page is idle: ${JSON.stringify(r)}`);
 });
+
+test("settleStart enables Network once per debugger session and re-enables after detach", async () => {
+	const fake = installFakeChrome();
+	noEvents();
+	const { settleStart } = await import(`../src/browser/settle.ts?ctx=${Math.random()}`);
+	const tabId = fake.addTab({ url: "https://example.com/", status: "complete" });
+	const sent = recordCommands();
+	await settleStart(tabId);
+	await settleStart(tabId);
+	assert.equal(
+		sent.filter((c) => c.method === "Network.enable").length,
+		1,
+		"second settleStart on the same attached tab should not resend Network.enable",
+	);
+	for (const fn of chrome.debugger.onDetach.listeners) fn({ tabId }, "target_closed");
+	await settleStart(tabId);
+	assert.equal(
+		sent.filter((c) => c.method === "Network.enable").length,
+		2,
+		"settleStart after detach must re-enable Network",
+	);
+});

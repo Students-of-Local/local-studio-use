@@ -17,6 +17,7 @@
   `local-studio-browser sites` lists, turns off and removes them, and Settings > Sites exports and imports them. Scripts always arrive off.
 
 ### Changed
+- Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe and `pageText` run through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.
 - Remote OAuth dynamic client registration accepts Gemini connectors (up to 10 redirect URIs, `vertexaisearch.cloud.google.com/oauth-redirect`, `gemini.google.com`, and `oauth-redirect*.googleusercontent.com`).
 - Creating an artifact in the side panel no longer opens the artifacts overlay automatically; both tool-created and REPL-created artifacts show a clickable inline button to open the artifact.
 - Choosing a model and finding a past chat are full pages with a back arrow. The model page lists your recent models, then each connected provider

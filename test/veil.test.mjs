@@ -237,3 +237,23 @@ test("review of #184, the pointer's page side: first-F4, second-G2", () => {
 	assert.doesNotMatch(page, /instanceof HTML(I)?Frame/);
 	assert.match(page, /localName\s*===\s*"iframe"\s*\|\|\s*el\.localName\s*===\s*"frame"/);
 });
+
+test("veilTag caches misses after the initial session read and tracks rememberVeilTag", async () => {
+	const { installFakeChrome } = await import("./fake-chrome.mjs");
+	installFakeChrome();
+	const { rememberVeilTag, veilTag } = await import(`../src/browser/veil-shared.ts?ctx=${Math.random()}`);
+	let gets = 0;
+	const origGet = chrome.storage.session.get.bind(chrome.storage.session);
+	chrome.storage.session.get = async (...args) => {
+		gets++;
+		return origGet(...args);
+	};
+	assert.equal(await veilTag(42), undefined);
+	assert.equal(await veilTag(42), undefined);
+	assert.equal(await veilTag(99), undefined);
+	assert.equal(gets, 1, "repeated misses should not re-read chrome.storage.session");
+	await rememberVeilTag(42, "abcde-fghijk");
+	assert.equal(await veilTag(42), "abcde-fghijk");
+	await rememberVeilTag(42, undefined);
+	assert.equal(await veilTag(42), undefined);
+});

@@ -36,6 +36,11 @@ export function isVeilTag(tag: unknown): tag is string {
 }
 
 const cache = new Map<number, string>();
+/** Tabs written by this context since startup: an earlier storage read or our own delayed onChanged echo never overwrites them. */
+const touched = new Set<number>();
+let loaded: Promise<void> | undefined;
+let watchedOn: unknown;
+let ownEvents = 0;
 
 async function readTags(): Promise<Record<string, string>> {
 	try {
@@ -45,11 +50,47 @@ async function readTags(): Promise<Record<string, string>> {
 	}
 }
 
+function watchTags(): void {
+	if (watchedOn === chrome.storage) return;
+	watchedOn = chrome.storage;
+	cache.clear();
+	touched.clear();
+	loaded = undefined;
+	ownEvents = 0;
+	chrome.storage?.onChanged?.addListener((changes, area) => {
+		if (area !== "session" || !(TAGS_KEY in changes)) return;
+		// Echo of this context's own rememberVeilTag write: cache already holds the latest value.
+		if (ownEvents > 0) {
+			ownEvents--;
+			return;
+		}
+		const next = (changes[TAGS_KEY]?.newValue as Record<string, string> | undefined) ?? {};
+		cache.clear();
+		for (const [id, tag] of Object.entries(next)) if (isVeilTag(tag)) cache.set(Number(id), tag);
+		loaded = Promise.resolve();
+	});
+}
+
+async function ensureTagsLoaded(): Promise<void> {
+	watchTags();
+	if (!loaded) {
+		loaded = readTags().then((tags) => {
+			for (const [id, tag] of Object.entries(tags)) {
+				const num = Number(id);
+				if (isVeilTag(tag) && !touched.has(num)) cache.set(num, tag);
+			}
+		});
+	}
+	await loaded;
+}
+
 /** The veil tag in use on a tab, or undefined when no veil is drawn there. */
 export async function veilTag(tabId: number): Promise<string | undefined> {
+	watchTags();
 	const known = cache.get(tabId);
 	if (known) return known;
-	const tag = (await readTags())[tabId];
+	await ensureTagsLoaded();
+	const tag = cache.get(tabId);
 	return isVeilTag(tag) ? tag : undefined;
 }
 
@@ -57,13 +98,20 @@ let writes: Promise<unknown> = Promise.resolve();
 
 /** Record (or with undefined, forget) a tab's veil tag. Writes go one at a time. */
 export function rememberVeilTag(tabId: number, tag: string | undefined): Promise<void> {
+	watchTags();
+	touched.add(tabId);
 	if (tag) cache.set(tabId, tag);
 	else cache.delete(tabId);
 	const write = writes.then(async () => {
 		const tags = await readTags();
 		if (tag) tags[tabId] = tag;
 		else delete tags[tabId];
-		await chrome.storage.session.set({ [TAGS_KEY]: tags }).catch(() => undefined);
+		ownEvents++;
+		try {
+			await chrome.storage.session.set({ [TAGS_KEY]: tags });
+		} catch {
+			ownEvents = Math.max(0, ownEvents - 1);
+		}
 	});
 	writes = write.catch(() => undefined);
 	return write;
