@@ -54,7 +54,7 @@ import {
 	tailscaleDownloadUrl,
 } from "./remote-state.ts";
 import { installService, removeService, run, runAsync, SERVE_SERVICE, serviceFile, serviceLogHint, serviceOfOtherConfig, serviceRunning, sleep, writeAtomic } from "./service.ts";
-import { configDir, listClients, mintApprovalCode, passcodeSet, setPasscode } from "./oauth.ts";
+import { configDir, createOAuthClient, type CreatedOAuthClient, listClients, mintApprovalCode, type OAuthClientPreset, passcodeSet, setPasscode } from "./oauth.ts";
 import { hubFile } from "./hub-state.ts";
 import { DohAnswerError, dohAddresses } from "./doh.ts";
 import { isIP } from "node:net";
@@ -476,6 +476,8 @@ export interface SetupOptions {
 	 * Without it only a person at a terminal (`terminal`) gets one: a code printed into an agent's shell or a log would sit there live.
 	 */
 	connectCode?: boolean;
+	/** --oauth-client [gemini|...]: mint a pre-registered OAuth client ID and secret (shown once) on success. */
+	oauthClient?: OAuthClientPreset;
 	/** A person is at a terminal (stdin and stdout are TTYs, no --json), even with --no-wait or --no-input. */
 	terminal?: boolean;
 }
@@ -1090,6 +1092,7 @@ async function runSetup(options: SetupOptions): Promise<number> {
 				return 1;
 			}
 		}
+		const madeOAuthClient: CreatedOAuthClient | undefined = options.oauthClient ? createOAuthClient({ preset: options.oauthClient }) : undefined;
 		if (json) {
 			const report: SetupReport = {
 				ok: true,
@@ -1099,6 +1102,7 @@ async function runSetup(options: SetupOptions): Promise<number> {
 				...(madePasscode ? { passcode: madePasscode } : {}),
 				passcodeSet: passcodeSet(),
 				...(connect ? { connectCode: connect.code, connectCodeExpiresAt: connect.expiresAt } : {}),
+				...(madeOAuthClient ? { oauthClient: madeOAuthClient } : {}),
 				next: { kind: "add_connector", url: connectorUrl },
 				checks: proof,
 			};
@@ -1117,16 +1121,23 @@ async function runSetup(options: SetupOptions): Promise<number> {
 Passcode: ${c.bold(madePasscode)}
   For re-approving an assistant you already approved. Shown only in this run; save it now.`
 			: "";
+		const oauthClientLines = madeOAuthClient
+			? `
+OAuth Client ID (${madeOAuthClient.client_name}):     ${c.bold(madeOAuthClient.client_id)}
+OAuth Client Secret (${madeOAuthClient.client_name}): ${c.bold(madeOAuthClient.client_secret)}
+  Shown only in this run; paste into ${madeOAuthClient.client_name} when it asks for OAuth Client ID and Secret.`
+			: "";
 		console.log(`
 Connector URL: ${c.bold(connectorUrl)}
 
 ${codeLines}
-${passcodeLines}
+${passcodeLines}${oauthClientLines}
 Add it to an assistant (paste the connector URL):
   claude.ai   Settings > Connectors > Add custom connector.
   ChatGPT     Settings > Apps & Connectors (turn on developer mode) > Create. Choose OAuth.
   grok.com    grok.com/connectors > New Connector > Custom.
 Each opens the approval page: check the name, tick what it may do, type the connect code and press Allow.
+If Gemini asks for an OAuth Client ID and Secret: ${COMMAND_NAME} token oauth-client --for gemini
 
 Check it with: ${COMMAND_NAME} remote status`);
 		return options.connectCode && !connect ? 1 : 0;
