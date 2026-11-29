@@ -362,7 +362,7 @@ test("shot pictures the window as a labeled PNG, and under Default only when not
 	}
 });
 
-test("on wlroots, shot under Default refuses: grim would show whatever covers the window", { skip: skip || (process.env.SWAYSOCK ? false : "sway only") }, async () => {
+test("on Sway, shot is refused under Default access", { skip: skip || (process.env.SWAYSOCK ? false : "sway only") }, async () => {
 	const answer = await s.call("shot", { window: win });
 	assertError(answer, "not_supported");
 	assert.match(answer.envelope.error.message, /under default access/);

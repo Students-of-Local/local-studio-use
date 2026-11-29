@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).
 - `read_console` captures cross-origin iframe logs and exceptions, respecting host and ancestor guard rules.
 - Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page with a clickable ref legend.
 - Chrome Web Store restriction errors now explain that Chrome blocks extensions on the Chrome Web Store.
