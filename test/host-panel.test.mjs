@@ -103,6 +103,8 @@ test("case 11: a loopback frame draws sandboxed and gets local-studio-theme on l
 	const page = new Window({ url: "https://panel.example/", settings: { disableIframePageLoading: true } });
 	globalThis.document = page.document;
 	globalThis.window ??= page;
+	// The panel always has localStorage; painting reads and caches the mode there (src/appearance/mode.ts).
+	globalThis.localStorage ??= page.localStorage;
 	globalThis.MutationObserver ??= page.MutationObserver;
 	installFakeChrome();
 	const hosts = [
