@@ -31,16 +31,21 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
    --release <folder>` ([updates.md](updates.md)): one `versions/<version>-<12 hex>` folder per version under the
    install folder, the `release` pointer naming the one in use, the extension in the fixed `extension` folder, and
    the signature and checks run before any file moves. A host never installs a second copy and never downgrades; it
-   upgrades only when the installed version is below its own minimum. A host never undoes a rollback (D19): when the
-   person rolled back below the host's minimum, the host says its minimum isn't met and leaves the choice to them.
+   upgrades only when the installed version is below its own minimum. A host never undoes a rollback (D19): when
+   `contract --json` carries `rolledBackFrom` (rule 5), the host doesn't upgrade; it says its minimum isn't met and
+   leaves the choice to the person.
 5. **Hosts ask before they rely.** *(to build)* `local-studio-browser contract --json` prints:
 
    ```json
    {"contract": 1, "version": "1.5.0", "capabilities": ["mcp", "computer", "remote", "host-theme", "host-panel"]}
    ```
 
+   *(to build)* When the person's last change to the install was `update --rollback`, the output also carries
+   `"rolledBackFrom": "<version>"`. The rollback writes it to `<install folder>/rolled-back.json`, and the next
+   install of a newer version removes it.
    A host checks `contract == 1` and `version >= its minimum`. A helper without the command (1.4.x and older) is
-   contract 0, and the host upgrades it. Within contract 1, JSON outputs only gain fields; removing or renaming one
+   contract 0. The host can't tell whether the person rolled back to it, so it offers the upgrade and runs it only
+   when the person says yes. Within contract 1, JSON outputs only gain fields; removing or renaming one
    is contract 2. A host that finds a higher contract than it knows uses none of it and tells the person to update
    the host; it never downgrades the shared install for itself.
    Every write command (`theme host set` and `clear`, `panel host set` and `clear`) takes the config file's lock and
@@ -79,7 +84,8 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 9. Which theme the panel draws, first match wins: the person's own pick in Appearance, then the host theme, then the
    default preset. A host theme never overrides a person's pick. A choice saved before contract 1 counts as a pick,
    since it can't be told apart from one. A host's `mode` applies only while the person has never chosen Light, Dark
-   or Match system. Appearance shows "Following Local Studio" (the
+   or Match system. Choosing any of the three, Match system included, saves `"modePicked": true` with it, so an
+   explicit Match system is never mistaken for no choice. Appearance shows "Following Local Studio" (the
    host's label) and a way back to it.
 10. The panel follows a host theme change while open, within one second and without a reload: the native host watches
     `host-theme.json` and sends the extension `{"type": "host-theme"}`.
@@ -138,7 +144,7 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
 ## Cases
 
-Each row is a test. Rows 1 to 12 and 19 to 22 live in this repository; 13 to 18 in the host repositories.
+Each row is a test. Rows 1 to 12 and 19 to 23 live in this repository; 13 to 18 in the host repositories.
 
 | # | Given | Expect |
 | --- | --- | --- |
@@ -157,13 +163,14 @@ Each row is a test. Rows 1 to 12 and 19 to 22 live in this repository; 13 to 18 
 | 13 | Host minimum 1.5.0, 1.6.0 installed | No change |
 | 14 | Host minimum 1.6.0, 1.5.0 installed | Upgrades to the newest contract-1 release |
 | 15 | Release asset checksum mismatch | Install stops; the version in use still runs |
-| 16 | Helper 1.4.1 (no `contract` command) | Host treats it as contract 0 and upgrades |
-| 17 | Host minimum 1.6.0; the person rolled back to 1.5.0 | No upgrade; the host says its minimum isn't met |
+| 16 | Helper 1.4.1 (no `contract` command) | Host treats it as contract 0 and offers the upgrade; runs it on yes |
+| 17 | Host minimum 1.6.0; the person rolled back to 1.5.0 (`rolledBackFrom` is 1.6.0) | No upgrade; the host says its minimum isn't met |
 | 18 | Host knows contract 1; contract 2 installed | Host uses none of it, says to update the host; no downgrade |
 | 19 | `rename` gives `privacy` the name `Legal` | Shown as Privacy; `doctor` warns |
 | 20 | Hand-edited `host-panel.json` with frame URL `https://example.com/x` | That section draws nothing |
 | 21 | Card action opens `javascript:alert(1)`, or a card has four actions | `panel host set` exits 2; nothing saved |
 | 22 | App and plugin run `panel host set` at once | Both entries saved; each host's sections show |
+| 23 | Person chose Match system; host theme `mode` is `dark`; browser light | Light |
 
 ## Pull requests, in order
 
