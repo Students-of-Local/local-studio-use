@@ -8,12 +8,12 @@ import {
 	drawnAppearance,
 	onAppearance,
 	previewAppearance,
-	setAppearance,
+	saveChoice,
 } from "../appearance/apply.js";
 import { hostNote } from "../appearance/host-note.js";
 import { currentMode, type Mode, setMode } from "../appearance/mode.js";
 import { PRESETS, textOn } from "../appearance/palettes.js";
-import { APPEARANCE_KEY, accentToSave, effectiveAccent } from "../appearance/tokens.js";
+import { accentToSave, effectiveAccent } from "../appearance/tokens.js";
 import { group } from "../components/settings-form.js";
 import { connectSetTheme } from "../connect/client.js";
 
@@ -73,7 +73,7 @@ export class AppearanceTab extends SettingsTab {
 
 	/** `clearedAccent` is true only when the person went back to the preset's own accent; otherwise the helper's saved accent is left alone. */
 	private async choose(preset: string, accent: string | undefined, clearedAccent = false): Promise<void> {
-		await setAppearance({ preset, ...(accent ? { accent } : {}) });
+		await saveChoice({ preset, ...(accent ? { accent } : {}) });
 		// The pages served from this computer follow; no helper means nothing to tell.
 		this.shared = await connectSetTheme({
 			preset,
@@ -136,8 +136,7 @@ export class AppearanceTab extends SettingsTab {
 
 	/** Drop the person's pick so the host theme applies again. */
 	private async followHost(): Promise<void> {
-		previewAppearance(undefined);
-		await chrome.storage.local.remove(APPEARANCE_KEY);
+		await saveChoice(undefined);
 	}
 
 	/** The host app's theme (docs/host-contract.md, rule 9): "Following Local Studio", or the way back to it after a pick. */
@@ -178,7 +177,9 @@ export class AppearanceTab extends SettingsTab {
 						data-mode=${value}
 						aria-checked=${this.mode === value ? "true" : "false"}
 						@click=${async () => {
+							// Saved with modePicked, so a host theme's mode no longer applies (rule 9).
 							setMode(value);
+							void saveChoice(drawnAppearance().from === "person" ? currentAppearance() : undefined, true);
 							this.mode = value;
 							this.requestUpdate();
 							// Only the mode goes to the helper; the preset and accent it has saved stay as they are.

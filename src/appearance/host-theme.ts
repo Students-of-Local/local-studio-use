@@ -225,19 +225,26 @@ export function checkedHostTheme(raw: unknown): HostThemeEntry | undefined {
 	}
 }
 
-/** What the panel draws and why. `host` is the host theme when there is one: drawn, or offered in Appearance after a pick. */
-export type DrawnTheme =
-	| { from: "person" | "default"; palettes: Preset; host?: HostTheme }
-	| { from: "host"; palettes: Preset; host: HostTheme };
+/** What the panel draws and why. */
+export interface DrawnTheme {
+	from: "person" | "host" | "default";
+	palettes: Preset;
+	/** The host theme when there is one: drawn, or offered in Appearance after a pick. */
+	host?: HostTheme;
+	/** The host theme's mode, while it applies. */
+	mode?: HostMode;
+}
 
 /**
  * Rule 9, first match wins: the person's own pick in Appearance, then the host theme, then the default (the pages' theme
- * the panel started from, else the default preset).
+ * the panel started from, else the default preset). `mode` is the host theme's mode while it applies: the person has
+ * never chosen Light, Dark or Match system (`modePicked`), so an explicit Match system is never mistaken for no choice.
  */
 export function drawnTheme(
 	pick: ThemeChoice | undefined,
 	host: HostTheme | undefined,
 	fallback?: ThemeChoice,
+	modePicked?: boolean,
 ): DrawnTheme {
 	// A stored value without palettes is no host theme: the panel always draws (rule 13).
 	if (pick || !host?.dark)
@@ -246,5 +253,5 @@ export function drawnTheme(
 			palettes: resolveTheme(pick ?? fallback ?? { preset: DEFAULT_PRESET }),
 			host,
 		};
-	return { from: "host", palettes: host, host };
+	return { from: "host", palettes: host, host, mode: modePicked ? undefined : host.mode };
 }

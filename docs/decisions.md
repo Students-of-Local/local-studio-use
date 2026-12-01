@@ -2515,7 +2515,7 @@ or open things".
 
 **Proof.** `test/model-pick.test.mjs`, `test/panel-ui.test.mjs`, `cli/test/e2e-panel.test.mjs`.
 
-## D77. The panel follows its host's theme unless the person picked one (owner's host contract; details by Claude, 2026-12-01)
+## D78. The panel follows its host's theme unless the person picked one (owner's host contract; details by Claude, 2026-12-01)
 
 **Context.** The owner wants "a default panel that the app itself can write and theme, and also that can adapt to the theme of" its
 host. docs/host-contract.md, rule 9: the person's pick in Appearance, then the host theme, then the default preset.
@@ -2525,8 +2525,11 @@ host. docs/host-contract.md, rule 9: the person's pick in Appearance, then the h
   memory and no longer saved, so it never hides a host theme.
 - A choice saved before this change counts as a pick, even one an earlier panel saved as its starting point: the two can't be
   told apart, and a host theme must never override a pick. Appearance offers "Use <label>'s colors" to follow the host.
-- A host theme's `mode` applies while the person has never chosen Light, Dark or Match system.
+- A host theme's `mode` applies while the person has never chosen Light, Dark or Match system. Choosing one saves
+  `"modePicked": true` with the Appearance choice, so an explicit Match system is never mistaken for no choice. A choice
+  stored with only `modePicked` and no preset is no color pick. A mode saved before this change, without the marker,
+  still counts as chosen: the panel keeps it, and a host's mode doesn't replace it.
 - The service worker checks a host theme again before storing it. The panel reads only what passed, so the checks don't load
   with it (`test/panel-size.test.mjs`).
 
-**Proof.** `test/host-theme.test.mjs` (cases 1 to 3), `cli/test/theme.test.mjs` (cases 4 to 8).
+**Proof.** `test/host-theme.test.mjs` (cases 1 to 3 and 23), `cli/test/theme.test.mjs` (cases 4 to 8).

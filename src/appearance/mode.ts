@@ -8,16 +8,16 @@ import { MODE_MIRROR_KEY } from "../browser/veil-shared.js";
 
 export type Mode = "light" | "dark" | "system";
 
-/** The mode when the person never chose one: dark, or the mode of the host theme the panel follows. */
-let fallback: Mode = "dark";
+/** The host theme's mode while it applies (DrawnTheme.mode, set by apply.ts). */
+let fallback: Mode | undefined;
 
+/** The person's saved mode, else the host theme's, else dark. A saved mode wins, marked `modePicked` or from before it. */
 export function currentMode(): Mode {
 	const saved = localStorage.getItem("theme");
-	return saved === "light" || saved === "system" || saved === "dark" ? saved : fallback;
+	return saved === "light" || saved === "system" || saved === "dark" ? saved : (fallback ?? "dark");
 }
 
-/** Follow a host theme's mode (docs/host-contract.md, rule 7) until the person picks Light, Dark or Match system. */
-export function setFallbackMode(mode: Mode): void {
+export function setFallbackMode(mode: Mode | undefined): void {
 	if (mode === fallback) return;
 	fallback = mode;
 	showMode();

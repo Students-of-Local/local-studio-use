@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { hostNote } from "../src/appearance/host-note.ts";
 import { checkedHostTheme, drawnTheme } from "../src/appearance/host-theme.ts";
 import { PRESETS } from "../src/appearance/palettes.ts";
+import { currentMode, setFallbackMode, setMode } from "../src/appearance/mode.ts";
 import { appearanceVariables, paletteVariables } from "../src/appearance/tokens.ts";
 
 const HOST = {
@@ -67,7 +68,44 @@ test("the panel paints from drawnTheme, follows the stored host theme as it chan
 	assert.doesNotMatch(apply, /seeded[\s\S]{0,80}storage\.local\.set/);
 	const tab = readFileSync(join(root, "dialogs", "AppearanceTab.ts"), "utf8");
 	assert.match(tab, /hostNote\(drawn\)/);
-	assert.match(tab, /previewAppearance\(undefined\);\s*await chrome\.storage\.local\.remove\(APPEARANCE_KEY\)/);
+	assert.match(tab, /await saveChoice\(undefined\)/);
+	// Light, Dark and Match system save modePicked with the choice (rule 9).
+	assert.match(tab, /setMode\(value\);\s*void saveChoice\([^;]*, true\)/);
+	assert.match(apply, /\.\.\.\(modePicked && \{ modePicked \}\)/);
+	// A choice saved before contract 1 has a preset and counts as a pick; one with only modePicked is no color pick.
+	assert.match(apply, /if \(raw\?\.preset\) pick = parseChoice\(raw\);/);
 	const native = readFileSync(join(root, "bridge", "native.ts"), "utf8");
 	assert.match(native, /case "host-theme":[\s\S]{0,300}checkedHostTheme\(message\.theme\)[\s\S]{0,200}HOST_THEME_KEY/);
+});
+
+/** mode.ts against a stand-in browser: localStorage, the system setting and the <html> class. Returns whether it is dark. */
+function browser(systemDark) {
+	const store = new Map();
+	const classes = new Set();
+	globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+	globalThis.window = { matchMedia: () => ({ matches: systemDark }) };
+	globalThis.document = { documentElement: { classList: { toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) } } };
+	return () => classes.has("dark");
+}
+
+test("case 23: the person chose Match system, the host theme's mode is dark and the browser light: the panel is light", () => {
+	const host = { ...HOST, mode: "dark" };
+	try {
+		const dark = browser(false);
+		// The person never chose a mode: the host theme's dark applies.
+		setFallbackMode(drawnTheme(undefined, host, undefined, false).mode);
+		assert.equal(currentMode(), "dark");
+		assert.equal(dark(), true);
+		// Match system, saved with modePicked: the host theme's mode no longer applies, and the light browser wins.
+		setMode("system");
+		const drawn = drawnTheme(undefined, host, undefined, true);
+		assert.equal(drawn.from, "host", "the host's colors still apply; only its mode doesn't");
+		assert.equal(drawn.mode, undefined);
+		setFallbackMode(drawn.mode);
+		assert.equal(currentMode(), "system");
+		assert.equal(dark(), false);
+	} finally {
+		setFallbackMode(undefined);
+		for (const name of ["localStorage", "window", "document"]) delete globalThis[name];
+	}
 });

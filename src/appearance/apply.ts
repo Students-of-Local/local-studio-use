@@ -16,19 +16,21 @@ let pick: ThemeChoice | undefined;
 /** The pages' theme (`local-studio-browser theme`), drawn when there is no pick and no host theme. Never saved: it is not a pick. */
 let seeded: ThemeChoice | undefined;
 let host: HostTheme | undefined;
+/** The person chose Light, Dark or Match system in Appearance, saved as `modePicked` with the choice (rule 9). */
+let modePicked = false;
 let applied: string[] = [];
 const listeners = new Set<(choice: ThemeChoice) => void>();
 
 /** What the panel draws now and why: the person's pick, the host theme or the default. */
 export function drawnAppearance(): DrawnTheme {
-	return drawnTheme(pick, host, seeded);
+	return drawnTheme(pick, host, seeded, modePicked);
 }
 
 function paint(): void {
 	const root = document.documentElement;
 	for (const name of applied) root.style.removeProperty(name);
 	const drawn = drawnAppearance();
-	setFallbackMode(drawn.from === "host" ? drawn.host.mode : "dark");
+	setFallbackMode(drawn.mode);
 	const vars = paletteVariables(drawn.palettes[root.classList.contains("dark") ? "dark" : "light"]);
 	for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
 	applied = Object.keys(vars);
@@ -59,10 +61,14 @@ export function previewAppearance(choice: ThemeChoice | undefined): void {
 	changed();
 }
 
-/** Use this choice now and keep it in extension storage. */
-export async function setAppearance(choice: ThemeChoice): Promise<void> {
+/**
+ * Use this pick now (undefined: none, so the host theme applies again) and keep it in extension storage, with
+ * `modePicked` once the person has chosen a mode (`mode` true). Stored without a preset, there is no color pick.
+ */
+export function saveChoice(choice: ThemeChoice | undefined, mode?: boolean): Promise<void> {
+	modePicked ||= mode === true;
 	previewAppearance(choice);
-	await chrome.storage.local.set({ [APPEARANCE_KEY]: choice });
+	return chrome.storage.local.set({ [APPEARANCE_KEY]: { ...pick, ...(modePicked && { modePicked }) } });
 }
 
 export function onAppearance(listener: (choice: ThemeChoice) => void): () => void {
@@ -87,12 +93,12 @@ async function seedFromHelper(): Promise<void> {
 
 /** Read the saved choice, apply it, and keep it applied when the light/dark switch or the system setting changes. */
 export async function startAppearance(): Promise<void> {
-	let saved = false;
 	try {
 		const stored = await chrome.storage.local.get([APPEARANCE_KEY, HOST_THEME_KEY]);
-		const raw = stored[APPEARANCE_KEY];
-		saved = raw !== undefined;
-		if (saved) pick = parseChoice(raw);
+		const raw = stored[APPEARANCE_KEY] as { preset?: unknown; modePicked?: unknown } | undefined;
+		// A choice saved before contract 1 always has a preset, so it counts as a pick.
+		if (raw?.preset) pick = parseChoice(raw);
+		modePicked = !!raw?.modePicked;
 		// Only the service worker writes it, after checkedHostTheme (src/bridge/native.ts).
 		host = stored[HOST_THEME_KEY] as HostTheme | undefined;
 	} catch {
@@ -100,7 +106,7 @@ export async function startAppearance(): Promise<void> {
 	}
 	paint();
 	mirrorMode();
-	if (!saved) void seedFromHelper().catch(() => {});
+	if (!pick) void seedFromHelper().catch(() => {});
 	// The native host writes a new host theme here as host-theme.json changes (src/bridge/native.ts).
 	chrome.storage.onChanged.addListener((changes, area) => {
 		if (area !== "local" || !(HOST_THEME_KEY in changes)) return;

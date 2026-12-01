@@ -4,7 +4,7 @@
 
 ### Added
 - The side panel follows the Local Studio app's theme unless you picked your own colors. Settings > Appearance says
-  "Following Local Studio" or offers it back, and the panel changes within a second when the app's theme does. Decision D77.
+  "Following Local Studio" or offers it back, and the panel changes within a second when the app's theme does. Decision D78.
 - A host app can set the panel's theme. `local-studio-browser theme host set --host <id> --label <text> --file <path>` checks it and saves it
   in `host-theme.json`, raising any color below the presets' contrast and listing each repair; `theme host clear` removes one host's,
   and the newest remaining applies. `doctor` names a file it can't read (docs/host-contract.md, rules 7 to 13).
