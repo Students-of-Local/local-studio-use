@@ -653,7 +653,7 @@ use it.
   the original Sitegeist extension, its side panel agent and tools, and the
   [pi](https://github.com/badlogic/pi-mono) and [mini-lit](https://github.com/badlogic/mini-lit)
   libraries it runs on.
-- **Local Studio's browser and computer use** ([Students-of-Local/local-studio-use](https://github.com/Students-of-Local/local-studio-use)), by Donovan Baney:
+- **Local Studio's browser and computer use** ([baney75/local-studio](https://github.com/baney75/local-studio/tree/main/browser)), by Donovan Baney:
   the name and brand, `local-studio-browser setup` and `doctor`, the Helium host registration, the MCP
   polish and the end-to-end test, the skills, the source library,
   private mode and bug reports, scoped remote MCP, signed updates, and the API-keys-only
