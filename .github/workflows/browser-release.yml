@@ -9,8 +9,10 @@
 # `local-studio-browser install --release <folder>` (cli/src/release.ts) and anyone with gh can check it was built here:
 #   gh attestation verify <file> --repo Students-of-Local/local-studio-use
 #     --signer-workflow Students-of-Local/local-studio-use/.github/workflows/browser-release.yml
+#     --source-ref refs/tags/browser-v<version> --deny-self-hosted-runners
+# The source ref is why a run must start from the tag: a branch run signs as browser-release.yml@refs/heads/<branch>.
 # A tag with a suffix (browser-v1.5.0-rc.1) makes a pre-release of x.y.z; a plain browser-v1.5.0 makes a normal release.
-# Runs on a pushed browser-v* tag, or by hand for an existing tag from the tag itself or main:
+# Runs on a pushed browser-v* tag, or by hand for an existing tag, started from that tag (never main or a branch):
 #   gh workflow run browser-release.yml --ref browser-v1.5.0 -f tag=browser-v1.5.0
 # Never on a pull request. Windows is not built yet: the in-place update archive and its minisign signature
 # (scripts/release/package.mjs) are not published either.
@@ -43,14 +45,14 @@ jobs:
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:
-      - name: The tag is a browser release, run from the tag or main
+      - name: The tag is a browser release, run from the tag itself
         run: |
           if ! [[ "$TAG" =~ ^browser-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "::error::$TAG is not a browser-v<x.y.z> or browser-v<x.y.z>-<suffix> tag."
             exit 1
           fi
-          if [ "$GITHUB_REF" != "refs/tags/$TAG" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "::error::Run this workflow from the tag or main, not $GITHUB_REF."
+          if [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::error::Run this workflow from the tag (--ref $TAG), not $GITHUB_REF."
             exit 1
           fi
 

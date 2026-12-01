@@ -84,6 +84,9 @@ test("it releases only a commit on main, tagged in this repository, and builds t
 	assert.match(tag, /if ! git merge-base --is-ancestor "\$sha" origin\/main; then\n\s+echo "::error::[^\n]*\n\s+exit 1/);
 	assert.match(tag, /sed -n [^\n]*RELEASE_REPO[^\n]* src\/release-source\.ts\)/);
 	assert.match(tag, /if \[ "\$repo" != "\$GITHUB_REPOSITORY" \]; then\n\s+echo "::error::[^\n]*\n\s+exit 1/);
+	// install --release checks --source-ref refs/tags/browser-v<version>, so a run from main or a branch must stop here.
+	assert.match(tag, /if \[ "\$GITHUB_REF" != "refs\/tags\/\$TAG" \]; then\n\s+echo "::error::[^\n]*\n\s+exit 1/);
+	assert.doesNotMatch(code, /refs\/heads\//);
 	const refs = [...code.matchAll(/^\s+ref: (.+)$/gm)].map((m) => m[1]);
 	assert.deepEqual(refs, ["refs/tags/${{ inputs.tag || github.ref_name }}", ...Array(3).fill("${{ needs.tag.outputs.sha }}")]);
 });

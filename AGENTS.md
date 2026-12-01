@@ -129,7 +129,11 @@ app and the T3 Code plugin install (`docs/updates.md`). `cli/test/release-workfl
 - The other half is a tag ruleset on `browser-v*` that limits who can create, move or delete those tags. The owner sets it
   in the repository settings (Rules, Rulesets); agents don't.
 - A tag with a suffix, such as `browser-v1.5.0-rc.1`, makes a pre-release of 1.5.0 (its files are named for 1.5.0); a plain
-  `browser-v1.5.0` makes a normal release.
+  `browser-v1.5.0` makes a normal release. `install --release` with a signed-in gh refuses a pre-release's files, since
+  their source ref is not `refs/tags/browser-v1.5.0`.
+- `install --release` runs `gh attestation verify` with `--source-ref refs/tags/browser-v<version>` and
+  `--deny-self-hosted-runners`, so a run from a branch (even one with an edited `browser-release.yml`) never passes. Start
+  a run by hand from the tag itself: `gh workflow run browser-release.yml --ref browser-v1.5.0 -f tag=browser-v1.5.0`.
 - Packaging runs with a read-only token. A separate publish job attests and uploads the checked files and runs no
   repository code.
 
