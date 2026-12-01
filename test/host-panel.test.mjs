@@ -184,7 +184,8 @@ test("case 11: a loopback frame draws sandboxed and gets local-studio-theme on l
 	const changed = posted.at(-1).message;
 	assert.equal(changed.type, "local-studio-theme");
 	// The variables the panel painted for the new choice, the same appearanceVariables gives it.
-	assert.deepEqual(changed.variables, appearanceVariables({ preset: "forest" }, false));
+	// In the mode the panel drew: with no saved mode it follows the pages, and this page names none.
+	assert.deepEqual(changed.variables, appearanceVariables({ preset: "forest" }, page.document.documentElement.classList.contains("dark")));
 	assert.notDeepEqual(changed.variables, posted[0].message.variables);
 	page.document.documentElement.classList.add("dark");
 	previewAppearance({ preset: "forest" });
