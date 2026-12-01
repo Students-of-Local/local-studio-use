@@ -65,7 +65,7 @@ test("contract tells a host the contract version, this version and the capabilit
 
 test("help lists every command the CLI dispatches, grouped, with the exit codes", () => {
 	const help = run("--help").out;
-	for (const name of ["setup", "status", "mcp", "serve", "token", "tunnel", "library", "allow", "ask", "allow-all", "doctor", "update", "install", "reload", "debug", "completion", "version", "contract"]) {
+	for (const name of ["setup", "status", "mcp", "serve", "token", "tunnel", "library", "allow", "ask", "allow-all", "doctor", "update", "install", "reload", "debug", "completion", "version", "contract", "panel"]) {
 		assert.match(help, new RegExp(`local-studio-browser ${name}\\b`), `help lacks ${name}`);
 		// A listed command is one the dispatcher knows: it never says "Unknown command".
 		const r = run(name, "--definitely-not-a-flag");

@@ -67,6 +67,8 @@ it needs no extra step. Reload the extension once after the first install.
 Output is colored only on a terminal; `NO_COLOR` turns it off. Read commands take `--json`
 (`status`, `doctor`, `sessions`, `tabs`, `library list`,
 `library search`, `token list`, `token scopes`, `update --check`, `version`, `contract`, `theme host`); `debug`
+| `local-studio-browser panel host set --host <id> --file <path>` (or `--stdin`) | a host app's own side panel sections and Settings layout, saved in `host-panel.json`; a frame must be loopback http, or it exits 2 and saves nothing. `panel host clear --host <id>` removes that host's; `panel host --json` lists them |
+`library search`, `token list`, `token scopes`, `update --check`, `version`, `contract`, `panel host`); `debug`
 always prints JSON.
 
 Exit codes, for every command: **0** success; **1** failed, not connected, or nothing found

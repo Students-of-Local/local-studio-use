@@ -324,6 +324,15 @@ export const COMMANDS: CommandSpec[] = [
 	{ name: "completion", positional: 1, args: "zsh|bash|fish", what: `Completions for ${COMMAND_NAME}: eval "$(${COMMAND_NAME} completion zsh)"`, group: "Troubleshoot", values: ["zsh", "bash", "fish"] },
 	{ name: "version", what: "This CLI's version (also --version)", group: "Troubleshoot", flags: ["--json"] },
 	{ name: "contract", what: "What a host app can rely on: the contract version, this version and its capabilities", group: "Troubleshoot", flags: ["--json"] },
+	{
+		name: "panel",
+		summary: "Sections a host app adds to the side panel, and its Settings layout",
+		what: "Sections a host app adds to the side panel",
+		group: "Troubleshoot",
+		subcommands: [
+			{ name: "host", args: "[set|clear]", what: "List them; set one host's from --file or --stdin (refused, exit 2, unless every frame is loopback http); clear removes only that host's", flags: ["--host", "--file", "--stdin", "--json"], max: 1 },
+		],
+	},
 	{ name: "skill", selfParsed: true, what: "Says where skills went; an older helper's update calls it", group: "Troubleshoot", hidden: true },
 	{ name: "help", selfParsed: true, what: "This help (also --help)", group: "Troubleshoot", hidden: true },
 	{ name: "host", selfParsed: true, what: "The native host the browser starts", group: "Troubleshoot", hidden: true },

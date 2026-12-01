@@ -12,6 +12,7 @@ import { ComputerClient, findHelper, HANDS_COMMAND, handsHowTo, helperName } fro
 import { hostThemeCheck } from "./host-theme.ts";
 import { harnesses, launcherBinary, launcherValid, MCP_NAME, shellJoin } from "./harness.ts";
 import { cliLauncherPath, extensionOrigins, hostTarget, installedBrowserDirs, launcherPath, launcherRunsOlder, manifestLauncherRuns, originsCurrent } from "./install.ts";
+import { hostPanelChecks } from "./panel-host.ts";
 import { EXTENSION_FILES, extensionDir, repoRoot } from "./paths.ts";
 import { banner, c, sym } from "./ui.ts";
 import { VERSION } from "./version.ts";
@@ -418,7 +419,7 @@ export async function runDoctor(options: { json: boolean }): Promise<number> {
 	// The helper check runs beside the connection checks, so its timeout fits inside their deadline instead of adding to it.
 	const [connection, computer] = await Promise.all([connectionChecks(), computerCheck()]);
 	const hostTheme = hostThemeCheck();
-	const checks: Check[] = [nodeCheck(), buildCheck(), launcherCheck(), ...hostChecks(connection.holders), ...connection.checks, ...harnessChecks(), computer, ...(hostTheme ? [hostTheme] : [])];
+	const checks: Check[] = [nodeCheck(), buildCheck(), launcherCheck(), ...hostChecks(connection.holders), ...connection.checks, ...harnessChecks(), computer, ...(hostTheme ? [hostTheme] : []), ...hostPanelChecks()];
 	const failed = checks.filter((check) => check.status === "fail").length;
 	if (options.json) {
 		process.stdout.write(`${JSON.stringify({ ok: failed === 0, version: VERSION, checks }, null, 2)}\n`);
