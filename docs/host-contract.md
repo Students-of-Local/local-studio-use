@@ -31,7 +31,8 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
    --release <folder>` ([updates.md](updates.md)): one `versions/<version>-<12 hex>` folder per version under the
    install folder, the `release` pointer naming the one in use, the extension in the fixed `extension` folder, and
    the signature and checks run before any file moves. A host never installs a second copy and never downgrades; it
-   upgrades only when the installed version is below its own minimum.
+   upgrades only when the installed version is below its own minimum. A host never undoes a rollback (D19): when the
+   person rolled back below the host's minimum, the host says its minimum isn't met and leaves the choice to them.
 5. **Hosts ask before they rely.** *(to build)* `local-studio-browser contract --json` prints:
 
    ```json
@@ -40,7 +41,11 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
    A host checks `contract == 1` and `version >= its minimum`. A helper without the command (1.4.x and older) is
    contract 0, and the host upgrades it. Within contract 1, JSON outputs only gain fields; removing or renaming one
-   is contract 2.
+   is contract 2. A host that finds a higher contract than it knows uses none of it and tells the person to update
+   the host; it never downgrades the shared install for itself.
+   Every write command (`theme host set` and `clear`, `panel host set` and `clear`) takes the config file's lock and
+   replaces the file whole (a temporary file, then a rename), so two hosts writing at once both land and a reader
+   never sees half a file.
 6. **Stable JSON for host UI.** A host can draw its own native screens from these commands, whose `--json` shapes
    are part of contract 1: `contract`, `status`, `sites`, `sessions`, `tabs`, `theme`, `theme host`, `panel host`.
    Writes go through the same commands (`allow`, `theme host set`, `panel host set`), never by editing files in the
@@ -72,7 +77,9 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
    `accentInk`, `controlEdge`), and `--json` lists each repair. A malformed color or field is refused, with exit 2
    and the field named.
 9. Which theme the panel draws, first match wins: the person's own pick in Appearance, then the host theme, then the
-   default preset. A host theme never overrides a person's pick. Appearance shows "Following Local Studio" (the
+   default preset. A host theme never overrides a person's pick. A choice saved before contract 1 counts as a pick,
+   since it can't be told apart from one. A host's `mode` applies only while the person has never chosen Light, Dark
+   or Match system. Appearance shows "Following Local Studio" (the
    host's label) and a way back to it.
 10. The panel follows a host theme change while open, within one second and without a reload: the native host watches
     `host-theme.json` and sends the extension `{"type": "host-theme"}`.
@@ -84,12 +91,15 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
 ## The host can write its own panel sections
 
-14. *(to build)* A host lays out the panel with `local-studio-browser panel host set --host <id> --file <path>`,
-    saved as `<config folder>/host-panel.json`:
+14. *(to build)* A host lays out the panel with `local-studio-browser panel host set --host <id> --file <path>`
+    (or `--stdin`). The input is one host's layout, with an optional `label` (plain text, the host id when absent);
+    `<config folder>/host-panel.json` keeps one entry per host, with the time each was set. The newest `set` decides
+    the Settings layout; every host's sections show.
 
     ```json
     {
       "host": "local-studio-app",
+      "label": "Local Studio",
       "settings": {"hide": ["costs", "dictation"], "order": ["agents", "sites", "providers"],
                    "rename": {"providers": "Models"}},
       "sections": [
@@ -103,8 +113,11 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
 15. Settings section IDs are `providers`, `agents`, `connections`, `skills`, `sites`, `dictation`, `privacy`,
     `appearance`, `costs` and `about`. `agents`, `sites` and `privacy` hold the safety controls and cannot be
-    hidden: a `hide` naming them is ignored and `doctor` says so. An unknown ID is ignored with a `doctor` warning.
-16. A `frame` section draws a page the host serves itself, in a sandboxed iframe. Its URL must be loopback http
+    hidden or renamed: a `hide` or `rename` naming them is ignored and `doctor` says so. `order` may move them, since
+    every section in Settings stays in view. An unknown ID is ignored with a `doctor` warning.
+16. A `frame` section draws a page the host serves itself, in an iframe with exactly `sandbox="allow-scripts
+    allow-forms"` (never `allow-same-origin`, `allow-popups` or `allow-top-navigation`). The panel only posts to the
+    frame and never handles a message from it. Its URL must be loopback http
     (`127.0.0.1`, `[::1]` or `localhost`, any port). Anything else is refused at `set`, and a hand-edited file with
     one draws nothing for that section. The extension loads no code from a host: Manifest V3 forbids it, and the
     frame keeps the host's code in the host.
@@ -125,7 +138,7 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
 ## Cases
 
-Each row is a test. Rows 1 to 12 live in this repository; 13 to 16 in the host repositories.
+Each row is a test. Rows 1 to 12 and 19 to 22 live in this repository; 13 to 18 in the host repositories.
 
 | # | Given | Expect |
 | --- | --- | --- |
@@ -145,6 +158,12 @@ Each row is a test. Rows 1 to 12 live in this repository; 13 to 16 in the host r
 | 14 | Host minimum 1.6.0, 1.5.0 installed | Upgrades to the newest contract-1 release |
 | 15 | Release asset checksum mismatch | Install stops; the version in use still runs |
 | 16 | Helper 1.4.1 (no `contract` command) | Host treats it as contract 0 and upgrades |
+| 17 | Host minimum 1.6.0; the person rolled back to 1.5.0 | No upgrade; the host says its minimum isn't met |
+| 18 | Host knows contract 1; contract 2 installed | Host uses none of it, says to update the host; no downgrade |
+| 19 | `rename` gives `privacy` the name `Legal` | Shown as Privacy; `doctor` warns |
+| 20 | Hand-edited `host-panel.json` with frame URL `https://example.com/x` | That section draws nothing |
+| 21 | Card action opens `javascript:alert(1)`, or a card has four actions | `panel host set` exits 2; nothing saved |
+| 22 | App and plugin run `panel host set` at once | Both entries saved; each host's sections show |
 
 ## Pull requests, in order
 
