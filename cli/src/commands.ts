@@ -313,6 +313,7 @@ export const COMMANDS: CommandSpec[] = [
 	{ name: "debug", what: "Bridge state, request timings and a benchmark (JSON)", group: "Troubleshoot" },
 	{ name: "completion", positional: 1, args: "zsh|bash|fish", what: `Completions for ${COMMAND_NAME}: eval "$(${COMMAND_NAME} completion zsh)"`, group: "Troubleshoot", values: ["zsh", "bash", "fish"] },
 	{ name: "version", what: "This CLI's version (also --version)", group: "Troubleshoot", flags: ["--json"] },
+	{ name: "contract", what: "What a host app can rely on: the contract version, this version and its capabilities", group: "Troubleshoot", flags: ["--json"] },
 	{ name: "skill", selfParsed: true, what: "Says where skills went; an older helper's update calls it", group: "Troubleshoot", hidden: true },
 	{ name: "help", selfParsed: true, what: "This help (also --help)", group: "Troubleshoot", hidden: true },
 	{ name: "host", selfParsed: true, what: "The native host the browser starts", group: "Troubleshoot", hidden: true },
