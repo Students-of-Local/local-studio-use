@@ -85,6 +85,7 @@ export const CONNECT_METHODS = [
 	"remoteTest",
 	"remoteFixPlan",
 	"remoteFix",
+	"hostPanel",
 ] as const;
 export type ConnectMethod = (typeof CONNECT_METHODS)[number];
 

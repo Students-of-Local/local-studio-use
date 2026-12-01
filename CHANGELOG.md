@@ -8,6 +8,9 @@
 - A host app can set the panel's theme. `local-studio-browser theme host set --host <id> --label <text> --file <path>` checks it and saves it
   in `host-theme.json`, raising any color below the presets' contrast and listing each repair; `theme host clear` removes one host's,
   and the newest remaining applies. `doctor` names a file it can't read (docs/host-contract.md, rules 7 to 13).
+- The Local Studio app can add its own sections to the side panel's More menu and arrange Settings. A host runs
+  `local-studio-browser panel host set`; a section is a page it serves on this computer, drawn in a sandboxed frame that gets the panel's
+  colors, or text cards with link buttons. Agents, Sites and Privacy always stay in Settings (`docs/host-contract.md`, rules 14 to 19; D77).
 - Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).
 - `read_console` captures cross-origin iframe logs and exceptions, respecting host and ancestor guard rules.
 - Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page with a clickable ref legend.

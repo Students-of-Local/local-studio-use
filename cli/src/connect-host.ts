@@ -50,6 +50,7 @@ import { remoteFix, remoteOpenFunnel, remoteSetupTailscale, remoteState, remoteT
 import type { RemoteAnswer, RemoteFixAnswer, TunnelResult } from "../../src/connect/types.ts";
 import { answerOn } from "../../src/connect/remote-copy.ts";
 import { isAccent, isMode, loadTheme, PRESETS, saveTheme } from "./theme.ts";
+import { loadHostPanels } from "./panel-host.ts";
 
 // ---------- parsing ----------
 
@@ -61,7 +62,8 @@ export type ConnectCall =
 	| { method: "joinHub"; hubUrl: string; code: string; name?: string }
 	| { method: "setupTunnel"; host: string }
 	| { method: "setTheme"; preset?: string; accent?: string | null; mode?: string }
-	| { method: "remoteState" | "remoteSetup" | "remoteFunnel" | "remoteTest" | "remoteFixPlan" | "remoteFix" };
+	| { method: "remoteState" | "remoteSetup" | "remoteFunnel" | "remoteTest" | "remoteFixPlan" | "remoteFix" }
+	| { method: "hostPanel" };
 
 export type ParsedConnect = { ok: true; id: number; call: ConnectCall } | { ok: false; id?: number; message: string };
 
@@ -105,7 +107,8 @@ export function parseConnect(message: unknown): ParsedConnect {
 		case "remoteFunnel":
 		case "remoteTest":
 		case "remoteFixPlan":
-		case "remoteFix": {
+		case "remoteFix":
+		case "hostPanel": {
 			const problem = onlyKeys(params, []);
 			return problem ? fail(problem) : call({ method });
 		}
@@ -335,6 +338,9 @@ export class ConnectService {
 				} catch (err) {
 					throw new ConnectError("bad_params", safeMessage(err, join(configDir(), "theme.json")));
 				}
+			case "hostPanel":
+				// Read only: a host's sections and Settings layout, already checked (cli/src/panel-host.ts).
+				return { hosts: loadHostPanels().hosts };
 			case "remoteState":
 				return this.alive(progress, call.method, () => (this.remote.state ?? remoteState)());
 			case "remoteSetup":

@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { machine, rmSync, tempRoot } from "./helpers/hub-fixture.mjs";
+import { loadTs } from "./helpers/bundle-ts.mjs";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
 const root = tempRoot("local-studio-panel-host-");
@@ -278,4 +279,27 @@ test("case 20: a hand-edited frame URL https://example.com/x draws nothing for t
 	assert.deepEqual(m.json(["panel", "host", "--json"]).hosts, []);
 	labels = JSON.parse(m.run(["doctor", "--json"]).stdout).checks.map((c) => c.label);
 	assert.ok(labels.some((l) => /Host panel: the file can't be read/.test(l)), labels.join("\n"));
+});
+
+test("the panel reads host-panel.json through the helper's hostPanel call, with no params, and gets only checked entries", async () => {
+	const m = machine(root, "connect");
+	assert.equal(setFrom(m, "local-studio-app", APP).code, 0);
+	const file = JSON.parse(readFileSync(m.file("host-panel.json"), "utf8"));
+	file.hosts[0].sections[0].url = "https://example.com/x";
+	writeFileSync(m.file("host-panel.json"), JSON.stringify(file));
+	const { ConnectService, parseConnect } = await loadTs('export { ConnectService, parseConnect } from "@src/connect-host.ts";');
+	assert.equal(parseConnect({ type: "connect", id: 1, method: "hostPanel" }).ok, true);
+	assert.equal(parseConnect({ type: "connect", id: 1, method: "hostPanel", params: { host: "x" } }).ok, false);
+	const before = process.env.LOCAL_STUDIO_BROWSER_DIR;
+	process.env.LOCAL_STUDIO_BROWSER_DIR = m.config;
+	try {
+		const frames = [];
+		await new ConnectService().handle({ type: "connect", id: 3, method: "hostPanel" }, (f) => frames.push(f));
+		assert.equal(frames.length, 1);
+		assert.equal(frames[0].error, undefined);
+		assert.deepEqual(frames[0].result.hosts.map((h) => [h.host, h.sections.map((s) => s.id)]), [["local-studio-app", ["app-help"]]]);
+	} finally {
+		if (before === undefined) delete process.env.LOCAL_STUDIO_BROWSER_DIR;
+		else process.env.LOCAL_STUDIO_BROWSER_DIR = before;
+	}
 });
