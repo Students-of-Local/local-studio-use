@@ -17,19 +17,25 @@ export function currentMode(): Mode {
 	return saved === "light" || saved === "system" || saved === "dark" ? saved : (fallback ?? "dark");
 }
 
+/** Shown on every paint, so a first frame drawn from a stale "theme-drawn" is put right at once. */
 export function setFallbackMode(mode: Mode | undefined): void {
-	if (mode === fallback) return;
-	fallback = mode;
+	if (mode !== fallback) {
+		fallback = mode;
+		mirrorMode();
+	}
 	showMode();
-	mirrorMode();
 }
 
 const systemDark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;
 
-/** Put the person's setting on screen. */
+/**
+ * Put the mode on screen, and keep it as "theme-drawn" for static/theme-loader.js's first frame. That copy is only a cache:
+ * nothing here reads it, so it is never the person's pick and never outranks a host theme's mode.
+ */
 function showMode(): void {
 	const mode = currentMode();
 	document.documentElement.classList.toggle("dark", mode === "dark" || (mode === "system" && systemDark()));
+	localStorage.setItem("theme-drawn", mode);
 }
 
 export function setMode(mode: Mode): void {
