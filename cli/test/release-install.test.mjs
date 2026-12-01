@@ -118,6 +118,24 @@ test("install --release puts local-studio-browser on PATH: ~/.local/bin/local-st
 	assert.match(out, /\.local\/bin isn't on your PATH, so typing local-studio-browser won't find it/);
 });
 
+test("a rollback record survives an install of the same or an older version; a newer one removes it (host contract rule 5)", { skip: process.platform === "win32" }, () => {
+	const home = freshHome();
+	const record = join(home, ".local", "share", "local-studio-browser", "rolled-back.json");
+	const rolledBackFrom = () => JSON.parse(run(home, ["contract", "--json"]).out).rolledBackFrom;
+	mkdirSync(dirname(record), { recursive: true });
+	writeFileSync(record, JSON.stringify({ from: "9.9.9", to: "9.9.8", at: "2026-12-01T00:00:00.000Z" }));
+	assert.equal(rolledBackFrom(), "9.9.9");
+	for (const version of ["9.9.8", "9.9.7"]) {
+		const r = run(home, ["install", "--release", makeRelease(version).dir]);
+		assert.equal(r.status, 0, r.out);
+		assert.equal(rolledBackFrom(), "9.9.9", `an install of ${version} removed it`);
+	}
+	const newer = run(home, ["install", "--release", makeRelease("9.9.9").dir]);
+	assert.equal(newer.status, 0, newer.out);
+	assert.equal(existsSync(record), false);
+	assert.equal(rolledBackFrom(), undefined);
+});
+
 test("a second run of the same release unpacks nothing again", { skip: process.platform === "win32" }, () => {
 	const home = freshHome();
 	const { dir } = makeRelease();

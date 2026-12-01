@@ -4,6 +4,7 @@
  * anything else. Within one contract version, JSON outputs only gain fields; removing or renaming one is a new version.
  */
 
+import { readRolledBack } from "./rolled-back.ts";
 import { VERSION } from "./version.ts";
 
 /** The contract version. Bump it only for a change a host built against the old one would break on. */
@@ -19,13 +20,17 @@ export interface ContractInfo {
 	contract: number;
 	version: string;
 	capabilities: string[];
+	/** Present only while the person's last change to the install was `update --rollback`: the version they left. */
+	rolledBackFrom?: string;
 }
 
 export function contractInfo(): ContractInfo {
-	return { contract: CONTRACT, version: VERSION, capabilities: [...CAPABILITIES] };
+	const rolledBack = readRolledBack();
+	return { contract: CONTRACT, version: VERSION, capabilities: [...CAPABILITIES], ...(rolledBack ? { rolledBackFrom: rolledBack.from } : {}) };
 }
 
 /** The line a person reads: `Host contract 1, version 1.4.1: mcp, computer, remote`. */
 export function contractLine(info: ContractInfo = contractInfo()): string {
-	return `Host contract ${info.contract}, version ${info.version}: ${info.capabilities.join(", ")}`;
+	const back = info.rolledBackFrom ? ` (rolled back from ${info.rolledBackFrom})` : "";
+	return `Host contract ${info.contract}, version ${info.version}${back}: ${info.capabilities.join(", ")}`;
 }
