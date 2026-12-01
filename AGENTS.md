@@ -121,8 +121,9 @@ Use these sections under `## [Unreleased]`:
   an entry when you choose a default that changes the outcome; never rewrite an old one.
 
 ## Releasing
-Nothing here releases on its own: the Local Studio app ships the programs and the extension, built from this folder at the app's commit.
-`scripts/package-release.mjs` builds the same parts as an archive `local-studio-browser install --release` can install, for a test machine.
+A pushed `browser-v<x.y.z>` tag (the version in `static/manifest.chrome.json`) runs `.github/workflows/browser-release.yml`: it builds
+the archives with `scripts/package-release.mjs`, attests each file and uploads them to that tag's GitHub release, which the Local Studio
+app and the T3 Code plugin install (`docs/updates.md`). `cli/test/release-workflow.test.mjs` checks its triggers and attestations.
 
 ## Local Studio plugins
 `plugins/browser-use` and `plugins/computer-use` are Local Studio v0 plugins: `plugin.toml` with

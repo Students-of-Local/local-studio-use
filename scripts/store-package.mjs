@@ -66,7 +66,7 @@ export function storeSandboxCsp(csp) {
 }
 
 const NOTICE = `Local Studio browser extension. AGPL-3.0: see LICENSE.
-Source: https://github.com/baney75/local-studio/tree/main/browser
+Source: https://github.com/Students-of-Local/local-studio-use
 Built on 0xSero's agent bridge (https://github.com/0xSero/sitegeist) and Mario Zechner's Sitegeist
 (https://github.com/badlogic/sitegeist).
 `;
