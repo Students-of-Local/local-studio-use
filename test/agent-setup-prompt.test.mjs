@@ -15,8 +15,8 @@ const RELEASE = "~/.local/share/local-studio-browser/release/local-studio-browse
 
 test("the setup prompt covers install, connect and a status check", () => {
 	for (const step of [
-		/git clone --depth 1 https:\/\/github\.com\/baney75\/local-studio ~\/local-studio-src && cd ~\/local-studio-src$/m,
-		/Then: cd browser && \.\/scripts\/setup-siblings\.sh && npm run build && \(cd cli && npm run build && npm link\)/,
+		/git clone --depth 1 https:\/\/github\.com\/Students-of-Local\/local-studio-use ~\/local-studio-use && cd ~\/local-studio-use$/m,
+		/Then: \.\/scripts\/setup-siblings\.sh && npm run build && \(cd cli && npm run build && npm link\)/,
 		/local-studio-browser setup --yes/,
 		/a stdio server named "local-studio"[^\n]*"mcp"/,
 		/local-studio-browser pi-extension/,
@@ -25,7 +25,9 @@ test("the setup prompt covers install, connect and a status check", () => {
 	]) {
 		assert.match(prompt, step);
 	}
-	assert.doesNotMatch(prompt, /baney75\/local-studio-browser/);
+	assert.doesNotMatch(prompt, /baney75\/local-studio/);
+	// The code is at the repository root here: no browser/ folder to change into.
+	assert.doesNotMatch(prompt, /cd browser|local-studio-use\/browser/);
 });
 
 test("the setup prompt uses a helper that already matches, then the app's, and builds from source last", () => {
@@ -34,7 +36,7 @@ test("the setup prompt uses a helper that already matches, then the app's, and b
 	const source = prompt.indexOf("Otherwise build it from source");
 	assert.ok(matching > 0 && app > matching && source > app);
 	assert.match(prompt, /It needs Node 22 or newer: node -v/);
-	assert.match(prompt, /If npm link fails with a permissions error, run "node ~\/local-studio-src\/browser\/cli\/dist\/index\.js" in place of "local-studio-browser" in every command below\./);
+	assert.match(prompt, /If npm link fails with a permissions error, run "node ~\/local-studio-use\/cli\/dist\/index\.js" in place of "local-studio-browser" in every command below\./);
 });
 
 test("the setup prompt refuses to install without a version to match", () => {
@@ -42,7 +44,7 @@ test("the setup prompt refuses to install without a version to match", () => {
 	// A helper of another version isn't the one that matches, even if it runs.
 	assert.match(prompt, /--version prints 1\.2\.3 and [^\n]* doctor reports no problems/);
 	// The existing-checkout branch comes before the clone, so an agent reading in order doesn't clone over it.
-	assert.ok(prompt.indexOf("If ~/local-studio-src exists: cd into it") < prompt.indexOf("git clone"), "existing checkout is handled before cloning");
+	assert.ok(prompt.indexOf("If ~/local-studio-use exists: cd into it") < prompt.indexOf("git clone"), "existing checkout is handled before cloning");
 	// A working install elsewhere skips only the helper install, never connecting this harness.
 	assert.match(prompt, /go to step 3\./);
 	assert.doesNotMatch(prompt, /skip to step [4-9]/);

@@ -21,6 +21,9 @@
   `local-studio-browser sites` lists, turns off and removes them, and Settings > Sites exports and imports them. Scripts always arrive off.
 - A host app no longer undoes your rollback. After `update --rollback`, `contract --json` carries `rolledBackFrom`, the version
   you left, from `rolled-back.json` in the install folder; the next install of a newer version removes it (docs/host-contract.md, rule 5).
+- Browser and computer use releases are published here, with GitHub build attestations.
+  A pushed `browser-v<x.y.z>` tag runs `.github/workflows/browser-release.yml` (darwin-arm64, linux-x64, linux-arm64, the extension zip and
+  `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.

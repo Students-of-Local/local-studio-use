@@ -22,10 +22,10 @@ export function agentSetupPrompt(version: string): string {
    - If ${command} --version prints ${version} and ${command} doctor reports no problems with the helper or the build, skip the rest of this step and go to step 3.
    - If the Local Studio app is on this computer and its Settings has Browser use, ask me to turn that on and wait until I say it is done, then go to step 5.
    - Otherwise build it from source. It needs Node 22 or newer: node -v
-     If ~/local-studio-src exists: cd into it. If git status shows any local change, stop and ask me. With a clean checkout, run git fetch --depth 1 origin main && git checkout --detach FETCH_HEAD.
-     If it doesn't exist: git clone --depth 1 https://github.com/${RELEASE_REPO} ~/local-studio-src && cd ~/local-studio-src
-     Then: cd browser && ./scripts/setup-siblings.sh && npm run build && (cd cli && npm run build && npm link)
-     If npm link fails with a permissions error, run "node ~/local-studio-src/browser/cli/dist/index.js" in place of "${command}" in every command below.
+     If ~/local-studio-use exists: cd into it. If git status shows any local change, stop and ask me. With a clean checkout, run git fetch --depth 1 origin main && git checkout --detach FETCH_HEAD.
+     If it doesn't exist: git clone --depth 1 https://github.com/${RELEASE_REPO} ~/local-studio-use && cd ~/local-studio-use
+     Then: ./scripts/setup-siblings.sh && npm run build && (cd cli && npm run build && npm link)
+     If npm link fails with a permissions error, run "node ~/local-studio-use/cli/dist/index.js" in place of "${command}" in every command below.
 3. Run: ${command} setup --yes
    It registers the browser connection and adds the MCP server to Claude Code and Codex.
 4. Connect this harness, even if Local Studio's browser use already works in another one:
