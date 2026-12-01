@@ -3,7 +3,14 @@ import { SettingsTab } from "@mariozechner/pi-web-ui";
 import { html, nothing, type TemplateResult } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { Check } from "lucide";
-import { currentAppearance, onAppearance, previewAppearance, setAppearance } from "../appearance/apply.js";
+import {
+	currentAppearance,
+	drawnAppearance,
+	onAppearance,
+	previewAppearance,
+	saveChoice,
+} from "../appearance/apply.js";
+import { hostNote } from "../appearance/host-note.js";
 import { currentMode, type Mode, setMode } from "../appearance/mode.js";
 import { PRESETS, textOn } from "../appearance/palettes.js";
 import { accentToSave, effectiveAccent } from "../appearance/tokens.js";
@@ -66,7 +73,7 @@ export class AppearanceTab extends SettingsTab {
 
 	/** `clearedAccent` is true only when the person went back to the preset's own accent; otherwise the helper's saved accent is left alone. */
 	private async choose(preset: string, accent: string | undefined, clearedAccent = false): Promise<void> {
-		await setAppearance({ preset, ...(accent ? { accent } : {}) });
+		await saveChoice({ preset, ...(accent ? { accent } : {}) });
 		// The pages served from this computer follow; no helper means nothing to tell.
 		this.shared = await connectSetTheme({
 			preset,
@@ -108,7 +115,7 @@ export class AppearanceTab extends SettingsTab {
 		const choice = currentAppearance();
 		const dark = this.isDark();
 		const palette = PRESETS[name][dark ? "dark" : "light"];
-		const selected = choice.preset === name;
+		const selected = drawnAppearance().from !== "host" && choice.preset === name;
 		return html`
 			<button
 				type="button"
@@ -127,6 +134,38 @@ export class AppearanceTab extends SettingsTab {
 		`;
 	}
 
+	/** Drop the person's pick so the host theme applies again. */
+	private async followHost(): Promise<void> {
+		await saveChoice(undefined);
+	}
+
+	/** The host app's theme (docs/host-contract.md, rule 9): "Following Local Studio", or the way back to it after a pick. */
+	private hostRow(): TemplateResult | typeof nothing {
+		const drawn = drawnAppearance();
+		const note = hostNote(drawn);
+		if (!note || !drawn.host) return nothing;
+		const palette = drawn.host[this.isDark() ? "dark" : "light"];
+		const following = "following" in note;
+		return html`
+			<button
+				type="button"
+				aria-pressed=${following ? "true" : "false"}
+				data-host-theme=${drawn.host.host}
+				class="tk-row tk-row-link"
+				@click=${() => {
+					if (!following) void this.followHost();
+				}}
+			>
+				<span class="flex h-5 w-8 shrink-0 overflow-hidden rounded border border-border" aria-hidden="true">
+					<span class="w-1/2" style="background:${palette.bg}"></span>
+					<span class="w-1/2" style="background:${palette.accent}"></span>
+				</span>
+				<span class="tk-row-name">${following ? note.following : note.offer}</span>
+				${following ? html`<span class="tk-row-check" aria-hidden="true">${icon(Check, "sm")}</span>` : nothing}
+			</button>
+		`;
+	}
+
 	private renderMode(): TemplateResult {
 		return html`<div class="flex flex-col gap-1.5">
 			<h3 class="tk-group-name" id="tk-mode-name">Mode</h3>
@@ -138,7 +177,9 @@ export class AppearanceTab extends SettingsTab {
 						data-mode=${value}
 						aria-checked=${this.mode === value ? "true" : "false"}
 						@click=${async () => {
+							// Saved with modePicked, so a host theme's mode no longer applies (rule 9).
 							setMode(value);
+							void saveChoice(drawnAppearance().from === "person" ? currentAppearance() : undefined, true);
 							this.mode = value;
 							this.requestUpdate();
 							// Only the mode goes to the helper; the preset and accent it has saved stay as they are.
@@ -157,16 +198,17 @@ export class AppearanceTab extends SettingsTab {
 
 	render(): TemplateResult {
 		const choice = currentAppearance();
-		const inUse = effectiveAccent(choice, this.isDark());
+		const drawn = drawnAppearance();
+		const inUse =
+			drawn.from === "host"
+				? drawn.palettes[this.isDark() ? "dark" : "light"].accent
+				: effectiveAccent(choice, this.isDark());
 		const shown = this.draft ?? inUse;
 		const hex = HEX.test(normalizeHex(shown)) ? normalizeHex(shown) : inUse;
 		return html`
 			<div class="flex flex-col gap-5">
 				${this.renderMode()}
-				${group(
-					"Colors",
-					Object.keys(PRESETS).map((name) => this.swatch(name)),
-				)}
+				${group("Colors", [this.hostRow(), ...Object.keys(PRESETS).map((name) => this.swatch(name))])}
 				${group(
 					"Accent",
 					html`<div class="tk-row">

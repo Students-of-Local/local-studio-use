@@ -8,6 +8,7 @@
  * copies frames between the two and only adds/strips `clientId`.
  */
 
+import type { HostThemeEntry } from "../appearance/host-theme.js";
 import type { SessionMessage } from "../threads/merge.js";
 import type { BuildInfo } from "../update/build.js";
 import type { ExtensionLocation, Mismatch, UpdateAction, UpdatePolicy } from "../update/logic.js";
@@ -368,6 +369,15 @@ export interface HostSites {
 	guardedHosts: string[];
 }
 
+/**
+ * The host theme that applies, sent as the extension connects and whenever host-theme.json changes
+ * (docs/host-contract.md, rule 10). null when no host has set one or the file can't be read.
+ */
+export interface HostThemeMessage {
+	type: "host-theme";
+	theme: HostThemeEntry | null;
+}
+
 export interface HostPing {
 	type: "ping";
 }
@@ -528,6 +538,7 @@ export type HostToExt =
 	| HostForwardedRequest
 	| HostPing
 	| HostSites
+	| HostThemeMessage
 	| HostUpdateStatus
 	| HostUpdateProgress;
 

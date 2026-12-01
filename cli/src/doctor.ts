@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { NATIVE_HOST_NAME, type UserScriptsStatus } from "../../src/bridge/protocol.ts";
 import { BridgeClient, listSockets } from "./client.ts";
 import { ComputerClient, findHelper, HANDS_COMMAND, handsHowTo, helperName } from "./computer.ts";
+import { hostThemeCheck } from "./host-theme.ts";
 import { harnesses, launcherBinary, launcherValid, MCP_NAME, shellJoin } from "./harness.ts";
 import { cliLauncherPath, extensionOrigins, hostTarget, installedBrowserDirs, launcherPath, launcherRunsOlder, manifestLauncherRuns, originsCurrent } from "./install.ts";
 import { EXTENSION_FILES, extensionDir, repoRoot } from "./paths.ts";
@@ -416,7 +417,8 @@ export async function computerCheck(timeout = 3000): Promise<Check> {
 export async function runDoctor(options: { json: boolean }): Promise<number> {
 	// The helper check runs beside the connection checks, so its timeout fits inside their deadline instead of adding to it.
 	const [connection, computer] = await Promise.all([connectionChecks(), computerCheck()]);
-	const checks: Check[] = [nodeCheck(), buildCheck(), launcherCheck(), ...hostChecks(connection.holders), ...connection.checks, ...harnessChecks(), computer];
+	const hostTheme = hostThemeCheck();
+	const checks: Check[] = [nodeCheck(), buildCheck(), launcherCheck(), ...hostChecks(connection.holders), ...connection.checks, ...harnessChecks(), computer, ...(hostTheme ? [hostTheme] : [])];
 	const failed = checks.filter((check) => check.status === "fail").length;
 	if (options.json) {
 		process.stdout.write(`${JSON.stringify({ ok: failed === 0, version: VERSION, checks }, null, 2)}\n`);

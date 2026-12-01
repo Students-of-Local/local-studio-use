@@ -13,6 +13,7 @@ import type { ClientToHost, ExtToHost, HostClientConnected, HostToClient, HostTo
 import { ERR, MAX_FRAME_FROM_EXTENSION, MAX_FRAME_TO_EXTENSION, traceNow } from "../../src/bridge/protocol.ts";
 import { encodeFrame, FrameParser } from "./framing.ts";
 import { guardedHosts } from "./guarded-hosts.ts";
+import { hostThemeMessage, watchHostTheme } from "./host-theme.ts";
 import { saveSites, savedSites } from "./sites.ts";
 import { assertOwnDir, socketDir, socketPath } from "./paths.ts";
 import { ConnectService } from "./connect-host.ts";
@@ -58,6 +59,8 @@ let chats: ChatSync | undefined;
 /** What the connected extension understands beyond its methods (ExtHello.features). */
 let extensionFeatures: string[] = [];
 let chunkSeq = 0;
+/** Stops the host-theme.json watch, which starts at the extension's first hello. */
+let stopHostThemeWatch: (() => void) | undefined;
 
 /** Write a frame to the extension; false when it was refused as oversized. */
 function toExtension(message: HostToExt): boolean {
@@ -134,6 +137,8 @@ function onExtensionMessage(message: ExtToHost): void {
 			noteHello(message, toExtension);
 			void sendStatus(toExtension);
 			toExtension({ type: "sites_saved", saved: savedSites(), guardedHosts: guardedHosts() });
+			toExtension(hostThemeMessage());
+			stopHostThemeWatch ??= watchHostTheme(toExtension);
 			for (const id of clients.keys()) toClient(id, { type: "extension_status", connected: true, ...(browserId ? { browserId } : {}) });
 			// The extension restarted; re-announce every live client so it recreates sessions.
 			for (const client of clients.values()) {
@@ -417,6 +422,7 @@ export function runNativeHost(args: readonly string[] = []): void {
 		eukhe?.closeAll();
 		fleet?.closeAll();
 		chats?.stop();
+		stopHostThemeWatch?.();
 		stopping = true;
 		failOutstanding("the browser connection dropped while this ran (the Local Studio extension reloaded or restarted)");
 		shutdown();

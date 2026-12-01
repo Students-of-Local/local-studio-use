@@ -198,7 +198,8 @@ test("a mode change sends only the mode, and a first load takes the helper's sav
 	assert.doesNotMatch(tab, /accent \?\? null/, "accent:null is sent only when the person cleared the accent");
 	const apply = readFileSync(join(root, "appearance", "apply.ts"), "utf8");
 	assert.match(apply, /connectStatus\(\)/);
-	assert.match(apply, /if \(!saved\) void seedFromHelper\(\)/);
+	// No color pick (a stored choice with only modePicked is none): start from the helper's theme.
+	assert.match(apply, /if \(!pick\) void seedFromHelper\(\)/);
 });
 
 test("picking a preset when the panel's choice has no accent sends accent: null, so theme.json matches", () => {
@@ -282,7 +283,8 @@ test("Local Studio opens dark until the person picks light or Match system", () 
 	assert.equal(run("system", false), false);
 	assert.equal(run("system", true), true);
 	const mode = readFileSync(new URL("../src/appearance/mode.ts", import.meta.url), "utf8");
-	assert.match(mode, /saved === "light" \|\| saved === "system" \? saved : "dark"/);
+	// Dark when nothing is saved, unless the panel follows a host theme's mode (setFallbackMode).
+	assert.match(mode, /saved === "light" \|\| saved === "system" \|\| saved === "dark" \? saved : \(fallback \?\? "dark"\)/);
 	const veil = readFileSync(new URL("../src/browser/veil.ts", import.meta.url), "utf8");
 	assert.match(veil, /mirrored === "light" \? "light" : mirrored === "system" \? "auto" : "dark"/);
 });
