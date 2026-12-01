@@ -52,9 +52,20 @@ test("the CLI's version is the extension manifest's", async () => {
 	}
 });
 
+test("contract tells a host the contract version, this version and the capabilities (docs/host-contract.md, case 12)", () => {
+	const r = run("contract", "--json");
+	assert.equal(r.code, 0, r.err);
+	const json = JSON.parse(r.out);
+	assert.deepEqual(Object.keys(json), ["contract", "version", "capabilities"]);
+	assert.equal(json.contract, 1);
+	assert.equal(json.version, manifestVersion);
+	assert.deepEqual(json.capabilities, ["mcp", "computer", "remote"]);
+	assert.equal(run("contract").out.trim(), `Host contract 1, version ${manifestVersion}: mcp, computer, remote`);
+});
+
 test("help lists every command the CLI dispatches, grouped, with the exit codes", () => {
 	const help = run("--help").out;
-	for (const name of ["setup", "status", "mcp", "serve", "token", "tunnel", "library", "allow", "ask", "allow-all", "doctor", "update", "install", "reload", "debug", "completion", "version"]) {
+	for (const name of ["setup", "status", "mcp", "serve", "token", "tunnel", "library", "allow", "ask", "allow-all", "doctor", "update", "install", "reload", "debug", "completion", "version", "contract", "panel"]) {
 		assert.match(help, new RegExp(`local-studio-browser ${name}\\b`), `help lacks ${name}`);
 		// A listed command is one the dispatcher knows: it never says "Unknown command".
 		const r = run(name, "--definitely-not-a-flag");
