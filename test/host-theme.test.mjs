@@ -109,3 +109,68 @@ test("case 23: the person chose Match system, the host theme's mode is dark and 
 		for (const name of ["localStorage", "window", "document"]) delete globalThis[name];
 	}
 });
+
+/** The helper's answer to the panel's status request: the pages' theme the panel seeds from. */
+let pagesTheme;
+let loads = 0;
+
+/**
+ * Open the panel: run apply.ts's startAppearance against a stand-in browser and extension, with `stored` in extension
+ * storage and the helper answering `pages` for the pages' theme. Resolves once the seed has applied.
+ */
+async function openPanel(stored, pages, systemDark = false) {
+	const dark = browser(systemDark);
+	pagesTheme = pages;
+	Object.assign(globalThis.document.documentElement, {
+		classList: Object.assign(globalThis.document.documentElement.classList, { contains: () => dark() }),
+		style: { setProperty() {}, removeProperty() {} },
+	});
+	globalThis.MutationObserver = class {
+		observe() {}
+	};
+	globalThis.chrome = {
+		storage: { local: { get: async () => ({ ...stored }), set: async () => {} }, onChanged: { addListener() {} } },
+		runtime: {
+			// The connect client keeps its first port, so every answer reads pagesTheme when it is sent.
+			connect: () => {
+				let reply;
+				return {
+					postMessage: (m) => setTimeout(() => reply({ id: m.id, result: { route: "none", theme: pagesTheme } })),
+					onMessage: { addListener: (f) => (reply = f) },
+					onDisconnect: { addListener() {} },
+				};
+			},
+		},
+	};
+	const { startAppearance } = await import(`../src/appearance/apply.ts?open=${++loads}`);
+	await startAppearance();
+	await new Promise((r) => setTimeout(r, 20));
+	return dark;
+}
+
+function closePanel() {
+	setFallbackMode(undefined);
+	for (const name of ["localStorage", "window", "document", "MutationObserver", "chrome"]) delete globalThis[name];
+}
+
+test("spec-standards-F1: a host theme's mode wins over the pages' mode, and the pages' mode is never saved", async () => {
+	try {
+		const dark = await openPanel({ "local-studio.host-theme": { ...HOST, mode: "light" } }, { preset: "standard", mode: "dark" });
+		assert.equal(localStorage.getItem("theme"), null, "the seed's mode is not the person's: nothing is saved");
+		assert.equal(currentMode(), "light");
+		assert.equal(dark(), false);
+	} finally {
+		closePanel();
+	}
+});
+
+test("spec-standards-F1: with no host theme and no saved mode, the pages' mode applies, as before host themes", async () => {
+	try {
+		const dark = await openPanel({}, { preset: "standard", mode: "light" });
+		assert.equal(localStorage.getItem("theme"), null);
+		assert.equal(currentMode(), "light", "the pages' light, not the default dark");
+		assert.equal(dark(), false);
+	} finally {
+		closePanel();
+	}
+});

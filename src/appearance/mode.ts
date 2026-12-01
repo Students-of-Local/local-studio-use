@@ -8,10 +8,10 @@ import { MODE_MIRROR_KEY } from "../browser/veil-shared.js";
 
 export type Mode = "light" | "dark" | "system";
 
-/** The host theme's mode while it applies (DrawnTheme.mode, set by apply.ts). */
+/** The host theme's mode while it applies (DrawnTheme.mode), else the pages' mode: set by apply.ts, never saved. */
 let fallback: Mode | undefined;
 
-/** The person's saved mode, else the host theme's, else dark. A saved mode wins, marked `modePicked` or from before it. */
+/** The person's saved mode, else the host theme's, else the pages', else dark. A saved mode wins, marked `modePicked` or from before it. */
 export function currentMode(): Mode {
 	const saved = localStorage.getItem("theme");
 	return saved === "light" || saved === "system" || saved === "dark" ? saved : (fallback ?? "dark");

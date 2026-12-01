@@ -2522,7 +2522,11 @@ host. docs/host-contract.md, rule 9: the person's pick in Appearance, then the h
 
 **Decision.**
 - A pick is what the Appearance tab saves. The pages' theme the panel starts from (`local-studio-browser theme`) is kept in
-  memory and no longer saved, so it never hides a host theme.
+  memory and no longer saved, its mode included, so it never hides a host theme.
+- The mode comes from the person's saved mode, then the host theme's, then the pages', then dark. Before this, the panel saved
+  the pages' mode as if the person had chosen it, which kept a host's mode from ever applying (review finding
+  spec-standards-F1). Without a host theme the pages' mode still applies once the helper answers. Since it is no longer
+  saved, the first frame of each open is dark until then (`static/theme-loader.js` reads only the saved mode).
 - A choice saved before this change counts as a pick, even one an earlier panel saved as its starting point: the two can't be
   told apart, and a host theme must never override a pick. Appearance offers "Use <label>'s colors" to follow the host.
 - A host theme's `mode` applies while the person has never chosen Light, Dark or Match system. Choosing one saves
@@ -2532,4 +2536,4 @@ host. docs/host-contract.md, rule 9: the person's pick in Appearance, then the h
 - The service worker checks a host theme again before storing it. The panel reads only what passed, so the checks don't load
   with it (`test/panel-size.test.mjs`).
 
-**Proof.** `test/host-theme.test.mjs` (cases 1 to 3 and 23), `cli/test/theme.test.mjs` (cases 4 to 8).
+**Proof.** `test/host-theme.test.mjs` (cases 1 to 3 and 23, and the mode order with and without a host theme), `cli/test/theme.test.mjs` (cases 4 to 8).
