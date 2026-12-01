@@ -28,6 +28,7 @@ import { hubCode, hubDevices, hubOff, hubPrefer, hubRemove, hubServe, hubSetup, 
 import { loadHubConfig } from "./hub-state.ts";
 import { linkBusy, linkEnroll, linkMintCode, linkOff, linkRun, linkScopes, linkStatus, normalizeHubUrl, printCode } from "./link.ts";
 import { runTheme } from "./theme.ts";
+import { runThemeHost } from "./host-theme.ts";
 import { remoteFix } from "./remote-fix.ts";
 import { remoteReset } from "./remote-reset.ts";
 import { remoteJoin } from "./remote-join.ts";
@@ -1031,7 +1032,11 @@ async function main(): Promise<void> {
 			throw new UsageError(`Usage: ${COMMAND_NAME} link <hub-url> --code TK-XXXX-XXXX | run | status | off | busy on|off | scopes [--add <scope> | --remove <scope>] | code [--manage] | approval-code`);
 		}
 		case "theme": {
-			const rest = argv.slice(1).filter((a) => !a.startsWith("-"));
+			const rest = argv.slice(1).filter((a, i, all) => !a.startsWith("-") && !(VALUE_FLAGS.has(all[i - 1] ?? "") && !(all[i - 1] ?? "").includes("=")));
+			if (rest[0] === "host") {
+				process.exitCode = runThemeHost(rest[1], { host: option("--host"), label: option("--label"), file: option("--file"), stdin: flag("--stdin"), json: flag("--json") });
+				return;
+			}
 			process.exitCode = runTheme(rest, flag("--json"));
 			return;
 		}
