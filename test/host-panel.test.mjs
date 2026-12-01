@@ -1,4 +1,4 @@
-// A host's own panel sections and Settings layout (docs/host-contract.md, rules 15 to 19, cases 9 and 11): the pure
+// A host's own panel sections and Settings layout (docs/host-contract.md, rules 15 to 19, cases 9, 11, 19 and 20): the pure
 // layout and URL checks, and the panel drawing a frame sandboxed and sending it the theme on load and on change.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -7,6 +7,7 @@ import { appearanceVariables } from "../src/appearance/tokens.ts";
 import { parseLink, SECTIONS } from "../src/links/parse.ts";
 import {
 	activeLayout,
+	checkHostPanel,
 	checkSavedPanels,
 	DEFAULT_SETTINGS_GROUPS,
 	hostMenu,
@@ -63,7 +64,17 @@ test("order puts the named sections first, the rest keep their groups; rename gi
 	assert.ok(out.flat().every((s) => s.id === "providers" || s.title === undefined));
 });
 
-test("the newest set's layout applies; a hand-edited non-loopback frame draws nothing for that section", () => {
+test("case 19: renaming privacy to Legal shows it as Privacy; agents and sites keep their names too", () => {
+	const raw = { rename: { privacy: "Legal", agents: "Bots", sites: "Pages", costs: "Spend" } };
+	const { entry, ignored } = checkHostPanel({ settings: raw }, "local-studio-app");
+	assert.deepEqual(entry.settings.rename, raw.rename, "saved as given, so doctor can name it");
+	assert.deepEqual(ignored.map((i) => i.message), ['"privacy" holds safety controls and cannot be renamed', '"agents" holds safety controls and cannot be renamed', '"sites" holds safety controls and cannot be renamed']);
+	const flat = settingsLayout(entry.settings).flat();
+	for (const id of ["privacy", "agents", "sites"]) assert.deepEqual(flat.find((s) => s.id === id), { id }, `${id} keeps its own name`);
+	assert.deepEqual(flat.find((s) => s.id === "costs"), { id: "costs", title: "Spend" });
+});
+
+test("case 20: a hand-edited frame URL https://example.com/x draws nothing for that section; the newest set's layout applies", () => {
 	const entries = checkSavedPanels([
 		{ host: "t3-plugin", setAt: "2026-12-01T10:00:00Z", settings: { hide: ["costs"] }, sections: [] },
 		{

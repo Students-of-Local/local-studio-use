@@ -308,7 +308,8 @@ export function activeLayout(entries: readonly HostPanelEntry[]): HostSettingsLa
 /**
  * Settings' groups after a host's layout (rule 15). Sections named in `order` come first, as one group in that order;
  * the rest keep their own groups and order. A hidden section is left out, except agents, sites and privacy, which
- * always draw. `title` is the host's name for the section; unknown ids are ignored.
+ * always draw. `title` is the host's name for the section; agents, sites and privacy keep their own names, and unknown
+ * ids are ignored.
  */
 export function settingsLayout(layout?: HostSettingsLayout): Array<Array<{ id: SettingsSectionId; title?: string }>> {
 	const hidden = new Set(
@@ -324,7 +325,9 @@ export function settingsLayout(layout?: HostSettingsLayout): Array<Array<{ id: S
 		.filter((g) => g.length > 0)
 		.map((g) =>
 			g.map((id) =>
-				Object.hasOwn(rename, id) && isText(rename[id], MAX_NAME) ? { id, title: rename[id] } : { id },
+				Object.hasOwn(rename, id) && isText(rename[id], MAX_NAME) && !UNHIDEABLE_SECTION_IDS.includes(id)
+					? { id, title: rename[id] }
+					: { id },
 			),
 		);
 }
