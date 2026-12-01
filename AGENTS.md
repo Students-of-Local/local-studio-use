@@ -124,6 +124,14 @@ Use these sections under `## [Unreleased]`:
 A pushed `browser-v<x.y.z>` tag (the version in `static/manifest.chrome.json`) runs `.github/workflows/browser-release.yml`: it builds
 the archives with `scripts/package-release.mjs`, attests each file and uploads them to that tag's GitHub release, which the Local Studio
 app and the T3 Code plugin install (`docs/updates.md`). `cli/test/release-workflow.test.mjs` checks its triggers and attestations.
+- The tagged commit must be on `main`, so only reviewed, merged code ships; the workflow fails otherwise and builds the
+  commit it checked. It also fails unless `RELEASE_REPO` in `src/release-source.ts` names the repository it runs in.
+- The other half is a tag ruleset on `browser-v*` that limits who can create, move or delete those tags. The owner sets it
+  in the repository settings (Rules, Rulesets); agents don't.
+- A tag with a suffix, such as `browser-v1.5.0-rc.1`, makes a pre-release of 1.5.0 (its files are named for 1.5.0); a plain
+  `browser-v1.5.0` makes a normal release.
+- Packaging runs with a read-only token. A separate publish job attests and uploads the checked files and runs no
+  repository code.
 
 ## Local Studio plugins
 `plugins/browser-use` and `plugins/computer-use` are Local Studio v0 plugins: `plugin.toml` with
