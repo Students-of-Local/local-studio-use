@@ -2514,3 +2514,18 @@ or open things".
   Words over nineteen screens went from 3433 to 2604 and font sizes from seven to six.
 
 **Proof.** `test/model-pick.test.mjs`, `test/panel-ui.test.mjs`, `cli/test/e2e-panel.test.mjs`.
+
+## D77. Browser and computer use are their own repository, and hosts theme and extend the panel (Donovan, 2026-12-01; details by Claude)
+
+Donovan: browser use and computer use are a repository separate from both the plugin and the full app, so either can
+integrate them, with "a default panel that the app itself can write and theme, and also that can adapt to the theme of"
+its host.
+
+- **This repository is the one home.** The app repository's `browser/` copy and its open `browser:` pull requests
+  move here, and the app and the plugin install a signed release of this one ([host-contract.md](host-contract.md)).
+- **Hosts theme the panel with data.** A host theme is two palettes and a mode, checked like the presets, as D10
+  requires; the person's own pick in Appearance still wins over it.
+- **Hosts write panel sections without shipping code into the extension.** Manifest V3 loads no remote code, so a
+  host's own section is a page it serves on loopback, drawn in a sandboxed frame that gets the panel's colors, or
+  text cards whose actions only open links. D10's limit on hiding controls holds: a host can hide or reorder
+  settings sections but never Agents, Sites or Privacy.
