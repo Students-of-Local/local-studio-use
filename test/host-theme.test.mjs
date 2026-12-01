@@ -79,10 +79,9 @@ test("the panel paints from drawnTheme, follows the stored host theme as it chan
 });
 
 /** mode.ts against a stand-in browser: localStorage, the system setting and the <html> class. Returns whether it is dark. */
-function browser(systemDark) {
-	const store = new Map();
+function browser(systemDark, store = new Map()) {
 	const classes = new Set();
-	globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+	globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
 	globalThis.window = { matchMedia: () => ({ matches: systemDark }) };
 	globalThis.document = { documentElement: { classList: { toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) } } };
 	return () => classes.has("dark");
@@ -108,4 +107,117 @@ test("case 23: the person chose Match system, the host theme's mode is dark and 
 		setFallbackMode(undefined);
 		for (const name of ["localStorage", "window", "document"]) delete globalThis[name];
 	}
+});
+
+/** The helper's answer to the panel's status request: the pages' theme the panel seeds from. */
+let pagesTheme;
+let loads = 0;
+/** apply.ts's extension storage listener, so a test can send it a new host theme. */
+let storageChanged;
+
+/**
+ * Open the panel: run apply.ts's startAppearance against a stand-in browser and extension, with `stored` in extension
+ * storage and the helper answering `pages` for the pages' theme. Resolves once the seed has applied.
+ */
+async function openPanel(stored, pages, systemDark = false, store = new Map()) {
+	const dark = browser(systemDark, store);
+	pagesTheme = pages;
+	Object.assign(globalThis.document.documentElement, {
+		classList: Object.assign(globalThis.document.documentElement.classList, { contains: () => dark() }),
+		style: { setProperty() {}, removeProperty() {} },
+	});
+	globalThis.MutationObserver = class {
+		observe() {}
+	};
+	globalThis.chrome = {
+		storage: { local: { get: async () => ({ ...stored }), set: async () => {} }, onChanged: { addListener: (f) => (storageChanged = f) } },
+		runtime: {
+			// The connect client keeps its first port, so every answer reads pagesTheme when it is sent.
+			connect: () => {
+				let reply;
+				return {
+					postMessage: (m) => setTimeout(() => reply({ id: m.id, result: { route: "none", theme: pagesTheme } })),
+					onMessage: { addListener: (f) => (reply = f) },
+					onDisconnect: { addListener() {} },
+				};
+			},
+		},
+	};
+	const { startAppearance } = await import(`../src/appearance/apply.ts?open=${++loads}`);
+	await startAppearance();
+	await new Promise((r) => setTimeout(r, 20));
+	return dark;
+}
+
+function closePanel() {
+	setFallbackMode(undefined);
+	for (const name of ["localStorage", "window", "document", "MutationObserver", "chrome"]) delete globalThis[name];
+}
+
+test("spec-standards-F1: a host theme's mode wins over the pages' mode, and the pages' mode is never saved", async () => {
+	try {
+		const dark = await openPanel({ "local-studio.host-theme": { ...HOST, mode: "light" } }, { preset: "standard", mode: "dark" });
+		assert.equal(localStorage.getItem("theme"), null, "the seed's mode is not the person's: nothing is saved");
+		assert.equal(currentMode(), "light");
+		assert.equal(dark(), false);
+	} finally {
+		closePanel();
+	}
+});
+
+test("spec-standards-F1: with no host theme and no saved mode, the pages' mode applies, as before host themes", async () => {
+	try {
+		const dark = await openPanel({}, { preset: "standard", mode: "light" });
+		assert.equal(localStorage.getItem("theme"), null);
+		assert.equal(currentMode(), "light", "the pages' light, not the default dark");
+		assert.equal(dark(), false);
+	} finally {
+		closePanel();
+	}
+});
+
+const LOADER = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "static", "theme-loader.js"), "utf8");
+
+/** The first frame of an open: static/theme-loader.js against this localStorage. Returns whether it is dark. */
+function firstFrame(store, systemDark = false) {
+	const classes = new Set();
+	const documentElement = { classList: { add: (c) => classes.add(c), contains: (c) => classes.has(c) }, style: { setProperty() {} } };
+	const storage = { getItem: (k) => store.get(k) ?? null, removeItem: (k) => store.delete(k) };
+	new Function("localStorage", "window", "document", LOADER)(storage, { matchMedia: () => ({ matches: systemDark }) }, { documentElement });
+	return classes.has("dark");
+}
+
+test("light pages, no host theme, nothing saved: the second open's first frame is light, and no mode is saved as chosen", async () => {
+	const store = new Map();
+	assert.equal(firstFrame(store), true, "the very first open has nothing to go on: dark");
+	let left;
+	try {
+		const dark = await openPanel({}, { preset: "standard", mode: "light" }, false, store);
+		assert.equal(dark(), false);
+		// What localStorage holds as the panel closes (closePanel's reset is the test's, not the panel's).
+		left = new Map(store);
+	} finally {
+		closePanel();
+	}
+	assert.equal(firstFrame(left), false, "the second open starts light");
+	assert.equal(left.get("theme"), undefined, "theme-drawn is a cache, not the person's pick");
+	assert.equal(left.get("theme-drawn"), "light");
+});
+
+test("a cached dark first frame never outranks a light host theme that arrives", async () => {
+	const store = new Map([["theme-drawn", "dark"]]);
+	assert.equal(firstFrame(store), true, "the first frame follows the cache");
+	try {
+		const dark = await openPanel({}, { preset: "standard" }, false, store);
+		storageChanged({ "local-studio.host-theme": { newValue: { ...HOST, mode: "light" } } }, "local");
+		assert.equal(currentMode(), "light");
+		assert.equal(dark(), false);
+		assert.equal(store.get("theme"), undefined);
+		assert.equal(store.get("theme-drawn"), "light");
+	} finally {
+		closePanel();
+	}
+	// Nothing reads the cache as a pick: only the loader reads it.
+	const mode = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "src", "appearance", "mode.ts"), "utf8");
+	assert.doesNotMatch(mode, /getItem\("theme-drawn"\)/);
 });

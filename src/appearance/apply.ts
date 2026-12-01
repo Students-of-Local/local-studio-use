@@ -7,7 +7,7 @@
 
 import { connectStatus } from "../connect/client.js";
 import { type DrawnTheme, drawnTheme, HOST_THEME_KEY, type HostTheme } from "./host-theme.js";
-import { mirrorMode, setFallbackMode, setMode } from "./mode.js";
+import { type Mode, mirrorMode, setFallbackMode } from "./mode.js";
 import type { ThemeChoice } from "./palettes.js";
 import { APPEARANCE_KEY, paletteVariables, parseChoice } from "./tokens.js";
 
@@ -15,6 +15,8 @@ import { APPEARANCE_KEY, paletteVariables, parseChoice } from "./tokens.js";
 let pick: ThemeChoice | undefined;
 /** The pages' theme (`local-studio-browser theme`), drawn when there is no pick and no host theme. Never saved: it is not a pick. */
 let seeded: ThemeChoice | undefined;
+/** The pages' mode: the last fallback before dark, under the host theme's (rule 9). Never saved either (spec-standards-F1). */
+let seedMode: Mode | undefined;
 let host: HostTheme | undefined;
 /** The person chose Light, Dark or Match system in Appearance, saved as `modePicked` with the choice (rule 9). */
 let modePicked = false;
@@ -30,7 +32,7 @@ function paint(): void {
 	const root = document.documentElement;
 	for (const name of applied) root.style.removeProperty(name);
 	const drawn = drawnAppearance();
-	setFallbackMode(drawn.mode);
+	setFallbackMode(drawn.mode ?? seedMode);
 	const vars = paletteVariables(drawn.palettes[root.classList.contains("dark") ? "dark" : "light"]);
 	for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
 	applied = Object.keys(vars);
@@ -79,7 +81,7 @@ export function onAppearance(listener: (choice: ThemeChoice) => void): () => voi
 /**
  * A panel with no saved choice starts from the one `local-studio-browser theme` saved on this computer, so the first
  * click on Light or Dark (or any later change) starts from what the pages already show. It is kept in memory, not
- * saved, so a host theme still applies over it (docs/host-contract.md, rule 9). Quiet when the helper is absent; it
+ * saved, mode included, so a host theme still applies over it (docs/host-contract.md, rule 9). Quiet when the helper is absent; it
  * tries again next load.
  */
 async function seedFromHelper(): Promise<void> {
@@ -87,8 +89,8 @@ async function seedFromHelper(): Promise<void> {
 	// A pick made meanwhile wins anyway (drawnTheme); its mode isn't changed either.
 	if (pick) return;
 	seeded = parseChoice(theme);
+	seedMode = theme.mode;
 	changed();
-	if (theme.mode && localStorage.getItem("theme") === null) setMode(theme.mode);
 }
 
 /** Read the saved choice, apply it, and keep it applied when the light/dark switch or the system setting changes. */
