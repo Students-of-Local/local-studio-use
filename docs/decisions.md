@@ -2515,10 +2515,10 @@ or open things".
 
 **Proof.** `test/model-pick.test.mjs`, `test/panel-ui.test.mjs`, `cli/test/e2e-panel.test.mjs`.
 
-## D77. Browser and computer use are their own repository, and hosts theme and extend the panel (Donovan, 2026-12-01; details by Claude)
+## D77. Browser and computer use are their own repository, and hosts theme and extend the panel (owner, 2026-12-01; details by Claude)
 
-Donovan: browser use and computer use are a repository separate from both the plugin and the full app, so either can
-integrate them, with "a default panel that the app itself can write and theme, and also that can adapt to the theme of"
+The owner: browser use and computer use are a repository separate from both the T3 Code plugin and the full app, so
+either can integrate them, with "a default panel that the app itself can write and theme, and also that can adapt to the theme of"
 its host.
 
 - **This repository is the one home.** The app repository's `browser/` copy and its open `browser:` pull requests
