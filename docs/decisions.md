@@ -2527,5 +2527,5 @@ its host.
   requires; the person's own pick in Appearance still wins over it.
 - **Hosts write panel sections without shipping code into the extension.** Manifest V3 loads no remote code, so a
   host's own section is a page it serves on loopback, drawn in a sandboxed frame that gets the panel's colors, or
-  text cards whose actions only open links. D10's limit on hiding controls holds: a host can hide or reorder
-  settings sections but never Agents, Sites or Privacy.
+  text cards whose actions only open links. D10's limit on hiding controls holds: a host can hide, rename and
+  reorder settings sections, but never hide or rename Agents, Sites or Privacy.
