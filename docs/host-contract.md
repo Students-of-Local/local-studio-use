@@ -25,7 +25,7 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
 
 3. **Releases come from here.** *(to build)* `RELEASE_REPO` in `src/release-source.ts` becomes
    `Students-of-Local/local-studio-use`, and this repository publishes the signed `browser-v<x.y.z>` releases that
-   [updates.md](updates.md) describes, built by `cli/scripts/package-release.mjs`. Today no release of the helper
+   [updates.md](updates.md) describes, built by `scripts/package-release.mjs`. Today no release of the helper
    alone is published and the app carries its own copy; this rule replaces that.
 4. **One install per person, shared by every host.** Every host installs with `local-studio-browser install
    --release <folder>` ([updates.md](updates.md)): one `versions/<version>-<12 hex>` folder per version under the
