@@ -10,6 +10,8 @@ export interface HeaderMenuItem {
 	checked?: boolean;
 	/** Starts a new group with a divider above it. */
 	separator?: boolean;
+	/** Drawn under the divider: a host app's group name, which src/host-panel builds. */
+	heading?: TemplateResult;
 	run: () => void;
 }
 
@@ -100,7 +102,7 @@ export class HeaderMenu extends LitElement {
 	private renderItem(item: HeaderMenuItem): TemplateResult {
 		const radio = item.checked !== undefined;
 		return html`
-			${item.separator ? html`<div role="separator" class="my-1 h-px bg-border"></div>` : nothing}
+			${item.separator ? html`<div role="separator" class="my-1 h-px bg-border"></div>` : nothing}${item.heading}
 			<button
 				type="button"
 				role=${radio ? "menuitemradio" : "menuitem"}

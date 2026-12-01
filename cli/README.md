@@ -59,10 +59,16 @@ it needs no extra step. Reload the extension once after the first install.
 | `local-studio-browser update [--check] [--rollback] [--channel stable\|nightly]` | install the latest signed release ([docs/updates.md](../docs/updates.md)) |
 | `local-studio-browser completion zsh\|bash\|fish` | shell completions for commands, subcommands and flags |
 | `local-studio-browser version [--json]` | the CLI's version, which is the extension's (`static/manifest.chrome.json`) |
+| `local-studio-browser contract [--json]` | what a host app can rely on: the contract version, this version and its capabilities ([docs/host-contract.md](../docs/host-contract.md)). While the person's last change to the install was `update --rollback`, it also carries `rolledBackFrom`, the version they left (from `rolled-back.json` in the install folder, which the next install of a newer version removes); a host doesn't upgrade over it |
+| `local-studio-browser theme host set --host <id> --label <text> (--file <path>\|--stdin) [--json]` | a host app sets its theme for the side panel: `mode` (`system`, `light` or `dark`) and `light` and `dark` palettes of `#rrggbb` colors, nothing else ([docs/host-contract.md](../docs/host-contract.md), rules 7 to 13). A color below the presets' contrast is repaired and `--json` lists it under `repairs`; a malformed field exits 2 naming it (`light.accent`) and saves nothing |
+| `local-studio-browser theme host clear --host <id> [--json]` | remove that host's theme only; the newest remaining one applies |
+| `local-studio-browser theme host [--json]` | the saved host themes (`hosts`, each with `setAt`), the one that applies (`active`) and a `problem` when `host-theme.json` can't be read, which `doctor` also names |
 
 Output is colored only on a terminal; `NO_COLOR` turns it off. Read commands take `--json`
 (`status`, `doctor`, `sessions`, `tabs`, `library list`,
-`library search`, `token list`, `token scopes`, `update --check`, `version`); `debug`
+`library search`, `token list`, `token scopes`, `update --check`, `version`, `contract`, `theme host`); `debug`
+| `local-studio-browser panel host set --host <id> --file <path>` (or `--stdin`) | a host app's own side panel sections and Settings layout, saved in `host-panel.json`; a frame must be loopback http, or it exits 2 and saves nothing. `panel host clear --host <id>` removes that host's; `panel host --json` lists them |
+`library search`, `token list`, `token scopes`, `update --check`, `version`, `contract`, `panel host`); `debug`
 always prints JSON.
 
 Exit codes, for every command: **0** success; **1** failed, not connected, or nothing found

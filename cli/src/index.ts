@@ -28,6 +28,7 @@ import { hubCode, hubDevices, hubOff, hubPrefer, hubRemove, hubServe, hubSetup, 
 import { loadHubConfig } from "./hub-state.ts";
 import { linkBusy, linkEnroll, linkMintCode, linkOff, linkRun, linkScopes, linkStatus, normalizeHubUrl, printCode } from "./link.ts";
 import { runTheme } from "./theme.ts";
+import { runThemeHost } from "./host-theme.ts";
 import { remoteFix } from "./remote-fix.ts";
 import { remoteReset } from "./remote-reset.ts";
 import { remoteJoin } from "./remote-join.ts";
@@ -46,6 +47,8 @@ import { type HostRunAction, refuseHostAction, runHostAction } from "./update-ru
 import { RELEASES_URL, SOURCE_URL } from "../../src/release-source.ts";
 import { BUILD } from "../../src/update/build.ts";
 import { argsProblem, completionScript, EXIT_CODES, helpRows, REMOTE_GUIDE, VALUE_FLAGS, VISIBLE_COMMANDS } from "./commands.ts";
+import { contractInfo, contractLine } from "./contract.ts";
+import { runPanel } from "./panel-host.ts";
 import { VERSION } from "./version.ts";
 import { parseVmArgs, runVm, VM_USAGE } from "./vm.ts";
 import { installLocalStudio, LocalStudioError, localStudioCommand } from "./local-studio.ts";
@@ -1030,7 +1033,11 @@ async function main(): Promise<void> {
 			throw new UsageError(`Usage: ${COMMAND_NAME} link <hub-url> --code TK-XXXX-XXXX | run | status | off | busy on|off | scopes [--add <scope> | --remove <scope>] | code [--manage] | approval-code`);
 		}
 		case "theme": {
-			const rest = argv.slice(1).filter((a) => !a.startsWith("-"));
+			const rest = argv.slice(1).filter((a, i, all) => !a.startsWith("-") && !(VALUE_FLAGS.has(all[i - 1] ?? "") && !(all[i - 1] ?? "").includes("=")));
+			if (rest[0] === "host") {
+				process.exitCode = runThemeHost(rest[1], { host: option("--host"), label: option("--label"), file: option("--file"), stdin: flag("--stdin"), json: flag("--json") });
+				return;
+			}
 			process.exitCode = runTheme(rest, flag("--json"));
 			return;
 		}
@@ -1078,6 +1085,12 @@ async function main(): Promise<void> {
 			process.stdout.write(script);
 			return;
 		}
+		case "contract":
+			console.log(flag("--json") ? JSON.stringify(contractInfo()) : contractLine());
+			return;
+		case "panel":
+			process.exitCode = runPanel({ positional: argv.slice(1).filter((a, i, all) => !a.startsWith("-") && !(VALUE_FLAGS.has(all[i - 1] ?? "") && !(all[i - 1] ?? "").includes("="))), host: option("--host"), file: option("--file"), stdin: flag("--stdin"), json: flag("--json") });
+			return;
 		case "--version":
 		case "-v":
 		case "version":

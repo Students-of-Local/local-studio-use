@@ -118,6 +118,24 @@ test("install --release puts local-studio-browser on PATH: ~/.local/bin/local-st
 	assert.match(out, /\.local\/bin isn't on your PATH, so typing local-studio-browser won't find it/);
 });
 
+test("a rollback record survives an install of the same or an older version; a newer one removes it (host contract rule 5)", { skip: process.platform === "win32" }, () => {
+	const home = freshHome();
+	const record = join(home, ".local", "share", "local-studio-browser", "rolled-back.json");
+	const rolledBackFrom = () => JSON.parse(run(home, ["contract", "--json"]).out).rolledBackFrom;
+	mkdirSync(dirname(record), { recursive: true });
+	writeFileSync(record, JSON.stringify({ from: "9.9.9", to: "9.9.8", at: "2026-12-01T00:00:00.000Z" }));
+	assert.equal(rolledBackFrom(), "9.9.9");
+	for (const version of ["9.9.8", "9.9.7"]) {
+		const r = run(home, ["install", "--release", makeRelease(version).dir]);
+		assert.equal(r.status, 0, r.out);
+		assert.equal(rolledBackFrom(), "9.9.9", `an install of ${version} removed it`);
+	}
+	const newer = run(home, ["install", "--release", makeRelease("9.9.9").dir]);
+	assert.equal(newer.status, 0, newer.out);
+	assert.equal(existsSync(record), false);
+	assert.equal(rolledBackFrom(), undefined);
+});
+
 test("a second run of the same release unpacks nothing again", { skip: process.platform === "win32" }, () => {
 	const home = freshHome();
 	const { dir } = makeRelease();
@@ -277,7 +295,7 @@ test("install refuses a release whose attestation a signed-in gh rejects, and ac
 	const verifying = fakeGh(0, 0);
 	const ok = run(freshHome(), ["install", "--release", rel.dir], { LOCAL_STUDIO_BROWSER_GH: verifying.file });
 	assert.equal(ok.status, 0, ok.out);
-	assert.match(verifying.calls(), /attestation verify .*local-studio-browser-9\.9\.9-.*--repo baney75\/local-studio --signer-workflow baney75\/local-studio\/.github\/workflows\/browser-release.yml$/m);
+	assert.match(verifying.calls(), /attestation verify .*local-studio-browser-9\.9\.9-.*--repo Students-of-Local\/local-studio-use --signer-workflow Students-of-Local\/local-studio-use\/\.github\/workflows\/browser-release\.yml --source-ref refs\/tags\/browser-v9\.9\.9 --deny-self-hosted-runners$/m);
 });
 
 test("only this repository's browser-release.yml is asked about, whatever the version", { skip: process.platform === "win32" }, () => {
@@ -289,7 +307,24 @@ test("only this repository's browser-release.yml is asked about, whatever the ve
 			const asked = gh.calls().slice(before).split("\n").filter((l) => l.startsWith("attestation"));
 			// Both files when the first passes; a refusal stops there and never asks the other repository.
 			assert.equal(asked.length, verify ? 1 : 2, asked.join("\n"));
-			for (const line of asked) assert.ok(line.endsWith(` --repo baney75/local-studio --signer-workflow baney75/local-studio/.github/workflows/browser-release.yml`), line);
+			for (const line of asked)
+				assert.ok(line.endsWith(` --repo Students-of-Local/local-studio-use --signer-workflow Students-of-Local/local-studio-use/.github/workflows/browser-release.yml --source-ref refs/tags/browser-v${version} --deny-self-hosted-runners`), line);
+		}
+	}
+});
+
+// A branch run of an edited browser-release.yml signs with the same workflow path; only the archive's own tag tells it apart.
+test("the attestation must come from the archive's own tag, never a branch or another version", { skip: process.platform === "win32" }, () => {
+	for (const version of ["2.0.0", "2.0.10"]) {
+		const gh = fakeGh(0, 0);
+		const before = gh.calls().length;
+		const rel = makeRelease(version);
+		run(freshHome(), ["install", "--release", rel.dir, "--dry-run"], { LOCAL_STUDIO_BROWSER_GH: gh.file });
+		const asked = gh.calls().slice(before).split("\n").filter((l) => l.startsWith("attestation"));
+		assert.ok(asked.length >= 2, asked.join("\n"));
+		for (const line of asked) {
+			assert.deepEqual([...line.matchAll(/--source-ref (\S+)/g)].map((m) => m[1]), [`refs/tags/browser-v${version}`], line);
+			assert.doesNotMatch(line, /refs\/heads\//);
 		}
 	}
 });

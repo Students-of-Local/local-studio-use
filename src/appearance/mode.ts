@@ -8,17 +8,34 @@ import { MODE_MIRROR_KEY } from "../browser/veil-shared.js";
 
 export type Mode = "light" | "dark" | "system";
 
+/** The host theme's mode while it applies (DrawnTheme.mode), else the pages' mode: set by apply.ts, never saved. */
+let fallback: Mode | undefined;
+
+/** The person's saved mode, else the host theme's, else the pages', else dark. A saved mode wins, marked `modePicked` or from before it. */
 export function currentMode(): Mode {
 	const saved = localStorage.getItem("theme");
-	return saved === "light" || saved === "system" ? saved : "dark";
+	return saved === "light" || saved === "system" || saved === "dark" ? saved : (fallback ?? "dark");
+}
+
+/** Shown on every paint, so a first frame drawn from a stale "theme-drawn" is put right at once. */
+export function setFallbackMode(mode: Mode | undefined): void {
+	if (mode !== fallback) {
+		fallback = mode;
+		mirrorMode();
+	}
+	showMode();
 }
 
 const systemDark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;
 
-/** Put the person's setting on screen. */
+/**
+ * Put the mode on screen, and keep it as "theme-drawn" for static/theme-loader.js's first frame. That copy is only a cache:
+ * nothing here reads it, so it is never the person's pick and never outranks a host theme's mode.
+ */
 function showMode(): void {
 	const mode = currentMode();
 	document.documentElement.classList.toggle("dark", mode === "dark" || (mode === "system" && systemDark()));
+	localStorage.setItem("theme-drawn", mode);
 }
 
 export function setMode(mode: Mode): void {

@@ -2514,3 +2514,43 @@ or open things".
   Words over nineteen screens went from 3433 to 2604 and font sizes from seven to six.
 
 **Proof.** `test/model-pick.test.mjs`, `test/panel-ui.test.mjs`, `cli/test/e2e-panel.test.mjs`.
+
+## D77. Browser and computer use are their own repository, and hosts theme and extend the panel (owner, 2026-12-01; details by Claude)
+
+The owner: browser use and computer use are a repository separate from both the T3 Code plugin and the full app, so
+either can integrate them, with "a default panel that the app itself can write and theme, and also that can adapt to the theme of"
+its host.
+
+- **This repository is the one home.** The app repository's `browser/` copy and its open `browser:` pull requests
+  move here, and the app and the plugin install a signed release of this one ([host-contract.md](host-contract.md)).
+- **Hosts theme the panel with data.** A host theme is two palettes and a mode, checked like the presets, as D10
+  requires; the person's own pick in Appearance still wins over it.
+- **Hosts write panel sections without shipping code into the extension.** Manifest V3 loads no remote code, so a
+  host's own section is a page it serves on loopback, drawn in a sandboxed frame that gets the panel's colors, or
+  text cards whose actions only open links. D10's limit on hiding controls holds: a host can hide, rename and
+  reorder settings sections, but never hide or rename Agents, Sites or Privacy.
+
+## D78. The panel follows its host's theme unless the person picked one (owner's host contract; details by Claude, 2026-12-01)
+
+**Context.** The owner wants "a default panel that the app itself can write and theme, and also that can adapt to the theme of" its
+host. docs/host-contract.md, rule 9: the person's pick in Appearance, then the host theme, then the default preset.
+
+**Decision.**
+- A pick is what the Appearance tab saves. The pages' theme the panel starts from (`local-studio-browser theme`) is kept in
+  memory and no longer saved, its mode included, so it never hides a host theme.
+- The mode comes from the person's saved mode, then the host theme's, then the pages', then dark. Before this, the panel saved
+  the pages' mode as if the person had chosen it, which kept a host's mode from ever applying (review finding
+  spec-standards-F1). Without a host theme the pages' mode still applies once the helper answers.
+- Each paint keeps the mode it drew in localStorage "theme-drawn", and `static/theme-loader.js` draws the first frame from
+  the person's mode, then that copy, then dark, so light pages don't open on a dark frame. Only the loader reads the copy: it
+  is never a pick, never sets `modePicked` and never outranks a host theme's mode.
+- A choice saved before this change counts as a pick, even one an earlier panel saved as its starting point: the two can't be
+  told apart, and a host theme must never override a pick. Appearance offers "Use <label>'s colors" to follow the host.
+- A host theme's `mode` applies while the person has never chosen Light, Dark or Match system. Choosing one saves
+  `"modePicked": true` with the Appearance choice, so an explicit Match system is never mistaken for no choice. A choice
+  stored with only `modePicked` and no preset is no color pick. A mode saved before this change, without the marker,
+  still counts as chosen: the panel keeps it, and a host's mode doesn't replace it.
+- The service worker checks a host theme again before storing it. The panel reads only what passed, so the checks don't load
+  with it (`test/panel-size.test.mjs`).
+
+**Proof.** `test/host-theme.test.mjs` (cases 1 to 3 and 23, the mode order with and without a host theme, and the first frame), `cli/test/theme.test.mjs` (cases 4 to 8).

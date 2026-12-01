@@ -11,8 +11,9 @@
  *
  * The check is as strong as the program that runs it: a tampered archive could carry a `local-studio-browser` that skips it. To
  * check before running anything from the download, run
- * `gh attestation verify <archive> --repo baney75/local-studio --signer-workflow baney75/local-studio/.github/workflows/browser-release.yml`
- * first, or run this from a copy already installed (an upgrade does exactly that).
+ * `gh attestation verify <archive> --repo Students-of-Local/local-studio-use --signer-workflow Students-of-Local/local-studio-use/.github/workflows/browser-release.yml --source-ref refs/tags/browser-v<version> --deny-self-hosted-runners`
+ * first, or run this from a copy already installed (an upgrade does exactly that). The source ref pins the run to the
+ * archive's own tag: a branch carrying an edited browser-release.yml signs with the same workflow path but its branch ref.
  */
 
 import { execFileSync, spawnSync } from "node:child_process";
@@ -26,12 +27,12 @@ import { releaseBase, releaseProgram, releaseRoot } from "./paths.ts";
 import { eukheSettingsPath, localStudioPluginsDir, PLUGINS } from "./local-studio.ts";
 import { linkOnPath } from "./path-link.ts";
 import { NATIVE_HOST_NAMES } from "../../src/bridge/protocol.ts";
-import { RELEASE_REPO, RELEASES_URL } from "../../src/release-source.ts";
+import { RELEASE_REPO, RELEASE_TAG_PREFIX, RELEASES_URL } from "../../src/release-source.ts";
 import { COMMAND_NAME } from "./self.ts";
 import { processProgram, servicePlatform, serviceRunner } from "./service.ts";
 import { restartCommand, serviceName, staleLines, staleServices, versionName } from "./service-version.ts";
 import { c, sym } from "./ui.ts";
-import { isNewer } from "./update.ts";
+import { isNewer, noteInstalled } from "./update.ts";
 
 /** A release refused: a missing or wrong checksum, a failed attestation, or no archive for this computer. */
 export class ReleaseRefused extends Error {}
@@ -132,6 +133,8 @@ export function verifyRelease(dir: string, options: { skipAttestation?: boolean;
 	const version = archive.match(pattern)?.[1] ?? "";
 	const repo = RELEASE_REPO;
 	const workflow = `${RELEASE_REPO}/.github/workflows/browser-release.yml`;
+	// Only a run from this archive's own tag counts, on a runner GitHub hosts.
+	const sourceRef = `refs/tags/${RELEASE_TAG_PREFIX}${version}`;
 	let archiveSha = "";
 	for (const file of artifacts) {
 		const want = sums.get(file);
@@ -158,10 +161,14 @@ export function verifyRelease(dir: string, options: { skipAttestation?: boolean;
 		log("gh is installed but not signed in, so the build attestations were not checked: SHA256SUMS only. Run gh auth login to turn the check on.");
 	} else {
 		for (const file of artifacts) {
-			const r = spawnSync(gh, ["attestation", "verify", join(dir, file), "--repo", repo, "--signer-workflow", workflow], { encoding: "utf8" });
+			const r = spawnSync(
+				gh,
+				["attestation", "verify", join(dir, file), "--repo", repo, "--signer-workflow", workflow, "--source-ref", sourceRef, "--deny-self-hosted-runners"],
+				{ encoding: "utf8" },
+			);
 			if (r.status !== 0) {
 				const why = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().split("\n").slice(-3).join(" ");
-				throw new ReleaseRefused(`gh attestation verify refused ${file}: ${why || `exit ${r.status ?? r.signal}`}. It was not built by ${repo}'s release workflow; nothing was installed.`);
+				throw new ReleaseRefused(`gh attestation verify refused ${file}: ${why || `exit ${r.status ?? r.signal}`}. It was not built by ${repo}'s release workflow from ${sourceRef}; nothing was installed.`);
 			}
 			log(`${file}: build attestation verified (${repo})`);
 		}
@@ -525,6 +532,7 @@ export async function installFromRelease(dir: string, options: { dryRun?: boolea
 	const before = real(root);
 	try {
 		switchPointer(target, base);
+		noteInstalled(check.version);
 		extension = refreshExtension(target, base);
 	} catch (err) {
 		console.log(`${sym.fail} ${(err as Error).message}`);
