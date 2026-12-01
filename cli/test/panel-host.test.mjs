@@ -1,8 +1,9 @@
 // `panel host set|clear`: a host's own panel sections and Settings layout (docs/host-contract.md, rules 14 to 19,
-// cases 9 and 10). A frame that isn't loopback http, or any malformed field, exits 2 and saves nothing; hiding
-// agents, sites or privacy is saved but ignored, and doctor names it.
+// cases 9, 10 and 19 to 22). A frame that isn't loopback http, a card action the panel wouldn't draw, or any malformed
+// field exits 2 and saves nothing; hiding or renaming agents, sites or privacy is saved but ignored, and doctor names it.
+// Two hosts setting at once both land, because set and clear hold the file's lock.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -13,7 +14,7 @@ const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.j
 const root = tempRoot("local-studio-panel-host-");
 after(() => rmSync(root, { recursive: true, force: true }));
 
-/** The spec's own example (rule 14). */
+/** The spec's own example (rule 14), with an action link the panel's parser draws (it has no `localstudio://threads`). */
 const APP = {
 	host: "local-studio-app",
 	label: "Local Studio",
@@ -24,7 +25,7 @@ const APP = {
 			id: "app-help",
 			title: "Local Studio",
 			kind: "cards",
-			cards: [{ title: "Open the app", body: "Your threads and models live there.", actions: [{ label: "Open", open: "localstudio://threads" }] }],
+			cards: [{ title: "Open the app", body: "Your threads and models live there.", actions: [{ label: "Open", open: "localstudio://app/Local%20Studio" }] }],
 		},
 	],
 };
@@ -129,9 +130,86 @@ test("every malformed field is refused with exit 2 and named; nothing is saved",
 	}
 	assert.equal(setFrom(m, "local-studio-app", "{not json").code, 2);
 	assert.equal(existsSync(m.file("host-panel.json")), false, "nothing was ever saved");
-	// Card actions take up to three, each a loopback page or a localstudio: link.
-	const ok = setFrom(m, "local-studio-app", { sections: [card({ actions: [action("localstudio://threads"), action("http://localhost:8/x"), action("LocalStudio:settings")] })] });
+	// Card actions take up to three, each a loopback page or a localstudio: link the panel draws as a button.
+	const ok = setFrom(m, "local-studio-app", {
+		sections: [card({ actions: [action("localstudio://app/Local%20Studio"), action("http://localhost:8/x"), action("LocalStudio://settings/costs")] })],
+	});
 	assert.equal(ok.code, 0, ok.out);
+});
+
+test("rule 18: a localstudio: action the panel's parser wouldn't draw, or any shortcut, exits 2 naming the field", () => {
+	const m = machine(root, "links");
+	assert.equal(setFrom(m, "local-studio-app", APP).code, 0);
+	const before = readFileSync(m.file("host-panel.json"), "utf8");
+	for (const open of [
+		"localstudio://threads",
+		"localstudio:settings",
+		"localstudio://settings/nope",
+		"localstudio://shortcut/Run%20Backup",
+		"LOCALSTUDIO://SHORTCUT/x",
+		"localstudio://file?path=/etc/passwd&x=1",
+	]) {
+		const r = setFrom(m, "local-studio-app", {
+			sections: [{ id: "c", title: "C", kind: "cards", cards: [{ title: "T", body: "B", actions: [{ label: "Go", open }] }] }],
+		});
+		assert.equal(r.code, 2, `${open}: ${r.out}`);
+		const json = JSON.parse(r.stdout);
+		assert.equal(json.saved, false);
+		assert.deepEqual(json.refused.map((x) => x.field), ["sections[0].cards[0].actions[0].open"], open);
+		assert.match(json.refused[0].message, /no shortcut links/);
+		assert.equal(readFileSync(m.file("host-panel.json"), "utf8"), before, `${open}: nothing saved`);
+	}
+	// A hand-edited shortcut action is left out of what the panel gets, and doctor names it.
+	const file = JSON.parse(before);
+	file.hosts[0].sections[1].cards[0].actions[0].open = "localstudio://shortcut/x";
+	writeFileSync(m.file("host-panel.json"), JSON.stringify(file));
+	assert.deepEqual(m.json(["panel", "host", "--json"]).hosts[0].sections.map((s) => s.id), ["app-threads"]);
+	const labels = JSON.parse(m.run(["doctor", "--json"]).stdout).checks.map((c) => c.label);
+	assert.ok(labels.some((l) => /cards\[0\]\.actions\[0\]\.open .*; not drawn/.test(l)), labels.join("\n"));
+});
+
+test("case 21: a card action javascript:alert(1), or a card with four actions, exits 2 with nothing saved", () => {
+	const m = machine(root, "case21");
+	assert.equal(setFrom(m, "local-studio-app", APP).code, 0);
+	const before = readFileSync(m.file("host-panel.json"), "utf8");
+	const go = (open) => ({ label: "Go", open });
+	for (const [actions, field] of [
+		[[go("javascript:alert(1)")], "sections[0].cards[0].actions[0].open"],
+		[[go("http://127.0.0.1:1/a"), go("http://127.0.0.1:1/b"), go("http://127.0.0.1:1/c"), go("http://127.0.0.1:1/d")], "sections[0].cards[0].actions"],
+	]) {
+		const r = setFrom(m, "local-studio-app", { sections: [{ id: "c", title: "C", kind: "cards", cards: [{ title: "T", body: "B", actions }] }] });
+		assert.equal(r.code, 2, r.out);
+		const json = JSON.parse(r.stdout);
+		assert.equal(json.saved, false);
+		assert.deepEqual(json.refused.map((x) => x.field), [field]);
+		assert.equal(readFileSync(m.file("host-panel.json"), "utf8"), before, `${field}: nothing saved`);
+	}
+});
+
+test("case 22: two hosts running panel host set at once both land, and so do clears", async () => {
+	const m = machine(root, "concurrent");
+	const hosts = Array.from({ length: 8 }, (_, i) => `host-${i}`);
+	const run = (args, input) =>
+		new Promise((resolve) => {
+			const child = spawn(process.execPath, [cli, ...args], { env: m.env, stdio: ["pipe", "pipe", "pipe"] });
+			let err = "";
+			child.stderr.on("data", (d) => {
+				err += d;
+			});
+			child.on("close", (code) => resolve({ code, err }));
+			child.stdin.end(input ?? "");
+		});
+	const set = (host) =>
+		run(["panel", "host", "set", "--host", host, "--stdin", "--json"], JSON.stringify({ sections: [{ id: host, title: host, kind: "frame", url: "http://127.0.0.1:1/" }] }));
+	for (const r of await Promise.all(hosts.map(set))) assert.equal(r.code, 0, r.err);
+	const saved = () => JSON.parse(readFileSync(m.file("host-panel.json"), "utf8")).hosts.map((h) => h.host).sort();
+	assert.deepEqual(saved(), hosts, "every host's entry was saved");
+	assert.deepEqual(m.json(["panel", "host", "--json"]).hosts.map((h) => h.sections[0].id).sort(), hosts, "each host's sections show");
+
+	const gone = hosts.filter((_, i) => i % 2);
+	for (const r of await Promise.all(gone.map((h) => run(["panel", "host", "clear", "--host", h, "--json"])))) assert.equal(r.code, 0, r.err);
+	assert.deepEqual(saved(), hosts.filter((h) => !gone.includes(h)), "each clear removed only its own host");
+	assert.equal(existsSync(`${m.file("host-panel.json")}.lock`), false, "the lock is let go");
 });
 
 test("--host must be an id; set needs exactly one of --file and --stdin; clear takes only --host", () => {
@@ -154,6 +232,19 @@ test("--host must be an id; set needs exactly one of --file and --stdin; clear t
 	assert.equal(existsSync(m.file("host-panel.json")), false);
 });
 
+test("case 19: renaming privacy to Legal is saved but ignored, and doctor warns; renaming another section is fine", () => {
+	const m = machine(root, "rename");
+	const r = setFrom(m, "local-studio-app", { settings: { rename: { privacy: "Legal", agents: "Bots", sites: "Pages", providers: "Models" } } });
+	assert.equal(r.code, 0, r.out);
+	assert.deepEqual(
+		JSON.parse(r.stdout).ignored.map((i) => i.message),
+		['"privacy" holds safety controls and cannot be renamed', '"agents" holds safety controls and cannot be renamed', '"sites" holds safety controls and cannot be renamed'],
+	);
+	const labels = JSON.parse(m.run(["doctor", "--json"]).stdout).checks.filter((c) => c.id.startsWith("host-panel")).map((c) => c.label);
+	assert.ok(labels.some((l) => /settings\.rename: "privacy" holds safety controls and cannot be renamed; ignored/.test(l)), labels.join("\n"));
+	assert.ok(!labels.some((l) => /"providers"/.test(l)), "renaming providers is allowed");
+});
+
 test("case 9: hiding sites is saved but ignored, and doctor warns about sites; unknown ids warn too", () => {
 	const m = machine(root, "doctor");
 	const r = setFrom(m, "local-studio-app", { settings: { hide: ["sites", "costs"], order: ["agents", "inbox"], rename: { threads: "Chats" } } });
@@ -172,7 +263,7 @@ test("case 9: hiding sites is saved but ignored, and doctor warns about sites; u
 	assert.ok(labels.some((l) => /"threads" is not a Settings section/.test(l)));
 });
 
-test("doctor names a host-panel.json that isn't JSON, and a hand-edited frame that isn't loopback", () => {
+test("case 20: a hand-edited frame URL https://example.com/x draws nothing for that section, and doctor names it; so does a file that isn't JSON", () => {
 	const m = machine(root, "hand-edited");
 	assert.equal(setFrom(m, "local-studio-app", APP).code, 0);
 	const file = JSON.parse(readFileSync(m.file("host-panel.json"), "utf8"));

@@ -7,14 +7,24 @@
 
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { checkHostPanel, type HostPanelEntry, isHostId, type PanelIssue } from "../../src/host-panel/model.ts";
+import { checkHostPanel, type DrawsLink, type HostPanelEntry, isHostId, type PanelIssue } from "../../src/host-panel/model.ts";
+import { parseLink } from "../../src/links/parse.ts";
 import type { Check } from "./doctor.ts";
-import { writeJsonPrivate } from "./files.ts";
+import { withFileLock, writeJsonPrivate } from "./files.ts";
 import { configDir } from "./oauth.ts";
 import { COMMAND_NAME } from "./self.ts";
 import { sym } from "./ui.ts";
 
 export const hostPanelFile = () => join(configDir(), "host-panel.json");
+
+/**
+ * A card's `localstudio:` action must be a link the panel's parser draws as a button, and never a shortcut: a card's
+ * action runs no commands (rule 18).
+ */
+export const panelDrawsLink: DrawsLink = (open) => {
+	const link = parseLink(open);
+	return link !== undefined && link.kind !== "shortcut";
+};
 
 export const PANEL_USAGE = `Usage: ${COMMAND_NAME} panel host [--json] | panel host set --host <id> (--file <path> | --stdin) [--json] | panel host clear --host <id> [--json]`;
 
@@ -49,7 +59,7 @@ export function loadHostPanels(): SavedHostPanels & { issues: Array<{ host: stri
 			continue;
 		}
 		seen.add(host);
-		const { entry, refused, ignored } = checkHostPanel(raw, host);
+		const { entry, refused, ignored } = checkHostPanel(raw, host, panelDrawsLink);
 		entries.push(entry);
 		if (refused.length || ignored.length) issues.push({ host, refused, ignored });
 	}
@@ -65,24 +75,31 @@ export class PanelInputError extends Error {
 	}
 }
 
-/** Save one host's entry in place of its old one. Throws PanelInputError, and writes nothing, on any refused field. */
+/**
+ * Save one host's entry in place of its old one. Throws PanelInputError, and writes nothing, on any refused field.
+ * The read and write run under the file's lock, so two hosts setting at once both land (rule 5).
+ */
 export function setHostPanel(host: string, input: unknown, now = new Date()): { entry: HostPanelEntry; ignored: PanelIssue[] } {
-	const { entry, refused, ignored } = checkHostPanel(input, host);
+	const { entry, refused, ignored } = checkHostPanel(input, host, panelDrawsLink);
 	if (refused.length) throw new PanelInputError(refused.map((r) => `${r.field} ${r.message}`).join("; "), refused);
 	const saved: HostPanelEntry = { ...entry, setAt: now.toISOString() };
-	const others = readRaw().hosts.filter((h) => (h as { host?: unknown } | null)?.host !== host);
-	writeJsonPrivate(hostPanelFile(), { hosts: [...others, saved] });
+	withFileLock(hostPanelFile(), () => {
+		const others = readRaw().hosts.filter((h) => (h as { host?: unknown } | null)?.host !== host);
+		writeJsonPrivate(hostPanelFile(), { hosts: [...others, saved] });
+	});
 	return { entry: saved, ignored };
 }
 
-/** Remove one host's entry, and the file when it was the last. True when there was one. */
+/** Remove one host's entry, and the file when it was the last, under the file's lock. True when there was one. */
 export function clearHostPanel(host: string): boolean {
-	const all = readRaw().hosts;
-	const others = all.filter((h) => (h as { host?: unknown } | null)?.host !== host);
-	if (others.length === all.length) return false;
-	if (others.length) writeJsonPrivate(hostPanelFile(), { hosts: others });
-	else rmSync(hostPanelFile(), { force: true });
-	return true;
+	return withFileLock(hostPanelFile(), () => {
+		const all = readRaw().hosts;
+		const others = all.filter((h) => (h as { host?: unknown } | null)?.host !== host);
+		if (others.length === all.length) return false;
+		if (others.length) writeJsonPrivate(hostPanelFile(), { hosts: others });
+		else rmSync(hostPanelFile(), { force: true });
+		return true;
+	});
 }
 
 /** `doctor`'s rows: nothing without a file; a warning per unreadable file, refused part or ignored id (rules 15 and 16). */

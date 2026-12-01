@@ -57,10 +57,17 @@ export function isLoopbackUrl(value: unknown): value is string {
 	);
 }
 
-/** What a card's action may open: a loopback page or a `localstudio:` link (rule 18). */
-export function isActionTarget(value: unknown): value is string {
+/**
+ * Whether the panel draws a `localstudio:` link as a button. The CLI passes one built on src/links/parse.ts that also
+ * refuses `localstudio://shortcut/...`, because a card's action runs no commands (rule 18).
+ */
+export type DrawsLink = (open: string) => boolean;
+
+/** What a card's action may open: a loopback page or a `localstudio:` link (rule 18) that `drawsLink` accepts. */
+export function isActionTarget(value: unknown, drawsLink?: DrawsLink): value is string {
 	if (isLoopbackUrl(value)) return true;
 	if (typeof value !== "string" || !/^localstudio:/i.test(value)) return false;
+	if (drawsLink) return drawsLink(value);
 	try {
 		return new URL(value).protocol === "localstudio:";
 	} catch {
@@ -162,13 +169,17 @@ function checkSettings(raw: unknown, refused: PanelIssue[], ignored: PanelIssue[
 					continue;
 				}
 				layout.rename[id] = name;
-				known("settings.rename", id);
+				if (known("settings.rename", id) && UNHIDEABLE_SECTION_IDS.includes(id as SettingsSectionId))
+					ignored.push({
+						field: "settings.rename",
+						message: `"${id}" holds safety controls and cannot be renamed`,
+					});
 			}
 	}
 	return layout;
 }
 
-function checkCard(raw: unknown, field: string, refused: PanelIssue[]): HostCard | undefined {
+function checkCard(raw: unknown, field: string, refused: PanelIssue[], drawsLink?: DrawsLink): HostCard | undefined {
 	if (!isObject(raw)) return void refused.push({ field, message: "must be an object" });
 	const before = refused.length;
 	if (!isText(raw.title, MAX_TITLE))
@@ -184,15 +195,25 @@ function checkCard(raw: unknown, field: string, refused: PanelIssue[]): HostCard
 			if (!isObject(action)) refused.push({ field: at, message: "must be an object" });
 			else if (!isText(action.label, MAX_NAME))
 				refused.push({ field: `${at}.label`, message: `must be plain text of 1 to ${MAX_NAME} characters` });
-			else if (!isActionTarget(action.open))
-				refused.push({ field: `${at}.open`, message: "must be a loopback http URL or a localstudio: link" });
+			else if (!isActionTarget(action.open, drawsLink))
+				refused.push({
+					field: `${at}.open`,
+					message: drawsLink
+						? "must be a loopback http URL or a localstudio: link the panel draws as a button (no shortcut links)"
+						: "must be a loopback http URL or a localstudio: link",
+				});
 			else actions.push({ label: action.label, open: action.open });
 		}
 	if (refused.length > before) return undefined;
 	return { title: raw.title as string, body: raw.body as string, actions };
 }
 
-function checkSection(raw: unknown, field: string, refused: PanelIssue[]): HostSection | undefined {
+function checkSection(
+	raw: unknown,
+	field: string,
+	refused: PanelIssue[],
+	drawsLink?: DrawsLink,
+): HostSection | undefined {
 	if (!isObject(raw)) return void refused.push({ field, message: "must be an object" });
 	const before = refused.length;
 	if (!isHostId(raw.id)) refused.push({ field: `${field}.id`, message: "must match [a-z0-9-]{1,40}" });
@@ -211,7 +232,7 @@ function checkSection(raw: unknown, field: string, refused: PanelIssue[]): HostS
 			refused.push({ field: `${field}.cards`, message: `must be a list of 1 to ${MAX_CARDS} cards` });
 		else
 			for (const [i, card] of raw.cards.entries()) {
-				const checked = checkCard(card, `${field}.cards[${i}]`, refused);
+				const checked = checkCard(card, `${field}.cards[${i}]`, refused, drawsLink);
 				if (checked) cards.push(checked);
 			}
 		return refused.length > before ? undefined : { id, title, kind: "cards", cards };
@@ -223,9 +244,10 @@ function checkSection(raw: unknown, field: string, refused: PanelIssue[]): HostS
 /**
  * Check one host's panel input (`panel host set`) or saved entry (the panel and `doctor` reading `host-panel.json`).
  * `host` is the id the host gave with `--host`, or the saved entry's own; an input that names another host is refused.
- * Unknown top-level fields are dropped, so a newer host's extra field never breaks an older helper.
+ * Unknown top-level fields are dropped, so a newer host's extra field never breaks an older helper. `drawsLink`, when
+ * given, narrows which `localstudio:` links a card's action may open.
  */
-export function checkHostPanel(raw: unknown, host: string): PanelCheck {
+export function checkHostPanel(raw: unknown, host: string, drawsLink?: DrawsLink): PanelCheck {
 	const refused: PanelIssue[] = [];
 	const ignored: PanelIssue[] = [];
 	const entry: HostPanelEntry = { host, settings: { hide: [], order: [], rename: {} }, sections: [] };
@@ -246,7 +268,7 @@ export function checkHostPanel(raw: unknown, host: string): PanelCheck {
 			refused.push({ field: "sections", message: `must be a list of at most ${MAX_SECTIONS} sections` });
 		else
 			for (const [i, section] of raw.sections.entries()) {
-				const checked = checkSection(section, `sections[${i}]`, refused);
+				const checked = checkSection(section, `sections[${i}]`, refused, drawsLink);
 				if (!checked) continue;
 				if (entry.sections.some((s) => s.id === checked.id))
 					refused.push({ field: `sections[${i}].id`, message: `"${checked.id}" is used twice` });
