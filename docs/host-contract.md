@@ -112,7 +112,7 @@ Status: specified. The rules marked *(to build)* are not in the code yet; their 
         {"id": "app-threads", "title": "Threads", "kind": "frame", "url": "http://127.0.0.1:18100/panel/threads"},
         {"id": "app-help", "title": "Local Studio", "kind": "cards",
          "cards": [{"title": "Open the app", "body": "Your threads and models live there.",
-                    "actions": [{"label": "Open", "open": "localstudio://threads"}]}]}
+                    "actions": [{"label": "Open", "open": "localstudio://app/Local%20Studio"}]}]}
       ]
     }
     ```
