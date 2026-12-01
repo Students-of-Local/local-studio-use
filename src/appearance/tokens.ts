@@ -24,7 +24,11 @@ export function accentToSave(choice: ThemeChoice, dark: boolean, hex: string): s
  * only. test/fixtures/appearance-main.snapshot.json pins the result for every preset, accent and mode.
  */
 export function appearanceVariables(choice: ThemeChoice, dark: boolean): Record<string, string> {
-	const p: Palette = resolveTheme(choice)[dark ? "dark" : "light"];
+	return paletteVariables(resolveTheme(choice)[dark ? "dark" : "light"]);
+}
+
+/** The same properties from one palette: a preset's, or a host's once host-theme.ts has checked it. */
+export function paletteVariables(p: Palette): Record<string, string> {
 	const secondary = p.soft ?? mix(p.panel, p.text, 0.05);
 	const hover = p.hover ?? mix(p.panel, p.text, 0.1);
 	const controlOn = accentInk(p.accent, [p.bg, p.panel], p.text, 3);

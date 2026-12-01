@@ -85,12 +85,15 @@ export const VALUE_HINTS: Record<string, string> = {
 	"--add": "<scope>",
 	"--remove": "<scope>",
 	"--release": "<folder>",
+	"--host": "<id>",
+	"--label": "TEXT",
+	"--file": "<path>",
 };
 
 export const VALUE_FLAGS = new Set(Object.keys(VALUE_HINTS));
 
 /** Value options whose value is a path: completions offer file names after them. */
-const PATH_VALUES = new Set(["--out", "--release", "--new-passcode-file"]);
+const PATH_VALUES = new Set(["--out", "--release", "--new-passcode-file", "--file"]);
 
 export const COMMANDS: CommandSpec[] = [
 	{ name: "setup", selfParsed: true, what: "Build, register, load, connect and add to your agents; --agents runs only the agent step", group: "Get started", flags: SETUP_FLAGS },
@@ -218,6 +221,13 @@ export const COMMANDS: CommandSpec[] = [
 			{ name: "set", args: "<preset>", what: "Use a preset: standard, slate, forest, rose or midnight", flags: ["--json"], max: 1 },
 			{ name: "accent", args: "<#rrggbb>", what: "A custom accent color for buttons", flags: ["--json"], max: 1 },
 			{ name: "reset", what: "Back to the default theme", flags: ["--json"] },
+			{
+				name: "host",
+				args: "[set|clear]",
+				what: "A host app's theme for the side panel: set (--host <id> --label <text>, the theme from --file or --stdin) or clear its own; alone, the saved ones and which applies",
+				flags: ["--host", "--label", "--file", "--stdin", "--json"],
+				max: 1,
+			},
 		],
 	},
 	{
