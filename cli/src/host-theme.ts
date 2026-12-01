@@ -4,7 +4,7 @@
  * time it was set; the newest applies. The checks and repairs are src/appearance/host-theme.ts, which the panel shares.
  */
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import {
 	checkHostTheme,
@@ -15,6 +15,7 @@ import {
 	newestHostTheme,
 	parseHostThemeFile,
 } from "../../src/appearance/host-theme.ts";
+import type { HostThemeMessage } from "../../src/bridge/protocol.ts";
 import type { Check } from "./doctor.ts";
 import { configDir, withFileLock, writeJsonPrivate } from "./files.ts";
 import { COMMAND_NAME } from "./self.ts";
@@ -78,6 +79,46 @@ export function hostThemeCheck(): Check | undefined {
 		};
 	const active = newestHostTheme(entries);
 	return active ? { id: "host-theme", status: "ok", label: `Panel follows ${active.label}'s theme (${active.host})` } : undefined;
+}
+
+/** What the native host tells the extension: the host theme that applies, or null (rule 10). */
+export function hostThemeMessage(): HostThemeMessage {
+	return { type: "host-theme", theme: newestHostTheme(loadHostThemes().entries) ?? null };
+}
+
+/**
+ * Watch host-theme.json and send the extension the theme that applies each time it changes, so an open panel follows
+ * within a second (rule 10). The folder is watched, not the file: `set` replaces the file by rename. Returns a stop.
+ */
+export function watchHostTheme(send: (message: HostThemeMessage) => void, settleMs = 50): () => void {
+	let last = JSON.stringify(hostThemeMessage());
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const check = () => {
+		const message = hostThemeMessage();
+		const key = JSON.stringify(message);
+		if (key === last) return;
+		last = key;
+		send(message);
+	};
+	let watcher: FSWatcher;
+	try {
+		mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+		watcher = watch(configDir(), (_event, name) => {
+			if (name && name !== "host-theme.json") return;
+			clearTimeout(timer);
+			timer = setTimeout(check, settleMs);
+		});
+	} catch {
+		// No folder to watch: the panel keeps the theme it was sent at connect, and the bridge works as before.
+		return () => {};
+	}
+	// A folder that goes away ends the watch; the next connect starts another.
+	watcher.on("error", () => watcher.close());
+	watcher.unref();
+	return () => {
+		clearTimeout(timer);
+		watcher.close();
+	};
 }
 
 /** The `theme host --json` shape (contract 1): the host whose theme applies, every saved entry, and a problem if any. */

@@ -7,6 +7,7 @@
  * backoff and on a 30 s alarm, which also keeps the worker alive.
  */
 
+import { checkedHostTheme, HOST_THEME_KEY } from "../appearance/host-theme.js";
 import { cancelQuestion, cancelQuestionsFor, handleBridgeAsk, startAskBridge } from "../ask/bridge-worker.js";
 import {
 	armDialog,
@@ -976,6 +977,14 @@ function onHostMessage(message: HostToExt): void {
 		case "sites_saved":
 			void onHostSites(message).catch((err) => console.warn("[Bridge] saved sites:", err));
 			return;
+		case "host-theme": {
+			// Checked again before the side panel sees it; the panel follows changes to this key (src/appearance/apply.ts).
+			const theme = checkedHostTheme(message.theme);
+			void (theme
+				? chrome.storage.local.set({ [HOST_THEME_KEY]: theme })
+				: chrome.storage.local.remove(HOST_THEME_KEY));
+			return;
+		}
 		case "update_status":
 			// The side panel and Settings > Updates read this; the update worker acts on it (auto updates).
 			void chrome.storage.local.set({ [UPDATE_STATUS_KEY]: message });

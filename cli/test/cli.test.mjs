@@ -59,8 +59,8 @@ test("contract tells a host the contract version, this version and the capabilit
 	assert.deepEqual(Object.keys(json), ["contract", "version", "capabilities"]);
 	assert.equal(json.contract, 1);
 	assert.equal(json.version, manifestVersion);
-	assert.deepEqual(json.capabilities, ["mcp", "computer", "remote"]);
-	assert.equal(run("contract").out.trim(), `Host contract 1, version ${manifestVersion}: mcp, computer, remote`);
+	assert.deepEqual(json.capabilities, ["mcp", "computer", "remote", "host-theme"]);
+	assert.equal(run("contract").out.trim(), `Host contract 1, version ${manifestVersion}: mcp, computer, remote, host-theme`);
 });
 
 test("help lists every command the CLI dispatches, grouped, with the exit codes", () => {

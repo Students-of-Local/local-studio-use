@@ -12,9 +12,9 @@ export const CONTRACT = 1;
 
 /**
  * What this build can do for a host, in the order the contract lists them. A capability is added in the same change
- * that ships it: `host-theme` and `host-panel` join when those land.
+ * that ships it: `host-theme` joined with the panel following host-theme.json, and `host-panel` joins when it lands.
  */
-export const CAPABILITIES = ["mcp", "computer", "remote"] as const;
+export const CAPABILITIES = ["mcp", "computer", "remote", "host-theme"] as const;
 
 export interface ContractInfo {
 	contract: number;
