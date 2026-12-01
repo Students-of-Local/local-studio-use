@@ -1516,21 +1516,17 @@ function moreMenuItems(): HeaderMenuItem[] {
 		{ label: "Copy chat as Markdown", icon: Copy, run: () => void copyCurrentChat() },
 		{ label: "Change this site", icon: Paintbrush, run: openSites },
 		{ label: "Record a skill on this page", icon: CircleDot, run: () => void toggleRecording() },
-		...(hostPanel?.menu(renderApp) ?? []),
+		...(hostUi?.menu() ?? []),
 		{ label: "Skills", icon: BookOpen, separator: true, run: () => void openApiKeysDialog({ tab: "Skills" }) },
 		{ label: "Settings", icon: Settings, run: () => void openApiKeysDialog() },
 	];
 }
 
-/** A host app's own sections and Settings layout (src/host-panel), loaded once the panel has drawn. */
-let hostPanel: typeof HostPanel | undefined;
-const startHostPanel = () =>
-	import("./host-panel/panel.js")
-		.then((m) => {
-			hostPanel = m;
-			return m.start(renderApp, { parseLink, request });
-		})
-		.catch(() => {});
+/**
+ * A host app's own sections and Settings layout (src/host-panel), loaded once the panel has drawn (watchPanel). An open
+ * section draws in place of the chat, like Runs; src/app.css hides the chat after it.
+ */
+let hostUi: typeof HostPanel | undefined;
 
 /** The Runs view (src/runs/panel.ts) shows in place of the chat. */
 let showRuns = false;
@@ -1540,8 +1536,7 @@ function toggleRuns(): void {
 }
 
 const renderApp = () => {
-	const hostView = hostPanel?.view(renderApp);
-	if (chatPanel) chatPanel.style.display = showRuns || hostView ? "none" : "";
+	if (chatPanel) chatPanel.style.display = showRuns ? "none" : "";
 	const appHtml = html`
 		<div class="w-full h-full flex flex-col bg-background text-foreground overflow-hidden">
 			<!-- Header: brand or chat title, then what is used every chat; the rest is under More. -->
@@ -1579,7 +1574,7 @@ const renderApp = () => {
 			${bridgeQuestions()}
 			${planBadge(agent?.state.model?.provider)}
 
-			${hostView ?? (showRuns ? runsView(toggleRuns, renderApp) : "")}
+			${hostUi?.view() ?? (showRuns ? runsView(toggleRuns, renderApp) : "")}
 			<!-- Chat Panel: stays mounted under the Runs view, so a run in it goes on. -->
 			${chatPanel}
 		</div>
@@ -1875,13 +1870,7 @@ async function initApp() {
 
 			renderApp();
 			void watchModeNotice(renderApp).catch(() => {});
-			void watchAgentAsks(renderApp).catch(() => {});
-			void watchBridgeQuestions(renderApp).catch(() => {});
-			void watchHandbacks(renderApp).catch(() => {});
-			startLinkButtons();
-			void watchSiteChanges(renderApp).catch(() => {});
-			void watchRuns(renderApp).catch(() => {});
-			void startHostPanel();
+			watchPanel();
 			return;
 		} else {
 			// Session doesn't exist, redirect to new session
@@ -1907,6 +1896,14 @@ async function initApp() {
 	performance.mark("panel:rendered");
 	void watchUpdateStatus(renderApp).catch(() => {});
 	void watchModeNotice(renderApp).catch(() => {});
+	watchPanel();
+}
+
+/**
+ * What both ways of opening the panel (a saved chat, a new one) watch once it has drawn, after the mode notice. One
+ * function, because the panel's open size has a budget (test/panel-size.test.mjs).
+ */
+function watchPanel(): void {
 	void watchAgentAsks(renderApp).catch(() => {});
 	// External agents' questions (ask_user over the bridge) show above the chat.
 	void watchBridgeQuestions(renderApp).catch(() => {});
@@ -1914,7 +1911,12 @@ async function initApp() {
 	startLinkButtons();
 	void watchSiteChanges(renderApp).catch(() => {});
 	void watchRuns(renderApp).catch(() => {});
-	void startHostPanel();
+	void import("./host-panel/panel.js")
+		.then((m) => {
+			hostUi = m;
+			return m.start(renderApp, { parseLink, request });
+		})
+		.catch(() => {});
 }
 
 // The dev server's hot reload. In a real install this would try localhost every 2 seconds, forever.

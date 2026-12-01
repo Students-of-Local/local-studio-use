@@ -7,7 +7,7 @@
 
 import { icon } from "@mariozechner/mini-lit";
 import { html, nothing, type TemplateResult } from "lit";
-import { ArrowLeft, PanelsTopLeft } from "lucide";
+import type { IconNode } from "lucide";
 import type { HeaderMenuItem } from "../components/HeaderMenu.js";
 import type { request } from "../connect/client.js";
 import type { Link } from "../links/parse.js";
@@ -34,13 +34,32 @@ export interface PanelParts {
 	request: typeof request;
 }
 
+/**
+ * lucide's ArrowLeft and PanelsTopLeft (v0.544), copied: importing lucide from here splits the panel's opening chunk
+ * of lit and icons in two, which costs about 340 bytes at open (test/panel-size.test.mjs).
+ */
+const ArrowLeft: IconNode = [
+	["path", { d: "m12 19-7-7 7-7" }],
+	["path", { d: "M19 12H5" }],
+];
+const PanelsTopLeft: IconNode = [
+	["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
+	["path", { d: "M3 9h18" }],
+	["path", { d: "M9 21V9" }],
+];
+
 let entries: HostPanelEntry[] = [];
 let parts: PanelParts | undefined;
+let redraw = () => {};
 let shown: { host: string; label: string; section: HostSection } | undefined;
 
-/** Read host-panel.json through the helper. No helper, or one from before host panels: no host sections. */
+/**
+ * Read host-panel.json through the helper. No helper, or one from before host panels: no host sections. `rerender`
+ * redraws the panel, here and when a host section opens or closes.
+ */
 export async function start(rerender: () => void, from: PanelParts): Promise<void> {
 	parts = from;
+	redraw = rerender;
 	followTheme();
 	try {
 		// host-panel.json as the helper read it, `{hosts: [...]}`, checked again here.
@@ -48,23 +67,23 @@ export async function start(rerender: () => void, from: PanelParts): Promise<voi
 	} catch {
 		entries = [];
 	}
-	rerender();
+	redraw();
 }
 
 /** The Settings layout the newest host set, for src/dialogs/settings-sections.ts. */
 export const hostSettingsLayout = (): HostSettingsLayout | undefined => activeLayout(entries);
 
 /** The menu rows: each host's sections under its label. */
-export function menu(rerender: () => void): HeaderMenuItem[] {
+export function menu(): HeaderMenuItem[] {
 	return hostMenu(entries).flatMap(({ host, label, sections }) =>
 		sections.map(
 			(section, i): HeaderMenuItem => ({
 				label: section.title,
 				icon: PanelsTopLeft,
-				...(i === 0 ? { separator: label } : {}),
+				...(i === 0 ? { separator: true, heading: html`<div class="tk-menu-heading">${label}</div>` } : {}),
 				run: () => {
 					shown = { host, label, section };
-					rerender();
+					redraw();
 				},
 			}),
 		),
@@ -134,15 +153,18 @@ function body(section: HostSection): TemplateResult {
 	</div>`;
 }
 
-/** The open host section, drawn in place of the chat; undefined when none is open. */
-export function view(rerender: () => void): TemplateResult | undefined {
+/**
+ * The open host section, drawn in place of the chat; undefined when none is open. The chat stays mounted after it and
+ * src/app.css hides it (`[data-host-section] ~ pi-chat-panel`), which costs the panel's first file nothing.
+ */
+export function view(): TemplateResult | undefined {
 	if (!shown) return undefined;
 	const { label, section } = shown;
 	const close = () => {
 		shown = undefined;
-		rerender();
+		redraw();
 	};
-	return html`<section class="flex-1 min-h-0 flex flex-col" aria-label=${`${label}: ${section.title}`} data-testid="host-section">
+	return html`<section class="flex-1 min-h-0 flex flex-col" aria-label=${`${label}: ${section.title}`} data-testid="host-section" data-host-section>
 		<div class="flex items-center gap-1 px-2 h-10 border-b border-border shrink-0">
 			<button type="button" class="tk-icon-btn" aria-label="Back to chat" data-tip="Back to chat" @click=${close}>
 				${icon(ArrowLeft, "sm")}
