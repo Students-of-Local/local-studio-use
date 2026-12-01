@@ -19,6 +19,8 @@
   ready-made changes (YouTube, X, Reddit), Hide something, and every saved change with its own switch. Decision D73.
 - Site changes are kept outside the browser, so a new profile starts with them. The helper writes `~/.local-studio/browser/sites.json`;
   `local-studio-browser sites` lists, turns off and removes them, and Settings > Sites exports and imports them. Scripts always arrive off.
+- A host app no longer undoes your rollback. After `update --rollback`, `contract --json` carries `rolledBackFrom`, the version
+  you left, from `rolled-back.json` in the install folder; the next install of a newer version removes it (docs/host-contract.md, rule 5).
 
 ### Changed
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.

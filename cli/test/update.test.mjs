@@ -360,15 +360,24 @@ test("case 9: a tag on the second page of refs is found", async () => {
 	}
 });
 
-test("rollback swaps back, and again", async () => {
+test("rollback swaps back, and again; contract --json says rolledBackFrom only in between (host contract case 17)", async () => {
+	const contract = async () => JSON.parse((await run(appCli(), "contract", "--json")).out);
+	const record = join(localStudioHome, "rolled-back.json");
+	assert.equal("rolledBackFrom" in (await contract()), false);
 	const r = await run(appCli(), "update", "--rollback");
 	assert.equal(r.code, 0, r.out);
 	assert.match(r.out, /Rolled back 9\.1\.2 → 9\.1\.1/);
 	assert.equal(appVersion(), "9.1.1");
 	assert.equal(appVersion("previous"), "9.1.2");
+	const written = JSON.parse(readFileSync(record, "utf8"));
+	assert.equal(written.from, "9.1.2");
+	assert.equal(written.to, "9.1.1");
+	assert.equal((await contract()).rolledBackFrom, "9.1.2");
 	const back = await run(appCli(), "update", "--rollback");
 	assert.equal(back.code, 0, back.out);
 	assert.equal(appVersion(), "9.1.2");
+	assert.equal(existsSync(record), false);
+	assert.equal("rolledBackFrom" in (await contract()), false);
 });
 
 test("nightly channel sees prereleases; stable does not", async () => {

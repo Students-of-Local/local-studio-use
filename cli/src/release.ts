@@ -31,7 +31,7 @@ import { COMMAND_NAME } from "./self.ts";
 import { processProgram, servicePlatform, serviceRunner } from "./service.ts";
 import { restartCommand, serviceName, staleLines, staleServices, versionName } from "./service-version.ts";
 import { c, sym } from "./ui.ts";
-import { isNewer } from "./update.ts";
+import { isNewer, noteInstalled } from "./update.ts";
 
 /** A release refused: a missing or wrong checksum, a failed attestation, or no archive for this computer. */
 export class ReleaseRefused extends Error {}
@@ -525,6 +525,7 @@ export async function installFromRelease(dir: string, options: { dryRun?: boolea
 	const before = real(root);
 	try {
 		switchPointer(target, base);
+		noteInstalled(check.version);
 		extension = refreshExtension(target, base);
 	} catch (err) {
 		console.log(`${sym.fail} ${(err as Error).message}`);
