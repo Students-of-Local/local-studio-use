@@ -5,7 +5,18 @@
  * code, URLs or selectors, so any field this file doesn't name is refused.
  */
 
-import { accentInk, contrast, isAccent, mix, type Palette, textOn } from "./palettes.js";
+import {
+	accentInk,
+	contrast,
+	DEFAULT_PRESET,
+	isAccent,
+	mix,
+	type Palette,
+	type Preset,
+	resolveTheme,
+	type ThemeChoice,
+	textOn,
+} from "./palettes.js";
 import { paletteVariables, SHAPE_PAIRS, TEXT_PAIRS } from "./tokens.js";
 
 export type HostMode = "system" | "light" | "dark";
@@ -195,4 +206,45 @@ export function newestHostTheme(entries: readonly HostThemeEntry[]): HostThemeEn
 	let newest: HostThemeEntry | undefined;
 	for (const entry of entries) if (!newest || Date.parse(entry.setAt) >= Date.parse(newest.setAt)) newest = entry;
 	return newest;
+}
+
+/** Where the extension keeps the host theme the native host last sent (`{"type": "host-theme"}`, rule 10). */
+export const HOST_THEME_KEY = "local-studio.host-theme";
+
+/**
+ * The theme the native host sent, checked again as `set` checks it, for the extension to store; undefined for anything
+ * that isn't one (rule 13). The panel reads only what passed this, so it loads none of the checks.
+ */
+export function checkedHostTheme(raw: unknown): HostThemeEntry | undefined {
+	const { setAt, ...rest } = (raw ?? {}) as Record<string, unknown>;
+	try {
+		const { theme } = checkHostTheme(rest, { host: rest.host, label: rest.label });
+		return typeof setAt === "string" ? { ...theme, setAt } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** What the panel draws and why. `host` is the host theme when there is one: drawn, or offered in Appearance after a pick. */
+export type DrawnTheme =
+	| { from: "person" | "default"; palettes: Preset; host?: HostTheme }
+	| { from: "host"; palettes: Preset; host: HostTheme };
+
+/**
+ * Rule 9, first match wins: the person's own pick in Appearance, then the host theme, then the default (the pages' theme
+ * the panel started from, else the default preset).
+ */
+export function drawnTheme(
+	pick: ThemeChoice | undefined,
+	host: HostTheme | undefined,
+	fallback?: ThemeChoice,
+): DrawnTheme {
+	// A stored value without palettes is no host theme: the panel always draws (rule 13).
+	if (pick || !host?.dark)
+		return {
+			from: pick ? "person" : "default",
+			palettes: resolveTheme(pick ?? fallback ?? { preset: DEFAULT_PRESET }),
+			host,
+		};
+	return { from: "host", palettes: host, host };
 }

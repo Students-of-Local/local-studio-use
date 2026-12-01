@@ -8,9 +8,20 @@ import { MODE_MIRROR_KEY } from "../browser/veil-shared.js";
 
 export type Mode = "light" | "dark" | "system";
 
+/** The mode when the person never chose one: dark, or the mode of the host theme the panel follows. */
+let fallback: Mode = "dark";
+
 export function currentMode(): Mode {
 	const saved = localStorage.getItem("theme");
-	return saved === "light" || saved === "system" ? saved : "dark";
+	return saved === "light" || saved === "system" || saved === "dark" ? saved : fallback;
+}
+
+/** Follow a host theme's mode (docs/host-contract.md, rule 7) until the person picks Light, Dark or Match system. */
+export function setFallbackMode(mode: Mode): void {
+	if (mode === fallback) return;
+	fallback = mode;
+	showMode();
+	mirrorMode();
 }
 
 const systemDark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;

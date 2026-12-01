@@ -254,3 +254,38 @@ test("case 8: the app sets a theme, then the plugin; the app clears its own, and
 	assert.ok(!existsSync(m.file("host-theme.json")));
 	assert.deepEqual(m.json(["theme", "host", "clear", "--host", "localstudio", "--json"]), { cleared: false, active: null });
 });
+
+test("case 7: the native host's watch sends the extension the new host theme within a second of a set, and null after the clear", async () => {
+	const m = machine(root, "host-watch");
+	const saved = process.env.LOCAL_STUDIO_BROWSER_DIR;
+	process.env.LOCAL_STUDIO_BROWSER_DIR = m.config;
+	const { watchHostTheme, hostThemeMessage } = await loadTs('export { watchHostTheme, hostThemeMessage } from "@src/host-theme.ts";');
+	const sent = [];
+	let wake;
+	const stop = watchHostTheme((message) => {
+		sent.push(message);
+		wake?.();
+	});
+	const next = async (count) => {
+		const started = Date.now();
+		while (sent.length < count && Date.now() - started < 1000) await new Promise((resolve) => { wake = resolve; setTimeout(resolve, 50); });
+		return Date.now() - started;
+	};
+	try {
+		assert.deepEqual(hostThemeMessage(), { type: "host-theme", theme: null }, "what the extension gets at connect with no host theme");
+		assert.equal(hostSet(m, APP_THEME, "local-studio-app", "Local Studio").code, 0);
+		const setMs = await next(1);
+		assert.equal(sent.length, 1, `one message within a second of the set (waited ${setMs} ms)`);
+		assert.equal(sent[0].type, "host-theme");
+		assert.equal(sent[0].theme.host, "local-studio-app");
+		assert.deepEqual(sent[0].theme.dark, APP_THEME.dark);
+		assert.equal(m.run(["theme", "host", "clear", "--host", "local-studio-app"]).code, 0);
+		const clearMs = await next(2);
+		assert.equal(sent.length, 2, `one message within a second of the clear (waited ${clearMs} ms)`);
+		assert.deepEqual(sent[1], { type: "host-theme", theme: null });
+	} finally {
+		stop();
+		if (saved === undefined) delete process.env.LOCAL_STUDIO_BROWSER_DIR;
+		else process.env.LOCAL_STUDIO_BROWSER_DIR = saved;
+	}
+});

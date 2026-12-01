@@ -3,10 +3,17 @@ import { SettingsTab } from "@mariozechner/pi-web-ui";
 import { html, nothing, type TemplateResult } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { Check } from "lucide";
-import { currentAppearance, onAppearance, previewAppearance, setAppearance } from "../appearance/apply.js";
+import {
+	currentAppearance,
+	drawnAppearance,
+	onAppearance,
+	previewAppearance,
+	setAppearance,
+} from "../appearance/apply.js";
+import { hostNote } from "../appearance/host-note.js";
 import { currentMode, type Mode, setMode } from "../appearance/mode.js";
 import { PRESETS, textOn } from "../appearance/palettes.js";
-import { accentToSave, effectiveAccent } from "../appearance/tokens.js";
+import { APPEARANCE_KEY, accentToSave, effectiveAccent } from "../appearance/tokens.js";
 import { group } from "../components/settings-form.js";
 import { connectSetTheme } from "../connect/client.js";
 
@@ -108,7 +115,7 @@ export class AppearanceTab extends SettingsTab {
 		const choice = currentAppearance();
 		const dark = this.isDark();
 		const palette = PRESETS[name][dark ? "dark" : "light"];
-		const selected = choice.preset === name;
+		const selected = drawnAppearance().from !== "host" && choice.preset === name;
 		return html`
 			<button
 				type="button"
@@ -123,6 +130,39 @@ export class AppearanceTab extends SettingsTab {
 				</span>
 				<span class="tk-row-name">${PRESET_LABELS[name] ?? name}</span>
 				${selected ? html`<span class="tk-row-check" aria-hidden="true">${icon(Check, "sm")}</span>` : nothing}
+			</button>
+		`;
+	}
+
+	/** Drop the person's pick so the host theme applies again. */
+	private async followHost(): Promise<void> {
+		previewAppearance(undefined);
+		await chrome.storage.local.remove(APPEARANCE_KEY);
+	}
+
+	/** The host app's theme (docs/host-contract.md, rule 9): "Following Local Studio", or the way back to it after a pick. */
+	private hostRow(): TemplateResult | typeof nothing {
+		const drawn = drawnAppearance();
+		const note = hostNote(drawn);
+		if (!note || !drawn.host) return nothing;
+		const palette = drawn.host[this.isDark() ? "dark" : "light"];
+		const following = "following" in note;
+		return html`
+			<button
+				type="button"
+				aria-pressed=${following ? "true" : "false"}
+				data-host-theme=${drawn.host.host}
+				class="tk-row tk-row-link"
+				@click=${() => {
+					if (!following) void this.followHost();
+				}}
+			>
+				<span class="flex h-5 w-8 shrink-0 overflow-hidden rounded border border-border" aria-hidden="true">
+					<span class="w-1/2" style="background:${palette.bg}"></span>
+					<span class="w-1/2" style="background:${palette.accent}"></span>
+				</span>
+				<span class="tk-row-name">${following ? note.following : note.offer}</span>
+				${following ? html`<span class="tk-row-check" aria-hidden="true">${icon(Check, "sm")}</span>` : nothing}
 			</button>
 		`;
 	}
@@ -157,16 +197,17 @@ export class AppearanceTab extends SettingsTab {
 
 	render(): TemplateResult {
 		const choice = currentAppearance();
-		const inUse = effectiveAccent(choice, this.isDark());
+		const drawn = drawnAppearance();
+		const inUse =
+			drawn.from === "host"
+				? drawn.palettes[this.isDark() ? "dark" : "light"].accent
+				: effectiveAccent(choice, this.isDark());
 		const shown = this.draft ?? inUse;
 		const hex = HEX.test(normalizeHex(shown)) ? normalizeHex(shown) : inUse;
 		return html`
 			<div class="flex flex-col gap-5">
 				${this.renderMode()}
-				${group(
-					"Colors",
-					Object.keys(PRESETS).map((name) => this.swatch(name)),
-				)}
+				${group("Colors", [this.hostRow(), ...Object.keys(PRESETS).map((name) => this.swatch(name))])}
 				${group(
 					"Accent",
 					html`<div class="tk-row">

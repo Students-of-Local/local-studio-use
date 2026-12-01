@@ -282,7 +282,9 @@ test("Local Studio opens dark until the person picks light or Match system", () 
 	assert.equal(run("system", false), false);
 	assert.equal(run("system", true), true);
 	const mode = readFileSync(new URL("../src/appearance/mode.ts", import.meta.url), "utf8");
-	assert.match(mode, /saved === "light" \|\| saved === "system" \? saved : "dark"/);
+	// Dark when nothing is saved, unless the panel follows a host theme's mode (setFallbackMode).
+	assert.match(mode, /let fallback: Mode = "dark";/);
+	assert.match(mode, /saved === "light" \|\| saved === "system" \|\| saved === "dark" \? saved : fallback/);
 	const veil = readFileSync(new URL("../src/browser/veil.ts", import.meta.url), "utf8");
 	assert.match(veil, /mirrored === "light" \? "light" : mirrored === "system" \? "auto" : "dark"/);
 });
