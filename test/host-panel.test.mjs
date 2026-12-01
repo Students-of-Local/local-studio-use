@@ -1,6 +1,7 @@
 // A host's own panel sections and Settings layout (docs/host-contract.md, rules 15 to 19, cases 9, 11, 19 and 20): the pure
 // layout and URL checks, and the panel drawing a frame sandboxed and sending it the theme on load and on change.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Window } from "happy-dom";
 import { appearanceVariables } from "../src/appearance/tokens.ts";
@@ -150,16 +151,23 @@ test("case 11: a loopback frame draws sandboxed and gets local-studio-theme on l
 	await panel.start(() => draws++, { parseLink, request });
 	assert.equal(draws, 1);
 
-	const items = panel.menu(() => {});
-	assert.deepEqual(items.map((i) => [i.label, i.separator]), [["Threads", "Local Studio"], ["Help", undefined]]);
-	assert.equal(panel.view(() => {}), undefined, "nothing open yet");
+	const items = panel.menu();
+	assert.deepEqual(items.map((i) => [i.label, i.separator, i.heading?.values]), [["Threads", true, ["Local Studio"]], ["Help", undefined, undefined]]);
+	assert.equal(panel.view(), undefined, "nothing open yet");
 	items[0].run();
 	const main = page.document.createElement("main");
 	page.document.body.append(main);
-	render(panel.view(() => {}), main);
+	render(panel.view(), main);
 	const frame = main.querySelector("iframe");
 	assert.equal(frame.getAttribute("sandbox"), "allow-scripts allow-forms", "scripts and forms only: no allow-same-origin");
 	assert.equal(frame.getAttribute("src"), "http://127.0.0.1:18100/x");
+	// The chat stays mounted after the section, as the panel draws it, and app.css hides it while the section is open.
+	const chat = page.document.createElement("pi-chat-panel");
+	main.append(chat);
+	assert.equal(main.querySelector("[data-host-section] ~ pi-chat-panel"), chat);
+	assert.match(readFileSync(new URL("../src/app.css", import.meta.url), "utf8"), /\[data-host-section\] ~ pi-chat-panel \{\s*display: none;/);
+	assert.match(readFileSync(new URL("../src/sidepanel.ts", import.meta.url), "utf8"), /\$\{hostUi\?\.view\(\) \?\? \(showRuns[^\n]*\n(?:\s*<!--[^\n]*\n)?\s*\$\{chatPanel\}/);
+	chat.remove();
 
 	const posted = [];
 	Object.defineProperty(frame, "contentWindow", { value: { postMessage: (message, target) => posted.push({ message, target }) } });
@@ -184,7 +192,7 @@ test("case 11: a loopback frame draws sandboxed and gets local-studio-theme on l
 
 	// Cards: text only, a loopback action as a button, a settings link through the panel's own link button, no Shortcut.
 	items[1].run();
-	render(panel.view(() => {}), main);
+	render(panel.view(), main);
 	assert.equal(main.querySelector("iframe"), null);
 	assert.equal(main.querySelector("h3").textContent, "Open the app");
 	assert.equal(main.querySelector("p").textContent, "Line one.\nLine two.");
