@@ -46,6 +46,7 @@ import { type HostRunAction, refuseHostAction, runHostAction } from "./update-ru
 import { RELEASES_URL, SOURCE_URL } from "../../src/release-source.ts";
 import { BUILD } from "../../src/update/build.ts";
 import { argsProblem, completionScript, EXIT_CODES, helpRows, REMOTE_GUIDE, VALUE_FLAGS, VISIBLE_COMMANDS } from "./commands.ts";
+import { contractInfo, contractLine } from "./contract.ts";
 import { VERSION } from "./version.ts";
 import { parseVmArgs, runVm, VM_USAGE } from "./vm.ts";
 import { installLocalStudio, LocalStudioError, localStudioCommand } from "./local-studio.ts";
@@ -1078,6 +1079,9 @@ async function main(): Promise<void> {
 			process.stdout.write(script);
 			return;
 		}
+		case "contract":
+			console.log(flag("--json") ? JSON.stringify(contractInfo()) : contractLine());
+			return;
 		case "--version":
 		case "-v":
 		case "version":
