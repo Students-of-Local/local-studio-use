@@ -8,12 +8,13 @@ import { fileURLToPath } from "node:url";
 import { checkConnectRequest } from "../src/connect/check.ts";
 import { connectorUrl, countdown, lastSeen, linkCommand } from "../src/connect/format.ts";
 import { CONNECT_METHODS, GESTURE_METHODS } from "../src/connect/types.ts";
+import { settingsLayout } from "../src/host-panel/model.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (f) => readFileSync(join(repo, f), "utf8");
 
 test("the relay passes only known methods with object params, and names the id of a refused one", () => {
-	assert.deepEqual([...CONNECT_METHODS], ["status", "approvalCode", "deviceCode", "setBusy", "joinHub", "setupTunnel", "setTheme", "remoteState", "remoteSetup", "remoteFunnel", "remoteTest", "remoteFixPlan", "remoteFix"]);
+	assert.deepEqual([...CONNECT_METHODS], ["status", "approvalCode", "deviceCode", "setBusy", "joinHub", "setupTunnel", "setTheme", "remoteState", "remoteSetup", "remoteFunnel", "remoteTest", "remoteFixPlan", "remoteFix", "hostPanel"]);
 	assert.deepEqual(checkConnectRequest({ id: 1, method: "status" }), { ok: true, request: { id: 1, method: "status" } });
 	assert.deepEqual(checkConnectRequest({ id: 2, method: "setBusy", params: { busy: true } }).request.params, { busy: true });
 	for (const bad of [{ id: 3, method: "link.off" }, { id: 3, method: "__proto__" }, { id: 3, method: 5 }, { id: 3, method: "status", params: [] }, { id: 3, method: "status", params: "x" }, { id: 3, method: "status", params: null }]) {
@@ -43,12 +44,11 @@ test("countdown and last-seen read as a person would say them", () => {
 });
 
 test("Settings is ten sections in three groups, and each entry point opens one that exists", () => {
+	// Each section by its id; settingsLayout (src/host-panel/model.ts) groups them, as a host app may lay them out.
 	const source = read("src/dialogs/settings-sections.ts");
-	const groups = source
-		.slice(source.indexOf("SettingsPage.open("))
-		.split(/\n\t\t\t\[\n/)
-		.slice(1)
-		.map((group) => [...group.matchAll(/\bname: "([^"]+)"/g)].map((m) => m[1]));
+	const byId = Object.fromEntries([...source.matchAll(/\n\t\t(\w+): \{\s*name: "([^"]+)"/g)].map((m) => [m[1], m[2]]));
+	assert.match(source, /SettingsPage\.open\(\s*settingsLayout\(hostSettingsLayout\(\)\)/);
+	const groups = settingsLayout().map((group) => group.map(({ id }) => byId[id]));
 	assert.deepEqual(groups, [
 		["Providers", "Agents", "Connections"],
 		["Skills", "Sites", "Dictation"],
