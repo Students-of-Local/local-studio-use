@@ -134,10 +134,13 @@ import { bridgeQuestions, watchBridgeQuestions } from "./ask/bridge-panel.js";
 import { agentAsks, watchAgentAsks } from "./components/AgentAsks.js";
 import { modeNotice, watchModeNotice } from "./components/ModeNotice.js";
 import { updateNotice, watchUpdateStatus } from "./components/UpdateNotice.js";
+import { request } from "./connect/client.js";
 import { handbackCards, watchHandbacks } from "./handback/panel.js";
 import { takeHandoff, watchChangeSite, watchHandoff } from "./handoff/panel.js";
+import type * as HostPanel from "./host-panel/panel.js";
 import { blockOtherLinks } from "./links/LinkButton.js";
 import { offerCards, watchLinks } from "./links/panel.js";
+import { parseLink } from "./links/parse.js";
 import { RUNS_MESSAGE } from "./runs/log.js";
 import { runsView, runsWaiting, watchRuns } from "./runs/panel.js";
 import { siteChangeCards, watchSiteChanges } from "./site-edits/panel.js";
@@ -1513,10 +1516,21 @@ function moreMenuItems(): HeaderMenuItem[] {
 		{ label: "Copy chat as Markdown", icon: Copy, run: () => void copyCurrentChat() },
 		{ label: "Change this site", icon: Paintbrush, run: openSites },
 		{ label: "Record a skill on this page", icon: CircleDot, run: () => void toggleRecording() },
+		...(hostPanel?.menu(renderApp) ?? []),
 		{ label: "Skills", icon: BookOpen, separator: true, run: () => void openApiKeysDialog({ tab: "Skills" }) },
 		{ label: "Settings", icon: Settings, run: () => void openApiKeysDialog() },
 	];
 }
+
+/** A host app's own sections and Settings layout (src/host-panel), loaded once the panel has drawn. */
+let hostPanel: typeof HostPanel | undefined;
+const startHostPanel = () =>
+	import("./host-panel/panel.js")
+		.then((m) => {
+			hostPanel = m;
+			return m.start(renderApp, { parseLink, request });
+		})
+		.catch(() => {});
 
 /** The Runs view (src/runs/panel.ts) shows in place of the chat. */
 let showRuns = false;
@@ -1526,7 +1540,8 @@ function toggleRuns(): void {
 }
 
 const renderApp = () => {
-	if (chatPanel) chatPanel.style.display = showRuns ? "none" : "";
+	const hostView = hostPanel?.view(renderApp);
+	if (chatPanel) chatPanel.style.display = showRuns || hostView ? "none" : "";
 	const appHtml = html`
 		<div class="w-full h-full flex flex-col bg-background text-foreground overflow-hidden">
 			<!-- Header: brand or chat title, then what is used every chat; the rest is under More. -->
@@ -1564,7 +1579,7 @@ const renderApp = () => {
 			${bridgeQuestions()}
 			${planBadge(agent?.state.model?.provider)}
 
-			${showRuns ? runsView(toggleRuns, renderApp) : ""}
+			${hostView ?? (showRuns ? runsView(toggleRuns, renderApp) : "")}
 			<!-- Chat Panel: stays mounted under the Runs view, so a run in it goes on. -->
 			${chatPanel}
 		</div>
@@ -1866,6 +1881,7 @@ async function initApp() {
 			startLinkButtons();
 			void watchSiteChanges(renderApp).catch(() => {});
 			void watchRuns(renderApp).catch(() => {});
+			void startHostPanel();
 			return;
 		} else {
 			// Session doesn't exist, redirect to new session
@@ -1898,6 +1914,7 @@ async function initApp() {
 	startLinkButtons();
 	void watchSiteChanges(renderApp).catch(() => {});
 	void watchRuns(renderApp).catch(() => {});
+	void startHostPanel();
 }
 
 // The dev server's hot reload. In a real install this would try localhost every 2 seconds, forever.

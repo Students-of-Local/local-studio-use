@@ -98,7 +98,12 @@ function mintGesture(method: string): Gesture | undefined {
 	return { token: crypto.randomUUID(), at: Date.now() };
 }
 
-function request<T>(method: string, params?: Record<string, unknown>, onProgress?: Waiter["onProgress"]): Promise<T> {
+/** One call to the helper through the background relay; src/host-panel makes its read-only `hostPanel` call with it. */
+export function request<T>(
+	method: string,
+	params?: Record<string, unknown>,
+	onProgress?: Waiter["onProgress"],
+): Promise<T> {
 	const id = ++seq;
 	const limit =
 		method === "joinHub" ? JOIN_TIMEOUT_MS : method === "setupTunnel" ? SETUP_TIMEOUT_MS : REQUEST_TIMEOUT_MS;

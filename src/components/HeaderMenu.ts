@@ -8,8 +8,8 @@ export interface HeaderMenuItem {
 	icon?: IconNode;
 	/** Shown as a menuitemradio with a check when true or false. */
 	checked?: boolean;
-	/** Starts a new group with a divider above it. */
-	separator?: boolean;
+	/** Starts a new group with a divider above it, and under this name when it is one (a host app's). */
+	separator?: boolean | string;
 	run: () => void;
 }
 
@@ -101,6 +101,7 @@ export class HeaderMenu extends LitElement {
 		const radio = item.checked !== undefined;
 		return html`
 			${item.separator ? html`<div role="separator" class="my-1 h-px bg-border"></div>` : nothing}
+			${typeof item.separator === "string" ? html`<div class="tk-menu-heading">${item.separator}</div>` : nothing}
 			<button
 				type="button"
 				role=${radio ? "menuitemradio" : "menuitem"}

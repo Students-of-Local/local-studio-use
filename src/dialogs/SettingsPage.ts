@@ -6,8 +6,10 @@ import { ChevronRight, type IconNode } from "lucide";
 import { PageBase } from "../components/PageBase.js";
 
 export interface SettingsSection {
-	/** The row's text and the section's title. */
+	/** The row's text and the section's title, and the key `showTab` opens it by. */
 	name: string;
+	/** A host app's name for it (`settings.rename`), drawn in place of `name`. */
+	title?: string;
 	icon: IconNode;
 	tab: SettingsTab;
 	/** A short state for the row ("Connected"). It draws when it is known; an empty one draws nothing. */
@@ -93,7 +95,8 @@ export class SettingsPage extends PageBase {
 	}
 
 	protected pageTitle(): string {
-		return this.active ?? i18n("Settings");
+		if (this.active === undefined) return i18n("Settings");
+		return this.sections().find((section) => section.name === this.active)?.title ?? this.active;
 	}
 
 	private renderRow(section: SettingsSection): TemplateResult {
@@ -109,7 +112,7 @@ export class SettingsPage extends PageBase {
 				}}
 			>
 				<span class="tk-row-icon" aria-hidden="true">${icon(section.icon, "sm")}</span>
-				<span class="tk-row-name">${section.name}</span>
+				<span class="tk-row-name">${section.title ?? section.name}</span>
 				${state ? html`<span class="tk-row-state">${state}</span>` : nothing}
 				<span class="tk-row-chevron" aria-hidden="true">${icon(ChevronRight, "sm")}</span>
 			</button>
@@ -129,7 +132,7 @@ export class SettingsPage extends PageBase {
 						.filter((section) => this.mounted.has(section.name))
 						.map(
 							(section) =>
-								html`<div data-panel=${section.name} role="region" aria-label=${section.name} ?hidden=${this.active !== section.name}>
+								html`<div data-panel=${section.name} role="region" aria-label=${section.title ?? section.name} ?hidden=${this.active !== section.name}>
 									${section.tab}
 								</div>`,
 						)}

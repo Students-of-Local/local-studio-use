@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- The Local Studio app can add its own sections to the side panel's More menu and arrange Settings. A host runs
+  `local-studio-browser panel host set`; a section is a page it serves on this computer, drawn in a sandboxed frame that gets the panel's
+  colors, or text cards with link buttons. Agents, Sites and Privacy always stay in Settings (`docs/host-contract.md`, rules 14 to 19; D77).
 - Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).
 - `read_console` captures cross-origin iframe logs and exceptions, respecting host and ancestor guard rules.
 - Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page with a clickable ref legend.

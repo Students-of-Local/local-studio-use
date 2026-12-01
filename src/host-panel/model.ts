@@ -278,3 +278,75 @@ export function checkHostPanel(raw: unknown, host: string, drawsLink?: DrawsLink
 	if (typeof raw.setAt === "string" && !Number.isNaN(Date.parse(raw.setAt))) entry.setAt = raw.setAt;
 	return { entry, refused, ignored };
 }
+
+/** Every host's entry in a saved `host-panel.json` (`{"hosts": [...]}`), each checked; a refused part draws nothing. */
+export function checkSavedPanels(hosts: unknown): HostPanelEntry[] {
+	const seen = new Set<string>();
+	const entries: HostPanelEntry[] = [];
+	for (const raw of Array.isArray(hosts) ? hosts : []) {
+		const host = isObject(raw) ? raw.host : undefined;
+		if (!isHostId(host) || seen.has(host)) continue;
+		seen.add(host);
+		entries.push(checkHostPanel(raw, host).entry);
+	}
+	return entries;
+}
+
+/** Settings as the panel draws it with no host: three groups (src/dialogs/settings-sections.ts). */
+export const DEFAULT_SETTINGS_GROUPS: readonly (readonly SettingsSectionId[])[] = [
+	["providers", "agents", "connections"],
+	["skills", "sites", "dictation"],
+	["privacy", "appearance", "costs", "about"],
+];
+
+/** The layout that applies: the newest `set` among the hosts (an entry without a time counts as oldest). */
+export function activeLayout(entries: readonly HostPanelEntry[]): HostSettingsLayout | undefined {
+	const time = (e: HostPanelEntry) => (e.setAt ? Date.parse(e.setAt) : 0);
+	return [...entries].sort((a, b) => time(b) - time(a))[0]?.settings;
+}
+
+/**
+ * Settings' groups after a host's layout (rule 15). Sections named in `order` come first, as one group in that order;
+ * the rest keep their own groups and order. A hidden section is left out, except agents, sites and privacy, which
+ * always draw. `title` is the host's name for the section; unknown ids are ignored.
+ */
+export function settingsLayout(layout?: HostSettingsLayout): Array<Array<{ id: SettingsSectionId; title?: string }>> {
+	const hidden = new Set(
+		(layout?.hide ?? []).filter((id) => isSettingsSectionId(id) && !UNHIDEABLE_SECTION_IDS.includes(id)),
+	);
+	const first = [...new Set((layout?.order ?? []).filter(isSettingsSectionId))].filter((id) => !hidden.has(id));
+	const groups = [
+		first,
+		...DEFAULT_SETTINGS_GROUPS.map((g) => g.filter((id) => !hidden.has(id) && !first.includes(id))),
+	];
+	const rename = layout?.rename ?? {};
+	return groups
+		.filter((g) => g.length > 0)
+		.map((g) =>
+			g.map((id) =>
+				Object.hasOwn(rename, id) && isText(rename[id], MAX_NAME) ? { id, title: rename[id] } : { id },
+			),
+		);
+}
+
+/** The panel menu's host groups (rule 19): each host with sections, under its label (its id when it gave none). */
+export function hostMenu(
+	entries: readonly HostPanelEntry[],
+): Array<{ host: string; label: string; sections: HostSection[] }> {
+	return entries
+		.filter((e) => e.sections.length > 0)
+		.map((e) => ({ host: e.host, label: e.label ?? e.host, sections: e.sections }));
+}
+
+/** What a frame gets on load and on every theme change (rule 17): the variables the panel itself paints. */
+export interface ThemeMessage {
+	type: "local-studio-theme";
+	mode: "light" | "dark";
+	variables: Record<string, string>;
+}
+
+export const themeMessage = (dark: boolean, variables: Record<string, string>): ThemeMessage => ({
+	type: "local-studio-theme",
+	mode: dark ? "dark" : "light",
+	variables: { ...variables },
+});
