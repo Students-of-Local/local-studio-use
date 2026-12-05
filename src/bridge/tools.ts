@@ -21,6 +21,7 @@ import {
 	insertText,
 	isDetachError,
 	isNavigatedError,
+	keepDrawing,
 	networkCapturing,
 	openDialog,
 	pressKey,
@@ -626,8 +627,7 @@ const pasteText: Handler = async (ctx, params) => {
 	const t = target(params);
 	/** Set once the paste goes to the page: from then on the field may hold the text. */
 	let handed = false;
-	const before = await changesBefore(ctx, tabId, params);
-	const since = await actionStart(ctx, tabId);
+	const [before, since] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
 	const attempt = async (): Promise<"page" | "inserted"> => {
 		if (t.ref || t.selector) {
 			const rect = await locate(tabId, t, skipFor(ctx, tabId), "type", before?.frame.hit, () => ctx.inputReady?.());
@@ -1262,7 +1262,10 @@ export const handlers: Record<string, Handler> = {
 
 	hover: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
-		const { aim, ...p } = await pointFor(ctx, params, tabId, "hover");
+		const [{ aim, ...p }] = await Promise.all([
+			pointFor(ctx, params, tabId, "hover"),
+			ctx.batch ? Promise.resolve() : Promise.all([keepDrawing(tabId), ctx.inputReady?.()]),
+		]);
 		// In a cross-origin frame the pointer is already there, and the frame's element got the move (aimInFrame): a
 		// second move to the same point can wait forever for its reply in a background tab, so none is sent.
 		if (aim) cuePointer(tabId, "hover", p.x, p.y);
@@ -1279,9 +1282,11 @@ export const handlers: Record<string, Handler> = {
 				ERR.BAD_PARAMS,
 				'from and to are required, e.g. {"from":{"x":200,"y":200},"to":{"x":360,"y":300}}',
 			);
-		const before = await changesBefore(ctx, tabId);
-		// A short wait, Network left as it is: a drop that animates or reorders a frame later (dnd-kit,
-		// an optimistic update) is in the report, at most DRAG_SETTLE.capMs added (D41).
+		// keepDrawing keeps hidden tabs at 60 fps during the 12 mouseMoved steps without turning Network on.
+		const [before] = await Promise.all([
+			changesBefore(ctx, tabId),
+			ctx.batch ? Promise.resolve() : Promise.all([keepDrawing(tabId), ctx.inputReady?.()]),
+		]);
 		const since = Date.now();
 		await drag(tabId, screenshotToCss(tabId, from), screenshotToCss(tabId, to));
 		return {
@@ -1297,8 +1302,7 @@ export const handlers: Record<string, Handler> = {
 		const t = target(params);
 		/** Set just before the first key event goes out: after that the page may hold some of the text. */
 		let keysStarted = false;
-		const before = await changesBefore(ctx, tabId, params);
-		const since = await actionStart(ctx, tabId);
+		const [before, since] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
 		const attempt = async () => {
 			if (t.ref || t.selector) {
 				const rect = await locate(tabId, t, skipFor(ctx, tabId), "type", before?.frame.hit, () =>
@@ -1348,15 +1352,17 @@ export const handlers: Record<string, Handler> = {
 				throw again;
 			}
 		}
-		return { typed: text.length, ...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before })) };
+		return {
+			typed: text.length,
+			...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before })),
+		};
 	},
 
 	press: async (ctx, params) => {
 		const key = requireStr(params, "key");
 		const tabId = await resolveTab(ctx, params, true);
 		const repeat = num(params, "repeat") ?? 1;
-		const before = await changesBefore(ctx, tabId);
-		const since = await actionStart(ctx, tabId);
+		const [before, since] = await Promise.all([changesBefore(ctx, tabId), actionStart(ctx, tabId)]);
 		try {
 			for (let i = 0; i < repeat; i++) {
 				if (entersText("press", key)) {
@@ -1376,7 +1382,17 @@ export const handlers: Record<string, Handler> = {
 		} finally {
 			ctx.inputDone?.();
 		}
-		return { pressed: key, repeat, ...(await settleAfter(ctx, tabId, since, { pressed: key, repeat }, { before })) };
+		return {
+			pressed: key,
+			repeat,
+			...(await settleAfter(
+				ctx,
+				tabId,
+				since,
+				{ pressed: key, repeat },
+				{ before, idle: !entersText("press", key) },
+			)),
+		};
 	},
 
 	scroll: async (ctx, params) => {
@@ -1585,8 +1601,8 @@ export const handlers: Record<string, Handler> = {
 			throw new BridgeError(ERR.BAD_PARAMS, "steps must be a non-empty array");
 		if (steps.length > 40) throw new BridgeError(ERR.BAD_PARAMS, "at most 40 steps per call");
 		// Apps react to input a frame later (a text editor opens after Enter, a tool arms after
-		// its shortcut); without a short settle the next keystroke lands before it and is lost.
-		const settleMs = Math.max(0, Math.min(1000, num(params, "settleMs") ?? 80));
+		// its shortcut); with keepDrawing active a frame lands in ~16 ms.
+		const settleMs = Math.max(0, Math.min(1000, num(params, "settleMs") ?? 25));
 		let wantShot = params.screenshot === true;
 		const done: unknown[] = [];
 		// Network on for the batch's tab before its first step: a drag or a scroll step turns it on itself.
@@ -1594,10 +1610,12 @@ export const handlers: Record<string, Handler> = {
 		const named = num(params, "tabId");
 		const first = named !== undefined ? { id: named } : await ctx.session.currentTab().catch(() => undefined);
 		const firstId = first?.id !== undefined && ctx.session.tabIds.includes(first.id) ? first.id : undefined;
-		const before = firstId !== undefined ? await changesBefore(ctx, firstId) : undefined;
+		const [before, batchStart] = await Promise.all([
+			firstId !== undefined ? changesBefore(ctx, firstId) : Promise.resolve(undefined),
+			settleStart(firstId),
+		]);
 		// Where the batch ended: the tab its last step acted on. A step that names no tab acts on the current one.
 		let lastId = firstId;
-		const batchStart = await settleStart(firstId);
 		for (let i = 0; i < steps.length; i++) {
 			const [kind, sub] = normalizeStep(steps[i] as Params, i);
 			if (kind === "screenshot") {
@@ -1638,7 +1656,9 @@ export const handlers: Record<string, Handler> = {
 					error.source,
 				);
 			}
-			lastId = num(withTab, "tabId") ?? (await ctx.session.currentTab().catch(() => undefined))?.id ?? lastId;
+			const explicitTab = num(withTab, "tabId");
+			if (explicitTab !== undefined) lastId = explicitTab;
+			else if (lastId === undefined) lastId = (await ctx.session.currentTab().catch(() => undefined))?.id;
 			if (settleMs > 0 && i < steps.length - 1) await new Promise((r) => setTimeout(r, settleMs));
 		}
 		stopIfAborted(ctx);

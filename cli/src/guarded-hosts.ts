@@ -8,14 +8,26 @@
  * own tab is unaffected: only agent-driven navigation is checked, in the extension.
  */
 
+import { statSync } from "node:fs";
 import { readJsonFile } from "./files.ts";
-import { loadHubConfig } from "./hub-state.ts";
-import { loadLinkConfig } from "./link.ts";
+import { hubFile, loadHubConfig } from "./hub-state.ts";
+import { linkFile, loadLinkConfig } from "./link.ts";
 import { remoteFile } from "./remote-config.ts";
 import { validHostname } from "./route-record.ts";
 import { DEFAULT_PORT } from "./tunnel.ts";
 
 const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"];
+
+let cached: { stamp: string; hosts: string[] } | undefined;
+
+function fileStamp(path: string): string {
+	try {
+		const s = statSync(path);
+		return `${path}:${s.ino}:${s.size}:${s.mtimeMs}`;
+	} catch {
+		return `${path}:missing`;
+	}
+}
 
 const portOf = (port: unknown): number[] => (typeof port === "number" && port > 0 ? [port] : []);
 
@@ -30,6 +42,8 @@ const hostnameOf = (url: unknown): string | undefined => {
 
 /** Lowercase hostnames and loopback "host:port" entries, deduplicated. A config file that is missing or unreadable adds nothing. */
 export function guardedHosts(): string[] {
+	const stamp = [remoteFile(), hubFile(), linkFile()].map(fileStamp).join("|");
+	if (cached && cached.stamp === stamp) return cached.hosts;
 	const urls: unknown[] = [];
 	const ports: number[] = [DEFAULT_PORT];
 	for (const read of [
@@ -54,5 +68,7 @@ export function guardedHosts(): string[] {
 		}
 	}
 	const loopback = [...new Set(ports)].flatMap((port) => LOOPBACK.map((host) => `${host}:${port}`));
-	return [...new Set([...urls.map(hostnameOf).filter((h): h is string => h !== undefined), ...loopback])];
+	const hosts = [...new Set([...urls.map(hostnameOf).filter((h): h is string => h !== undefined), ...loopback])];
+	cached = { stamp, hosts };
+	return hosts;
 }

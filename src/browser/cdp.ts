@@ -380,11 +380,14 @@ export async function ensureAttached(tabId: number): Promise<void> {
 				throw new Error(`Cannot attach to tab ${tabId}: ${message}`);
 		}
 		attachedTabs.add(tabId);
-		// Page events report alert/confirm/prompt dialogs (see openDialog above).
-		await sendRaw(tabId, "Page.enable").catch(() => undefined);
-		// Hidden tabs freeze rAF; focus emulation unfreezes it and makes the page report
-		// itself visible, so lazy loading and infinite scroll keep working off-screen.
-		await sendRaw(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
+		// Page events report alert/confirm/prompt dialogs, focus emulation unfreezes rAF/observers in
+		// hidden tabs, and ensureAgentViewport locks background tabs to 1280x800 CSS pixels.
+		await Promise.all([
+			sendRaw(tabId, "Page.enable").catch(() => undefined),
+			sendRaw(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined),
+			ensureAgentViewport(tabId),
+		]);
+		return;
 	}
 	await ensureAgentViewport(tabId);
 }
@@ -665,28 +668,75 @@ export async function captureScreenshot(
 	}
 }
 
+/** Read width and height directly from PNG IHDR or JPEG SOF headers without decoding pixels. */
+export function imageDimensions(bytes: Uint8Array, mimeType: string): { width: number; height: number } | undefined {
+	if (mimeType === "image/png" && bytes.length >= 24) {
+		if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+			const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
+		}
+	}
+	if (mimeType === "image/jpeg" && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+		let i = 2;
+		while (i + 3 < bytes.length) {
+			if (bytes[i] !== 0xff) {
+				i++;
+				continue;
+			}
+			while (i < bytes.length && bytes[i] === 0xff) i++;
+			if (i >= bytes.length) break;
+			const marker = bytes[i++];
+			if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+			if (i + 1 >= bytes.length) break;
+			const len = (bytes[i] << 8) | bytes[i + 1];
+			if (len < 2 || i + len > bytes.length) break;
+			const isSof =
+				(marker >= 0xc0 && marker <= 0xc3) ||
+				(marker >= 0xc5 && marker <= 0xc7) ||
+				(marker >= 0xc9 && marker <= 0xcb) ||
+				(marker >= 0xcd && marker <= 0xcf);
+			if (isSof && len >= 7) {
+				const height = (bytes[i + 3] << 8) | bytes[i + 4];
+				const width = (bytes[i + 5] << 8) | bytes[i + 6];
+				return { width, height };
+			}
+			i += len;
+		}
+	}
+	return undefined;
+}
+
 async function resizeImage(
 	base64: string,
 	mimeType: string,
 	maxWidth?: number,
 ): Promise<{ data: string; mimeType: string; width: number; height: number }> {
 	const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-	const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
-	const scale = maxWidth && bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
-	if (scale === 1) return { data: base64, mimeType, width: bitmap.width, height: bitmap.height };
-	const width = Math.round(bitmap.width * scale);
-	const height = Math.round(bitmap.height * scale);
-	const canvas = new OffscreenCanvas(width, height);
-	const ctx = canvas.getContext("2d");
-	if (!ctx) throw new Error("Failed to get canvas context");
-	ctx.drawImage(bitmap, 0, 0, width, height);
-	const blob = await canvas.convertToBlob({ type: mimeType, quality: 0.85 });
-	const buffer = new Uint8Array(await blob.arrayBuffer());
-	let binary = "";
-	for (let i = 0; i < buffer.length; i += 0x8000) {
-		binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
+	// Fast path: CDP clip.scale already scaled the image in the renderer, so header dimensions suffice.
+	const dims = imageDimensions(bytes, mimeType);
+	if (dims && (!maxWidth || dims.width <= maxWidth)) {
+		return { data: base64, mimeType, width: dims.width, height: dims.height };
 	}
-	return { data: btoa(binary), mimeType, width, height };
+	const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
+	try {
+		const scale = maxWidth && bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
+		if (scale === 1) return { data: base64, mimeType, width: bitmap.width, height: bitmap.height };
+		const width = Math.round(bitmap.width * scale);
+		const height = Math.round(bitmap.height * scale);
+		const canvas = new OffscreenCanvas(width, height);
+		const ctx = canvas.getContext("2d");
+		if (!ctx) throw new Error("Failed to get canvas context");
+		ctx.drawImage(bitmap, 0, 0, width, height);
+		const blob = await canvas.convertToBlob({ type: mimeType, quality: 0.85 });
+		const buffer = new Uint8Array(await blob.arrayBuffer());
+		let binary = "";
+		for (let i = 0; i < buffer.length; i += 0x8000) {
+			binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
+		}
+		return { data: btoa(binary), mimeType, width, height };
+	} finally {
+		bitmap.close?.();
+	}
 }
 
 /**
