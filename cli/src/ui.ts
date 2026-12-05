@@ -20,7 +20,9 @@ export const c = {
 	dim: wrap("2", "22"),
 	red: wrap("31", "39"),
 	green: wrap("32", "39"),
-	// Amber, the brand color, as 256-color 173 (close to #DC6F42).
+	// Local Studio cobalt as 256-color 69 (#5f87ff), legible on light and dark terminals.
+	cobalt: wrap("38;5;69", "39"),
+	// Warning amber as 256-color 173.
 	amber: wrap("38;5;173", "39"),
 	cyan: wrap("36", "39"),
 };
@@ -30,12 +32,12 @@ export const sym = {
 	fail: c.red("✗"),
 	warn: c.amber("!"),
 	dot: c.dim("·"),
-	arrow: c.amber("→"),
+	arrow: c.cobalt("→"),
 };
 
 /** The one-line banner. */
 export function banner(title: string): string {
-	return `${c.amber("●")} ${c.bold("Local Studio")} ${c.dim(title)}`;
+	return `${c.cobalt("●")} ${c.bold("Local Studio")} ${c.dim(title)}`;
 }
 
 /** Visible width of a string without ANSI escapes. */

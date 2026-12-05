@@ -67,7 +67,7 @@ const cmd = (usage: string, what: string) => {
 
 /** Grouped from the one command table (commands.ts), so help can't drift from the CLI. */
 function help(): string {
-	const section = (title: string) => `\n${c.amber(title)}`;
+	const section = (title: string) => `\n${c.cobalt(title)}`;
 	const groups = [...new Set(VISIBLE_COMMANDS.map((x) => x.group))];
 	const rows: string[] = [];
 	for (const group of groups) {
