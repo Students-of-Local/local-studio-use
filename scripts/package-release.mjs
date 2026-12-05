@@ -22,7 +22,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,11 +87,20 @@ const run = (cmd, args, options = {}) => {
 const gnuTar = spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout?.includes("GNU tar");
 const tarFlags = gnuTar ? ["--sort=name", "--owner=0", "--group=0", "--numeric-owner"] : [];
 
+// Release packages omit source maps and the dev-only debug page (same filter as store-package.mjs).
+const isShippedExtensionFile = (src) => {
+	const rel = relative(extension, src);
+	if (!rel) return true;
+	return !rel.endsWith(".map") && !/^debug\.(html|js)$/.test(rel);
+};
+
 const outDir = resolve(out);
 mkdirSync(outDir, { recursive: true });
 const work = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "local-studio-package-"));
 const artifacts = [];
 try {
+	const shippedExt = join(work, "extension");
+	cpSync(extension, shippedExt, { recursive: true, filter: isShippedExtensionFile });
 	for (const target of targets) {
 		const [os, arch] = target.split("-");
 		const top = `local-studio-browser-${version}-${target}`;
@@ -105,7 +114,7 @@ try {
 			{ cwd: join(root, "cli") },
 		);
 		copyFileSync(join(bundle, "build-info.json"), join(stage, "build-info.json"));
-		cpSync(extension, join(stage, "extension"), { recursive: true });
+		cpSync(shippedExt, join(stage, "extension"), { recursive: true });
 		cpSync(join(root, "plugins"), join(stage, "plugins"), { recursive: true });
 		copyFileSync(join(root, "LICENSE"), join(stage, "LICENSE"));
 		if (hands.has(target)) {
@@ -126,7 +135,7 @@ try {
 	}
 	const extZip = `local-studio-browser-${version}-extension.zip`;
 	rmSync(join(outDir, extZip), { force: true });
-	run("zip", ["-qrX", join(outDir, extZip), "."], { cwd: extension });
+	run("zip", ["-qrX", join(outDir, extZip), "."], { cwd: shippedExt });
 	artifacts.push(extZip);
 } finally {
 	rmSync(work, { recursive: true, force: true });

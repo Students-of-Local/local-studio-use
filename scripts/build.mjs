@@ -337,10 +337,11 @@ const buildOptions = {
 	format: "esm",
 	target: ["chrome120"],
 	platform: "browser",
-	sourcemap: isWatch ? "inline" : true,
+	sourcemap: isWatch ? "inline" : process.env.LOCAL_STUDIO_BROWSER_NO_SOURCEMAP !== "1",
 	// Smaller means a faster panel. Identifiers stay, since page tools send functions to pages as text.
 	minifyWhitespace: !isWatch,
 	minifySyntax: !isWatch,
+	legalComments: "none",
 	entryNames: "[name]",
 	loader: {
 		".ts": "ts",
@@ -371,8 +372,8 @@ const buildOptions = {
 		"@mariozechner/pi-web-ui": join(packageRoot, "vendor/pi-mono/packages/web-ui/src/index.ts"),
 		// The notebook preview (src/artifacts) and mini-lit's MarkdownBlock share one copy of marked.
 		marked: markedEntry(),
-		// One copy each of SheetJS and JSZip for pi-web-ui and src/artifacts: Local Studio's own, the
-		// copies test/artifact-previews.test.mjs exercises. highlight.js stays on pi-web-ui's copy.
+		// One copy each of SheetJS, JSZip and TypeBox for pi-mono and Local Studio.
+		"@sinclair/typebox": join(packageRoot, "node_modules/@sinclair/typebox"),
 		xlsx: join(packageRoot, "node_modules/xlsx"),
 		jszip: join(packageRoot, "node_modules/jszip"),
 		"highlight.js": join(packageRoot, "vendor/pi-mono/node_modules/highlight.js"),
