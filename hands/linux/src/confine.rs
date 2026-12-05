@@ -218,6 +218,7 @@ fn kept(name: &str) -> bool {
         "XDG_SESSION_TYPE",
         "DBUS_SESSION_BUS_ADDRESS",
         "AT_SPI_BUS_ADDRESS",
+        "ACCESSIBILITY_ENABLED",
         "GIO_EXTRA_MODULES",
         "LIBGL_ALWAYS_SOFTWARE",
         "NO_AT_BRIDGE",
