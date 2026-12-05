@@ -668,40 +668,23 @@ export async function captureScreenshot(
 	}
 }
 
-/** Read width and height directly from PNG IHDR or JPEG SOF headers without decoding pixels. */
-export function imageDimensions(bytes: Uint8Array, mimeType: string): { width: number; height: number } | undefined {
-	if (mimeType === "image/png" && bytes.length >= 24) {
-		if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-			const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-			return { width: view.getUint32(16, false), height: view.getUint32(20, false) };
-		}
+/** Read PNG IHDR or JPEG SOF dimensions without decoding pixels. */
+export function imageDimensions(b: Uint8Array, mime: string): { width: number; height: number } | undefined {
+	if (mime === "image/png" && b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+		const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+		return { width: v.getUint32(16), height: v.getUint32(20) };
 	}
-	if (mimeType === "image/jpeg" && bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-		let i = 2;
-		while (i + 3 < bytes.length) {
-			if (bytes[i] !== 0xff) {
-				i++;
-				continue;
-			}
-			while (i < bytes.length && bytes[i] === 0xff) i++;
-			if (i >= bytes.length) break;
-			const marker = bytes[i++];
-			if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-			if (i + 1 >= bytes.length) break;
-			const len = (bytes[i] << 8) | bytes[i + 1];
-			if (len < 2 || i + len > bytes.length) break;
-			const isSof =
-				(marker >= 0xc0 && marker <= 0xc3) ||
-				(marker >= 0xc5 && marker <= 0xc7) ||
-				(marker >= 0xc9 && marker <= 0xcb) ||
-				(marker >= 0xcd && marker <= 0xcf);
-			if (isSof && len >= 7) {
-				const height = (bytes[i + 3] << 8) | bytes[i + 4];
-				const width = (bytes[i + 5] << 8) | bytes[i + 6];
-				return { width, height };
-			}
-			i += len;
-		}
+	if (mime !== "image/jpeg" || b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return undefined;
+	for (let i = 2; i + 3 < b.length; ) {
+		if (b[i++] !== 0xff) continue;
+		while (i < b.length && b[i] === 0xff) i++;
+		const m = b[i++];
+		if (m === 0xd8 || m === 0xd9 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) continue;
+		const len = (b[i] << 8) | b[i + 1];
+		if (len < 2 || i + len > b.length) break;
+		if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc && len >= 7)
+			return { height: (b[i + 3] << 8) | b[i + 4], width: (b[i + 5] << 8) | b[i + 6] };
+		i += len;
 	}
 	return undefined;
 }
