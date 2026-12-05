@@ -446,3 +446,59 @@ test("settle re-enables Network when a silent detach occurs between settleStart 
 		"settle must re-enable Network if the tab detached after settleStart",
 	);
 });
+
+test("OOPIF frame swap (Page.frameDetached) clears orphaned subframe Document request instead of waiting 2000ms", async () => {
+	const fake = installFakeChrome();
+	noEvents();
+	const { settleStart, settle, LOADED_QUIET_MS } = await import(`../src/browser/settle.ts?ctx=${Math.random()}`);
+	const tabId = fake.addTab({ url: "https://shop.example/", status: "complete" });
+	recordCommands((method) =>
+		method === "Runtime.evaluate"
+			? probeSays({ since: 1000, parsing: false, busy: "", complete: true, lateAgo: null, fresh: false })
+			: undefined,
+	);
+	const since = await settleStart(tabId);
+	// Main frame navigates, then starts a cross-origin iframe Document request that swaps to an OOPIF.
+	for (const fn of chrome.debugger.onEvent.listeners) {
+		fn({ tabId }, "Page.frameNavigated", { frame: { id: "main-f", loaderId: "L1" } });
+		fn({ tabId }, "Network.requestWillBeSent", {
+			requestId: "oopif-doc",
+			loaderId: "oopif-doc",
+			frameId: "child-f",
+			type: "Document",
+		});
+		fn({ tabId }, "Page.frameDetached", { frameId: "child-f", reason: "swap" });
+	}
+	const r = await settle(tabId, { since, quietMs: 300, capMs: 2500, longMs: 2000, loadedQuietMs: LOADED_QUIET_MS, watched: true });
+	assert.equal(r.settled, true, JSON.stringify(r));
+	assert.ok(r.ms < 400, `OOPIF Document request held settle for ${r.ms} ms`);
+});
+
+test("synchronous DOM-only mutation settles in DOM_QUIET_MS while async fetch still waits full quietMs", async () => {
+	const fake = installFakeChrome();
+	noEvents();
+	const { settleStart, settle, IDLE_MS, DOM_QUIET_MS } = await import(`../src/browser/settle.ts?ctx=${Math.random()}`);
+	const tabId = fake.addTab({ url: "https://app.example/", status: "complete" });
+	const since = await settleStart(tabId);
+	// Page mutated synchronously at `since` and stayed quiet afterward.
+	const mutatedAt = Date.now();
+	recordCommands((method) =>
+		method === "Runtime.evaluate"
+			? probeSays({ since: Math.max(0, Date.now() - mutatedAt), parsing: false, busy: "", complete: true, lateAgo: null, fresh: false })
+			: undefined,
+	);
+	const domOnly = await settle(tabId, { since, quietMs: 300, capMs: 2500, idleMs: IDLE_MS, domQuietMs: DOM_QUIET_MS, watched: true });
+	assert.equal(domOnly.settled, true, JSON.stringify(domOnly));
+	assert.ok(!domOnly.idle, "DOM mutation is not idle");
+	assert.ok(domOnly.ms < 180, `DOM-only settle took ${domOnly.ms} ms (expected near ${DOM_QUIET_MS} ms)`);
+
+	// Now start and complete a fetch after since: must escalate to full quietMs (300 ms).
+	const since2 = await settleStart(tabId);
+	for (const fn of chrome.debugger.onEvent.listeners) {
+		fn({ tabId }, "Network.requestWillBeSent", { requestId: "r1", loaderId: "L1", frameId: "main-f", type: "Fetch" });
+		fn({ tabId }, "Network.loadingFinished", { requestId: "r1" });
+	}
+	const asyncWait = await settle(tabId, { since: since2, quietMs: 300, capMs: 2500, idleMs: IDLE_MS, domQuietMs: DOM_QUIET_MS, watched: true });
+	assert.equal(asyncWait.settled, true, JSON.stringify(asyncWait));
+	assert.ok(asyncWait.ms >= 280, `async fetch settle returned too early at ${asyncWait.ms} ms`);
+});

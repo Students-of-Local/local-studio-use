@@ -73,6 +73,7 @@ import {
 } from "../browser/page.js";
 import { type BrowserSession, TabLimitError, takeNotices } from "../browser/session.js";
 import {
+	DOM_QUIET_MS,
 	IDLE_MS,
 	LOADED_QUIET_MS,
 	newTabJoins,
@@ -217,6 +218,8 @@ async function settleAfter(
 		changes?: Record<string, unknown> | (() => Promise<Record<string, unknown>>);
 		/** Click and fill: return sooner when the page shows no sign of reacting (settle.ts IDLE_MS, D50). */
 		idle?: boolean;
+		/** Input tools that mutate DOM synchronously: use DOM_QUIET_MS when no async activity occurred. */
+		domQuiet?: boolean;
 		/** Navigate: a short quiet window once the load event has fired (settle.ts LOADED_QUIET_MS, D56). */
 		loaded?: boolean;
 	} = {},
@@ -238,7 +241,8 @@ async function settleAfter(
 			guardedHosts: ctx.guardedHosts,
 			watched: options.watched ?? true,
 			...options.wait,
-			...(options.idle && !inFrame ? { idleMs: IDLE_MS } : {}),
+			...(options.idle && !inFrame ? { idleMs: IDLE_MS, domQuietMs: DOM_QUIET_MS } : {}),
+			...(!options.idle && options.domQuiet && !inFrame ? { domQuietMs: DOM_QUIET_MS } : {}),
 			...(options.loaded ? { loadedQuietMs: LOADED_QUIET_MS } : {}),
 		}).catch(() => undefined);
 		const had = options.before?.tabs;
@@ -669,7 +673,7 @@ const pasteText: Handler = async (ctx, params) => {
 		}
 	}
 	const done = { pasted: text.length, handledBy };
-	return { ...done, ...(await settleAfter(ctx, tabId, since, done, { before })) };
+	return { ...done, ...(await settleAfter(ctx, tabId, since, done, { before, domQuiet: true })) };
 };
 
 const agentName = (ctx: HandlerContext): string => ctx.session.groupName || ctx.clientId;
@@ -1348,7 +1352,10 @@ export const handlers: Record<string, Handler> = {
 				throw again;
 			}
 		}
-		return { typed: text.length, ...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before })) };
+		return {
+			typed: text.length,
+			...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before, domQuiet: true })),
+		};
 	},
 
 	press: async (ctx, params) => {
@@ -1376,7 +1383,11 @@ export const handlers: Record<string, Handler> = {
 		} finally {
 			ctx.inputDone?.();
 		}
-		return { pressed: key, repeat, ...(await settleAfter(ctx, tabId, since, { pressed: key, repeat }, { before })) };
+		return {
+			pressed: key,
+			repeat,
+			...(await settleAfter(ctx, tabId, since, { pressed: key, repeat }, { before, domQuiet: true })),
+		};
 	},
 
 	scroll: async (ctx, params) => {
@@ -1656,7 +1667,9 @@ export const handlers: Record<string, Handler> = {
 					{ steps: done.length, notRun: 0 },
 					// A step moved to another tab: Network was never turned on there.
 					// The report compares the tab it looked at first; on another tab it says where the batch went.
-					last.id === firstId ? { before } : { watched: false, changes: { page: movedTo(last.id) } },
+					last.id === firstId
+						? { before, domQuiet: true }
+						: { watched: false, changes: { page: movedTo(last.id) } },
 				),
 			);
 		if (wantShot)
