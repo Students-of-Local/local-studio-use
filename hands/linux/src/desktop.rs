@@ -75,15 +75,18 @@ impl Backend {
         }
         let wayland = env("WAYLAND_DISPLAY");
         let display = env("DISPLAY");
-        if wayland.is_none() && display.is_none() {
+        // Check Hyprland/Sway sockets when WM env vars were stripped (e.g. a service or MCP host with WAYLAND_DISPLAY set).
+        if wayland.is_some() || display.is_none() {
             if let Some(dir) = only(&rt.join("hypr"), |_| true) {
                 let sock = dir.join(".socket.sock");
-                if sock.exists() {
+                if UnixStream::connect(&sock).is_ok() {
                     return Backend::Hyprland(sock);
                 }
             }
             if let Some(sock) = only(&rt, |n| n.starts_with("sway-ipc.") && n.ends_with(".sock")) {
-                return Backend::Sway(sock);
+                if UnixStream::connect(&sock).is_ok() {
+                    return Backend::Sway(sock);
+                }
             }
         }
         if wayland.is_none() {

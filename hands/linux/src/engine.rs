@@ -39,6 +39,7 @@ impl Out {
 }
 
 struct Snap {
+    seq: u64,
     window: i64,
     rows: Vec<Row>,
     /// For a `since` read, the row numbers it printed: a bare number outside them could mean an older read.
@@ -735,10 +736,6 @@ impl Engine {
         Ok(rows::rows(&tree, title))
     }
 
-    fn store(&mut self, window: i64, rows: Vec<Row>, printed: Option<HashSet<usize>>) -> String {
-        self.store_with_baseline(window, rows, printed, true)
-    }
-
     fn store_with_baseline(
         &mut self,
         window: i64,
@@ -754,22 +751,23 @@ impl Engine {
         self.snaps.insert(
             id.clone(),
             Snap {
+                seq: self.seq,
                 window,
                 rows,
                 printed,
             },
         );
-        // Old reads go after a while; their refs then answer unknown_ref.
+        // Old reads go oldest-first after a while; their refs then answer unknown_ref.
         if self.snaps.len() > 64 {
             let keep: HashSet<String> = self.latest.iter().cloned().chain([id.clone()]).collect();
-            let drop: Vec<String> = self
+            let mut victims: Vec<(u64, String)> = self
                 .snaps
-                .keys()
-                .filter(|k| !keep.contains(*k))
-                .take(16)
-                .cloned()
+                .iter()
+                .filter(|(k, _)| !keep.contains(*k))
+                .map(|(k, s)| (s.seq, k.clone()))
                 .collect();
-            for k in drop {
+            victims.sort_by_key(|(seq, _)| *seq);
+            for (_, k) in victims.into_iter().take(16) {
                 self.snaps.remove(&k);
             }
         }
@@ -917,8 +915,8 @@ impl Engine {
             .collect()
     }
 
-    /// Single-settled post-click effect witness: waits once for any new dialog/window to map (zero extra desktop scans),
-    /// then runs one lightweight AT-SPI probe on the clicked element if no new surface opened.
+    /// Adaptive post-click effect witness: probes early at 25 ms so immediate state changes and dialogs return fast,
+    /// and waits the remaining 95 ms (120 ms total) when no effect is visible yet.
     fn observe_click_effect(
         &mut self,
         target: &Obj,
@@ -932,35 +930,42 @@ impl Engine {
             | (1u64 << state::ENABLED)
             | (1u64 << state::SENSITIVE)
             | (1u64 << state::INDETERMINATE);
-        std::thread::sleep(Duration::from_millis(120));
-        let opened = self.opened_now(pid, before_tops);
-        if !opened.is_empty() {
-            return (opened, "opened_surface");
-        }
-        let Some((before_role, before_states, before_name)) = before_probe else {
-            return (vec![], "action_returned");
-        };
-        let Ok(a) = self.atspi() else {
-            return (vec![], "action_returned");
-        };
-        match block_on(a.click_probe(target)) {
-            Err(_) => (vec![], "element_gone"),
-            Ok((after_role, after_states, after_name)) => {
-                let was_showing = (*before_states & (1u64 << state::SHOWING)) != 0;
-                let now_showing = (after_states & (1u64 << state::SHOWING)) != 0;
-                if was_showing && !now_showing {
-                    (vec![], "element_gone")
-                } else if (after_states & SEMANTIC_MASK) != (*before_states & SEMANTIC_MASK)
-                    || state::on(&after_role, after_states) != state::on(before_role, *before_states)
-                {
-                    (vec![], "state_changed")
-                } else if after_name != *before_name {
-                    (vec![], "name_changed")
-                } else {
-                    (vec![], "action_returned")
+        for &delay_ms in &[25u64, 95u64] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let opened = self.opened_now(pid, before_tops);
+            if !opened.is_empty() {
+                return (opened, "opened_surface");
+            }
+            let Some((before_role, before_states, before_name)) = before_probe else {
+                continue;
+            };
+            let Ok(a) = self.atspi() else {
+                continue;
+            };
+            let effect = match block_on(a.click_probe(target)) {
+                Err(_) => "element_gone",
+                Ok((after_role, after_states, after_name)) => {
+                    let was_showing = (*before_states & (1u64 << state::SHOWING)) != 0;
+                    let now_showing = (after_states & (1u64 << state::SHOWING)) != 0;
+                    if was_showing && !now_showing {
+                        "element_gone"
+                    } else if (after_states & SEMANTIC_MASK) != (*before_states & SEMANTIC_MASK)
+                        || state::on(&after_role, after_states)
+                            != state::on(before_role, *before_states)
+                    {
+                        "state_changed"
+                    } else if after_name != *before_name {
+                        "name_changed"
+                    } else {
+                        "action_returned"
+                    }
                 }
+            };
+            if effect != "action_returned" {
+                return (vec![], effect);
             }
         }
+        (vec![], "action_returned")
     }
 
     fn target_json(w: &Win) -> Value {
@@ -1156,7 +1161,7 @@ impl Engine {
         let mode = self.mode();
         let w = self.target(a, mode)?;
         let all = self.read_rows(&w, 30)?;
-        let id = self.store(w.wm.id, all.clone(), None);
+        let id = self.store_with_baseline(w.wm.id, all.clone(), None, false);
         let lower = |k: &str| arg_str(a, k).map(|s| s.to_lowercase());
         let (role, name, text, value) = (
             arg_str(a, "role"),
@@ -1458,8 +1463,14 @@ impl Engine {
         else {
             return Err(not_supported("the element has no accessibility action to click").suggest("Click its button or row instead (snapshot, then a row with an action), or use set_value or toggle."));
         };
-        let before_probe = block_on(a.click_probe(&target)).ok();
-        let before = self.toplevel_count(pid);
+        let (before_probe, before_tops) =
+            block_on(async { futures_util::join!(a.click_probe(&target), a.toplevels()) });
+        let before_probe = before_probe.ok();
+        let before: Vec<(Obj, String, String)> = before_tops
+            .into_iter()
+            .filter(|t| t.pid == pid)
+            .map(|t| (t.obj, t.role, t.title))
+            .collect();
         let mut returned = true;
         for _ in 0..count.max(1) {
             returned &= block_on(a.do_action(&target, i)).map_err(|e| {
@@ -1499,7 +1510,7 @@ impl Engine {
         let text = arg_str(a, "text").unwrap_or_default();
         let role = arg_str(a, "role");
         let all = self.read_rows(&w, 30)?;
-        let id = self.store(w.wm.id, all.clone(), None);
+        let id = self.store_with_baseline(w.wm.id, all.clone(), None, false);
         let t = text.trim().to_lowercase();
         let label = |r: &Row| {
             if r.name.is_empty() {
@@ -1747,8 +1758,8 @@ impl Engine {
         block_on(at.do_action(&row.obj, i))
             .map_err(|e| HandsError::new(Code::StaleRef, format!("the element is gone: {e}")))?;
         let mut after = before;
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(40));
+        for &delay_ms in &[10u64, 20, 30, 40, 40, 40, 40, 40, 40, 40, 40] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
             after = block_on(at.states(&row.obj));
             if flag(after) != flag(before) {
                 break;
@@ -1812,16 +1823,24 @@ impl Engine {
                 rows::quoted(option)
             )));
         }
-        std::thread::sleep(Duration::from_millis(80));
-        let now = block_on(at.info(&row.obj, false)).unwrap_or_default();
-        let item_now = block_on(at.states(&item));
-        let shown = now
-            .value
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(now.name.clone());
-        let verified = shown.trim().eq_ignore_ascii_case(option.trim())
-            || item_now & (1 << state::SELECTED) != 0;
+        let mut shown = String::new();
+        let mut verified = false;
+        for &delay_ms in &[15u64, 25, 40] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let (now, item_now) =
+                block_on(async { futures_util::join!(at.info(&row.obj, false), at.states(&item)) });
+            let now = now.unwrap_or_default();
+            shown = now
+                .value
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(now.name.clone());
+            verified = shown.trim().eq_ignore_ascii_case(option.trim())
+                || item_now & (1 << state::SELECTED) != 0;
+            if verified {
+                break;
+            }
+        }
         Ok(
             json!({"action": "select", "verified": verified, "evidence": {"kind": "selection_readback", "how": how, "value": shown, "matches": verified}}),
         )
@@ -2167,6 +2186,7 @@ impl Engine {
         let mut results = vec![];
         let mut stopped: Option<String> = None;
         let mut last_window: Option<i64> = None;
+        let mut opened_window: Option<i64> = None;
         for (i, step) in steps.iter().enumerate() {
             let verb = tools::normalize(step["tool"].as_str().unwrap_or(""));
             let mut args = step
@@ -2190,6 +2210,9 @@ impl Engine {
                     let opened = v.get("opened").cloned();
                     if let Some(o) = &opened {
                         r["opened"] = o.clone();
+                        if let Some(arr) = o.as_array() {
+                            opened_window = arr.iter().find_map(|x| x["window"].as_i64());
+                        }
                     }
                     results.push(r);
                     if !verified {
@@ -2214,7 +2237,7 @@ impl Engine {
             data["stopped"] = json!(s);
         }
         let mut parts = vec![];
-        if let Some(wid) = last_window {
+        if let Some(wid) = opened_window.or(last_window) {
             let mut args = Map::new();
             args.insert("window".into(), json!(wid));
             if self.last_rows.contains_key(&wid) {
@@ -2424,9 +2447,15 @@ impl Engine {
                 let mut returned = false;
                 if self.backend.has_wm() {
                     // A window manager may hand the new window focus a moment after it maps: watch a little while
-                    // and give focus back to the window the person had. Only a window of the new app counts: the
-                    // person moving between their own windows meanwhile is theirs to do.
-                    let watch = Instant::now() + Duration::from_millis(1200);
+                    // and give focus back to the window the person had. When Hyprland/Sway already placed the window
+                    // silently on the agent workspace, a short check suffices unless focus was taken.
+                    let mut watch = Instant::now()
+                        + Duration::from_millis(if w.scope == "agent_workspace" {
+                            120
+                        } else {
+                            500
+                        });
+                    let max_watch = Instant::now() + Duration::from_millis(1200);
                     while Instant::now() < watch {
                         let now = self.backend.windows().unwrap_or_default();
                         let took = now.iter().find(|x| x.focused).is_some_and(|x| {
@@ -2436,7 +2465,7 @@ impl Engine {
                             changed = true;
                             if let Some(prev) = focused_before {
                                 self.backend.focus(prev);
-                                std::thread::sleep(Duration::from_millis(100));
+                                std::thread::sleep(Duration::from_millis(50));
                                 returned = self
                                     .backend
                                     .windows()
@@ -2444,8 +2473,9 @@ impl Engine {
                                     .iter()
                                     .any(|x| x.focused && x.id == prev);
                             }
+                            watch = (Instant::now() + Duration::from_millis(250)).min(max_watch);
                         }
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
                 let mut data = json!({"window": w.wm.id, "app": w.wm.app, "pid": w.wm.pid, "title": w.wm.title, "command": label, "focus": {"changed": changed, "returned": returned}, "scope": w.scope});
@@ -2460,7 +2490,7 @@ impl Engine {
                     .suggest("It may still be starting, or it handed its window to a copy that was already running (then that window is the person's). Check windows before opening it again.")
                     .next("windows", json!({})));
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(40));
         }
     }
 
@@ -2503,7 +2533,7 @@ impl Engine {
                 asked_again = true;
                 let _ = self.backend.close_again(id);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(30));
         }
         // What else the app shows: a dialog asking to save, or a menu still open, keeps a window from closing.
         let pid = w.wm.pid;
@@ -2786,8 +2816,8 @@ addr=$(head -n 1 "$dir/address")
 [ -n "$addr" ] || { kill $bus 2>/dev/null; rm -rf "$dir"; exit 127; }
 app=$$
 (trap '' HUP; while kill -0 $app 2>/dev/null && [ "$(sed 's/.*) //' /proc/$app/stat 2>/dev/null | cut -c1)" != Z ]; do sleep 2; done; kill $bus 2>/dev/null; sleep 1; rm -rf "$dir" ${extra:+"$extra"}) </dev/null >/dev/null 2>&1 &
-DBUS_SESSION_BUS_ADDRESS=$addr AT_SPI_BUS_ADDRESS=$a11y
-export DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+DBUS_SESSION_BUS_ADDRESS=$addr AT_SPI_BUS_ADDRESS=$a11y QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 ACCESSIBILITY_ENABLED=1
+export DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS QT_LINUX_ACCESSIBILITY_ALWAYS_ON ACCESSIBILITY_ENABLED
 exec "$@""#;
 
 /// `cleanup` is a folder removed with the bus once the app exits (the app's own Wayland socket on Sway).
@@ -3141,7 +3171,26 @@ mod tests {
         // The app's own Wayland folder goes with the bus's when the app exits.
         assert!(OWN_BUS.contains(r#"rm -rf "$dir" ${extra:+"$extra"}"#));
         assert_eq!(own_bus(&v(&["gedit"]), "a", "d", None)[6], "");
+        assert!(OWN_BUS.contains("QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1"));
+        assert!(OWN_BUS.contains("ACCESSIBILITY_ENABLED=1"));
         assert!(OWN_BUS.trim_end().ends_with("exec \"$@\""));
+    }
+
+    #[test]
+    fn snapshot_eviction_drops_oldest_and_non_baseline_keeps_last_rows() {
+        let mut engine = Engine::new(false);
+        let first = engine.store_with_baseline(10, vec![], None, true);
+        let mut ids = vec![first.clone()];
+        for _ in 0..64 {
+            ids.push(engine.store_with_baseline(10, vec![], None, false));
+        }
+        assert!(!engine.snaps.contains_key(&first), "oldest snapshot should be evicted");
+        assert!(engine.snaps.contains_key(ids.last().unwrap()), "newest snapshot must stay");
+        assert!(engine.snaps.contains_key(&ids[ids.len() - 2]), "recent snapshots must stay");
+        assert!(engine.last_rows.contains_key(&10));
+        // A non-baseline store for a different window must not create a baseline entry.
+        engine.store_with_baseline(99, vec![], None, false);
+        assert!(!engine.last_rows.contains_key(&99));
     }
 
     #[test]
