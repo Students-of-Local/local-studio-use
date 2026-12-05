@@ -588,6 +588,7 @@ export function normalizeStep(step: Params, i: number): [string, Params] {
 	if ("click" in step) return ["click", obj(step.click)];
 	if ("doubleClick" in step || "dblclick" in step)
 		return ["click", { ...obj(step.doubleClick ?? step.dblclick), clickCount: 2 }];
+	if ("fill" in step) return ["fill", obj(step.fill)];
 	if ("drag" in step) return ["drag", obj(step.drag)];
 	if ("hover" in step || "move" in step) return ["hover", obj(step.hover ?? step.move)];
 	if ("scroll" in step) return ["scroll", obj(step.scroll)];
@@ -596,7 +597,7 @@ export function normalizeStep(step: Params, i: number): [string, Params] {
 	if ("screenshot" in step) return ["screenshot", {}];
 	throw new BridgeError(
 		ERR.BAD_PARAMS,
-		`step ${i}: expected one of press, click, doubleClick, drag, type, paste, hover, scroll, wait, screenshot`,
+		`step ${i}: expected one of press, click, doubleClick, fill, drag, type, paste, hover, scroll, wait, screenshot`,
 	);
 }
 
@@ -1639,7 +1640,10 @@ export const handlers: Record<string, Handler> = {
 				);
 			}
 			lastId = num(withTab, "tabId") ?? (await ctx.session.currentTab().catch(() => undefined))?.id ?? lastId;
-			if (settleMs > 0 && i < steps.length - 1) await new Promise((r) => setTimeout(r, settleMs));
+			// Consecutive synchronous fill steps need no inter-step pause when settleMs was not explicitly set.
+			const nextStep = i < steps.length - 1 ? (steps[i + 1] as Params) : undefined;
+			const skipPause = params.settleMs === undefined && kind === "fill" && nextStep && "fill" in nextStep;
+			if (settleMs > 0 && i < steps.length - 1 && !skipPause) await new Promise((r) => setTimeout(r, settleMs));
 		}
 		stopIfAborted(ctx);
 		// Steps keep their short settleMs pause; the page settles once, after the last one.

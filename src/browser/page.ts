@@ -493,7 +493,38 @@ export function refPoint(el: Element): { x: number; y: number } | { cover: strin
 		.trim()
 		.slice(0, 40);
 	const role = first.getAttribute("role");
-	return { cover: `${first.tagName.toLowerCase()}${role ? ` (${role})` : ""}${name ? ` "${name}"` : ""}` };
+	// Help the agent clear blocking modals or cookie banners in one turn by naming known refs.
+	const refs = (
+		(el.ownerDocument.defaultView ?? globalThis) as unknown as { __localStudioRefs?: Map<string, Element> }
+	).__localStudioRefs;
+	let refHint = "";
+	if (refs instanceof Map && refs.size > 0) {
+		const refOf = (target: Element): string | undefined => {
+			for (const [k, v] of refs) if (v === target) return k;
+			return undefined;
+		};
+		const coverRef = refOf(first);
+		const overlay =
+			first.closest("[role=dialog],[role=alertdialog],dialog,[aria-modal=true]") ??
+			(first.matches("body,html") ? null : first);
+		let dismissHint = "";
+		if (overlay) {
+			const dismissRe = /^(close|dismiss|accept|accept all|agree|got it|ok|reject|decline|no thanks|×|✕|x)$/i;
+			const btns = overlay.querySelectorAll("button,[role=button],a[href]");
+			for (let i = 0; i < btns.length && i < 20; i++) {
+				const btn = btns[i];
+				const label = (btn.getAttribute("aria-label") || btn.textContent || "").replace(/\s+/g, " ").trim();
+				if (!dismissRe.test(label)) continue;
+				const bRef = refOf(btn);
+				if (bRef) {
+					dismissHint = ` (dismiss with ${bRef} "${label.slice(0, 30)}")`;
+					break;
+				}
+			}
+		}
+		refHint = `${coverRef ? ` [${coverRef}]` : ""}${dismissHint}`;
+	}
+	return { cover: `${first.tagName.toLowerCase()}${role ? ` (${role})` : ""}${name ? ` "${name}"` : ""}${refHint}` };
 }
 /**
  * What covers a same-origin frame at the point a click inside it would use, in any page above
