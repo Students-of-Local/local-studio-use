@@ -720,7 +720,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"read_page",
 		{
 			title: "Read the page (elements + text)",
-			description: 'Elements with refs, roles, names, values, links, then text. Refs expire on change. since:"last" returns only changes. Example: {"filter":"interactive"}',
+			description: 'Elements with refs, roles, names, values, links, then text; refs expire on change. since:"last" returns only changes. Example: {"filter":"interactive"}',
 			inputSchema: {
 				tabId,
 				filter: z.enum(["all", "interactive"]).optional().describe('"interactive": controls, nearest first'),
