@@ -47,7 +47,7 @@ export class AboutTab extends SettingsTab {
 						i18n("the original Sitegeist extension and the pi agent libraries it runs on."),
 					)}`,
 				)}
-				${group("", linkRow(SOURCE_URL, "Source code", "AGPL-3.0, at github.com/baney75/local-studio"))}
+				${group("", linkRow(SOURCE_URL, "Source code", "AGPL-3.0, at github.com/gildrb/local-studio"))}
 			</div>
 		`;
 	}

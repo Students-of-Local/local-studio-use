@@ -138,7 +138,7 @@ const appVersion = (dir = "app") => JSON.parse(readFileSync(join(localStudioHome
 before(async () => {
 	server = createServer((req, res) => {
 		const url = new URL(req.url, "http://x");
-		if (url.pathname === "/repos/baney75/local-studio/git/matching-refs/tags/browser-v") {
+		if (url.pathname === "/repos/gildrb/local-studio/git/matching-refs/tags/browser-v") {
 			const refs = [...releases.keys(), ...otherTags].map((tag) => ({ ref: `refs/tags/${tag}` }));
 			const page = Number(url.searchParams.get("page") ?? 1);
 			const link = refs.length > page * pageSize ? { link: `<${base}${url.pathname}?page=1>; rel="prev", <${base}${url.pathname}?page=${page + 1}>; rel="next"` } : {};
@@ -146,7 +146,7 @@ before(async () => {
 			res.end(JSON.stringify(refs.slice((page - 1) * pageSize, page * pageSize)));
 			return;
 		}
-		const tag = /^\/repos\/baney75\/local-studio\/releases\/tags\/(.+)$/.exec(url.pathname)?.[1];
+		const tag = /^\/repos\/gildrb\/local-studio\/releases\/tags\/(.+)$/.exec(url.pathname)?.[1];
 		if (tag) askedTags.push(tag);
 		const r = tag && releases.get(tag);
 		if (r) {

@@ -1,13 +1,13 @@
 {
 	"note": "tools/list and initialize of `local-studio-computer mcp --connector` (hands/mac/Sources/HandsCore/Hands/Tools.swift, MCP.swift). Refresh with: node evals/weak-model/stub/refresh-tools.mjs. test/weak-model-stub.test.mjs checks the verbs and arguments against Tools.swift.",
-	"instructions": "Local Studio's hands: read and act on apps on the user's Mac without touching their screen. `open` an app: it lands on the agent workspace and returns the window id. To click an element by the label the window shows, `click` with window and text needs no snapshot first, and `run_steps` does several actions in one call (a click by text in a step finds what the step before opened). Otherwise work in a loop: `snapshot` the window (one row per element, `[N] role \"name\"`), act on a row (`click`, `type`, `set_value`, `press`, `scroll`, `select`, `toggle`) with ref \"N\" or the full ref, then read the evidence in the result and snapshot again with since \"latest\" to see only what changed. On an error or an unverified result, make the call in `next_call`; null means nothing to call. Refs go stale when the UI changes: on a stale_ref error take a new snapshot. Only windows on the agent workspace or of apps Donovan has lent are allowed; anything else returns outside_agent_workspace (you cannot lend). Never ask the user to switch away from what they are doing. Work in the background: `open` the app (it returns the window id), `arrange` the agent workspace, act; when an action's result says `opened`, a dialog or sheet came up: snapshot that window and answer it; then `close` what you opened.",
+	"instructions": "Local Studio's hands: read and act on apps on the user's Mac without touching their screen. `open` an app: it lands on the agent workspace and returns the window id. To click an element by the label the window shows, `click` with window and text needs no snapshot first, and `run_steps` does several actions in one call (a click by text in a step finds what the step before opened). Otherwise work in a loop: `snapshot` the window (one row per element, `[N] role \"name\"`), act on a row (`click`, `type`, `set_value`, `press`, `scroll`, `select`, `toggle`) with ref \"N\" or the full ref, then read the evidence in the result and snapshot again with since \"latest\" to see only what changed. On an error or an unverified result, make the call in `next_call`; null means nothing to call. Refs go stale when the UI changes: on a stale_ref error take a new snapshot. Only windows on the agent workspace or of apps the user has lent are allowed; anything else returns outside_agent_workspace (you cannot lend). Never ask the user to switch away from what they are doing. Work in the background: `open` the app (it returns the window id), `arrange` the agent workspace, act; when an action's result says `opened`, a dialog or sheet came up: snapshot that window and answer it; then `close` what you opened.",
 	"tools": [
 		{
 			"annotations": {
 				"openWorldHint": false,
 				"readOnlyHint": true
 			},
-			"description": "List the windows an agent may use now: those on the agent workspace and those of lent apps, with their ids, plus the dialogs, alerts, sheets and palettes those apps raised (kind, parent, waiting: true when the app is blocked until it is answered). A dialog you may not use is listed with usable: false and the rule that refused it. A window of an app Donovan is using carries in_use: true and in_use_note; reads on it work now, and an action on it waits.",
+			"description": "List the windows an agent may use now: those on the agent workspace and those of lent apps, with their ids, plus the dialogs, alerts, sheets and palettes those apps raised (kind, parent, waiting: true when the app is blocked until it is answered). A dialog you may not use is listed with usable: false and the rule that refused it. A window of an app the user is using carries in_use: true and in_use_note; reads on it work now, and an action on it waits.",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {},
@@ -20,7 +20,7 @@
 				"openWorldHint": false,
 				"readOnlyHint": true
 			},
-			"description": "Read only. List the workspaces (number, shown or not, which one is the agent workspace) and where each window you may use is. Use it before `move` or `arrange`, or to see whether Donovan is looking at the agent workspace (agent_workspace_shown). Agents never switch, create, rename or delete workspaces.",
+			"description": "Read only. List the workspaces (number, shown or not, which one is the agent workspace) and where each window you may use is. Use it before `move` or `arrange`, or to see whether the user is looking at the agent workspace (agent_workspace_shown). Agents never switch, create, rename or delete workspaces.",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {},
@@ -187,7 +187,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {
@@ -221,7 +221,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -250,7 +250,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -280,7 +280,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -314,7 +314,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {
@@ -353,7 +353,7 @@
 						"type": "integer"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {
@@ -410,7 +410,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -440,7 +440,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -466,7 +466,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {
@@ -499,7 +499,7 @@
 						"type": "array"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -524,7 +524,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -573,7 +573,7 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Start work in the background: open an app, or files from the agent handoff folder in it, on the agent workspace, without activating it or switching what Donovan sees. It answers with the new window's id once the window exists (it waits up to `wait` seconds, at most 7), and focus: {changed, returned} says whether macOS brought the app forward and Local Studio gave the keyboard back. Each call makes a fresh window by default (a separate copy, or New Window from behind in a running copy under Full Access; Donovan's windows never move); new_window: false reuses a window this session already opened in that app. Apps that hold the user's own data (Safari, Notes, Mail, Messages, Calendar, Photos) answer needs_sandbox; URLs wait for agent browser profiles.",
+			"description": "Start work in the background: open an app, or files from the agent handoff folder in it, on the agent workspace, without activating it or switching what the user sees. It answers with the new window's id once the window exists (it waits up to `wait` seconds, at most 7), and focus: {changed, returned} says whether macOS brought the app forward and Local Studio gave the keyboard back. Each call makes a fresh window by default (a separate copy, or New Window from behind in a running copy under Full Access; the user's windows never move); new_window: false reuses a window this session already opened in that app. Apps that hold the user's own data (Safari, Notes, Mail, Messages, Calendar, Photos) answer needs_sandbox; URLs wait for agent browser profiles.",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
@@ -593,7 +593,7 @@
 						"type": "array"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					}
 				},
@@ -609,7 +609,7 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Lay out the agent workspace's windows so screenshots and reads are stable: full, halves, thirds, grid, or frames with explicit frames. Only windows on the agent workspace; while it is out of sight they keep their new size and take the position when it is shown. Never touches Donovan's workspaces.",
+			"description": "Lay out the agent workspace's windows so screenshots and reads are stable: full, halves, thirds, grid, or frames with explicit frames. Only windows on the agent workspace; while it is out of sight they keep their new size and take the position when it is shown. Never touches the user's workspaces.",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
@@ -618,7 +618,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"windows": {
@@ -641,7 +641,7 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Move a window you may use onto the agent workspace (a lent window, or any window under Full Access, comes off Donovan's workspace), or give a window already there a new frame. A moved window goes back when its lend ends or Full Access is narrowed. Never onto a workspace Donovan is looking at, never one of his windows he hasn't lent, never a dialog (it goes with its app).",
+			"description": "Move a window you may use onto the agent workspace (a lent window, or any window under Full Access, comes off the user's workspace), or give a window already there a new frame. A moved window goes back when its lend ends or Full Access is narrowed. Never onto a workspace the user is looking at, never one of their windows they haven't lent, never a dialog (it goes with its app).",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
@@ -650,7 +650,7 @@
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {
@@ -675,7 +675,7 @@
 				"additionalProperties": false,
 				"properties": {
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when Donovan is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
 					},
 					"window": {

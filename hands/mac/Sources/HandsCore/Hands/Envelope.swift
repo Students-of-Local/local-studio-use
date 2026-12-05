@@ -15,7 +15,7 @@ public enum HandsErrorCode: String, Codable, CaseIterable, Sendable {
     case ambiguousWindow = "ambiguous_window"
     /// An app name matched more than one running process; name a window or a pid.
     case ambiguous = "ambiguous"
-    /// The app belongs to the user, not the agent workspace, and nobody has lent it. Lending is Donovan's
+    /// The app belongs to the user, not the agent workspace, and nobody has lent it. Lending is the user's
     /// to do (the menu, the launcher, or a terminal he types in); an agent can only ask.
     case needsLend = "needs_lend"
     /// The app exists once per user and holds his data (Safari, Notes, Mail…): agent work on it belongs in
@@ -131,7 +131,7 @@ public struct HandsEnvelope: Codable, Equatable, Sendable {
 public enum EngineVerdict {
     /// A ref action whose result lists a step the engine posted (`physical_synthetic`: a CGClick at the element's screen
     /// point, or a keyboard clear). The Headless policy skips those steps at the pinned engine; if one ever ran, the call
-    /// is refused rather than answered, so a posted right click on Donovan's screen never passes as done (263 first-F4).
+    /// is refused rather than answered, so a posted right click on the user's screen never passes as done (263 first-F4).
     public static func posted(_ data: JSONValue) -> HandsError? {
         guard let step = data["steps"]?.array?.first(where: { $0["mechanism"]?.string == "physical_synthetic" }) else { return nil }
         let label = step["label"]?.string ?? "a physical step"
@@ -155,7 +155,7 @@ public enum EngineVerdict {
     public static func suggestion(_ engine: String) -> String {
         if engine.contains("list-windows") { return "Run `computer_windows` for the current ids." }
         // The engine's own advice for a field with no text write is "clipboard-set and the app's paste shortcut": both reach
-        // the general pasteboard, which is Donovan's. Only that advice is replaced (198 r1 first-F6).
+        // the general pasteboard, which is the user's. Only that advice is replaced (198 r1 first-F6).
         if ["clipboard-set", "set_clipboard", "paste shortcut", "cmd+v"].contains(where: { engine.localizedCaseInsensitiveContains($0) }) {
             return "This field takes no text through accessibility. Try set-value on it, or click_at into it and press the keys one by one; the Mac's clipboard is not used."
         }

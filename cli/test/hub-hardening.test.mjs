@@ -159,7 +159,7 @@ test("many slow unfinished initialize bodies hit the caps (429) and memory stays
 	};
 	// One caller: its cap of 8 sessions-or-initializes holds before any body is read.
 	const one = createToken(hub, "one", "skills.read");
-	// Only a 429 counts: a reset that lost it (issue baney75/local-studio#2) is a failure on every platform.
+	// Only a 429 counts: a reset that lost it is a failure on every platform.
 	const isRefusal = (x) => x === 429;
 	const refused = (outcomes) => outcomes.filter(isRefusal).length;
 	// A floor keeps the hub's time to read bodies. The refusals come within one 50 ms look (6 of 6 runs, 2026-11-15), so

@@ -82,7 +82,7 @@ const HIT_PAGE = `<!doctype html><title>Local Studio hits</title><style>body{fon
 // row, a checkbox under its label's artwork, a card's overlay link, an off-screen control, and a
 // frame under a banner in its parent page.
 const R = "document.getElementById('r').textContent";
-const LONG = "notifications@github.com [baney75/local-studio] Pull request review requested on a very long subject line number ";
+const LONG = "notifications@github.com [gildrb/local-studio] Pull request review requested on a very long subject line number ";
 const HIT2_PAGE = `<!doctype html><title>Local Studio hits 2</title><style>body{font:16px sans-serif}</style>
 <ul><li id="mail">${LONG}1 <button onclick="${R}='archived 1'">Archive mail</button></li></ul>
 <button onclick="document.getElementById('mail').firstChild.textContent='${LONG}2 '">Next mail</button>
@@ -645,18 +645,18 @@ test("open a page, snapshot, type, click and read back through MCP", async () =>
 	assert.ok(inputRef, `no textbox ref in snapshot:\n${snapshot}`);
 	assert.ok(buttonRef, `no Greet button ref in snapshot:\n${snapshot}`);
 
-	await tool("type", { ref: inputRef, text: "Donovan" });
+	await tool("type", { ref: inputRef, text: "Alice" });
 	await tool("click", { ref: buttonRef });
 
 	const text = await until(
 		async () => {
 			const t = await tool("get_page_text");
-			return t.includes("Hello, Donovan!") ? t : undefined;
+			return t.includes("Hello, Alice!") ? t : undefined;
 		},
 		10_000,
 		"the greeting",
 	);
-	assert.match(text, /Hello, Donovan!/);
+	assert.match(text, /Hello, Alice!/);
 });
 
 // The case that broke the chat, over MCP: a 400-page PDF is searched, not read whole. The search names the pages by

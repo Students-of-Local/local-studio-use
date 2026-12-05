@@ -98,7 +98,7 @@ What "update" does depends on how the helper runs (the install mode):
 ### Checkout mode
 
 This mode updates a checkout in place, from its own remote: the one the native host runs from. A checkout of
-baney75/local-studio keeps updating, and `local-studio-browser doctor` says where the project moved. A copy of the helper
+gildrb/local-studio keeps updating, and `local-studio-browser doctor` says where the project moved. A copy of the helper
 inside the Local Studio app is not a checkout and is left to `local-studio-browser update`.
 
 The checkout is the folder the native host runs from (its `cli/dist/index.js`). The host
@@ -201,7 +201,7 @@ answer no and use `git pull`, `./scripts/setup-siblings.sh`, `npm run build` and
 
 ## What an update checks before it touches a file
 
-1. **The release list.** It reads the `browser-v<version>` tags of baney75/local-studio and takes the highest version
+1. **The release list.** It reads the `browser-v<version>` tags of gildrb/local-studio and takes the highest version
    on the channel that has a non-draft release, counting only releases that carry a `local-studio-browser-<version>` asset. To update in
    place it needs `local-studio-browser-<version>.zip`, `SHA256SUMS` and `SHA256SUMS.minisig`, and refuses a
    release without all three. A release `.github/workflows/browser-release.yml` built has per-OS archives

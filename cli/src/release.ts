@@ -11,7 +11,7 @@
  *
  * The check is as strong as the program that runs it: a tampered archive could carry a `local-studio-browser` that skips it. To
  * check before running anything from the download, run
- * `gh attestation verify <archive> --repo baney75/local-studio --signer-workflow baney75/local-studio/.github/workflows/browser-release.yml`
+ * `gh attestation verify <archive> --repo gildrb/local-studio --signer-workflow gildrb/local-studio/.github/workflows/browser-release.yml`
  * first, or run this from a copy already installed (an upgrade does exactly that).
  */
 

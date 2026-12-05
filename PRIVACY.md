@@ -133,4 +133,4 @@ creditworthiness or for lending.
 
 ## Contact
 
-Questions and requests: https://github.com/baney75/local-studio/issues
+Questions and requests: https://github.com/gildrb/local-studio/issues

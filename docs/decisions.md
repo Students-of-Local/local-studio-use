@@ -50,7 +50,7 @@ for gpt-6.1-sol, as the existing field note documents.
 ## D5. Bug report transport (DC-13)
 
 Owner, 2026-10-25: GitHub issues filed through the user's own `gh` sign-in on
-baney75/local-studio. Reports are de-duplicated by a fingerprint of the scrubbed error (an
+gildrb/local-studio. Reports are de-duplicated by a fingerprint of the scrubbed error (an
 open issue with the same fingerprint gets a comment instead of a new issue). Off by
 default. Without `gh` signed in, the report falls back to the prefilled issue link the
 user submits.
@@ -498,7 +498,7 @@ like notion, it should make said skill, review it, and submit it for review to b
 then synced amongst those who use local-studio-browser." Defaults chosen:
 
 - **Where they live.** `community/skills/<name>/SKILL.md` and `community/cases/<name>.jsonl` in
-  baney75/local-studio, beside but apart from the built-in `skills/`. They are not compiled into the
+  gildrb/local-studio, beside but apart from the built-in `skills/`. They are not compiled into the
   CLI or the extension; they reach users only through the signed catalog. A community skill
   can't take a built-in skill's name.
 - **Scope instead of new frontmatter.** A required `## Sites` section names the sites (D1 keeps
@@ -564,7 +564,7 @@ then synced amongst those who use local-studio-browser." Defaults chosen:
 
 Owner, 2026-10-28: "Make it so people can LEGALLY connect to their coding subs like codex claude
 code ect ... follow the TOS exactly do none get banned." He approved registering a Local Studio GitHub
-OAuth App under baney75 ("Yes, register it"), chose "Build it" for ChatGPT, and asked to "review
+Local Studio OAuth App ("Yes, register it"), chose "Build it" for ChatGPT, and asked to "review
 and merge the codex login and copilot login thing". Sources and details: `docs/auth-policy.md`.
 
 - **Two sign-ins, each on the provider's documented third-party route.** OpenAI: Sign in with
@@ -633,7 +633,7 @@ Owner, 2026-11-01: get the MCP working for claude.ai, grok.com, Grok Bot and Cha
 - claude.ai, ChatGPT and grok.com call a connector from their own servers and can't send a
   static bearer header (ChatGPT supports only no auth or OAuth). So `local-studio-browser serve
   --public-url` adds an OAuth 2.1 authorization server, ported from Waypost's (`src/oauth.ts`
-  in baney75/waypost), which already works with claude.ai. Static `tkr_` tokens stay for header
+  in waypost), which already works with claude.ai. Static `tkr_` tokens stay for header
   clients such as Grok Bot (`~/.grok/config.toml`, `url` plus a bearer header).
 - One owner, so approval is a passcode on the consent page, not an account. The owner picks the
   grant's scopes there from the same SCOPES (D9); still no wildcard. Default ticks cover
@@ -653,7 +653,7 @@ Owner, 2026-11-01: get the MCP working for claude.ai, grok.com, Grok Bot and Cha
 - The passcode field is a masked text field with `autocomplete="one-time-code"`, so a password
   manager in the browser Local Studio drives won't fill it for an agent tab. Blocking agent tabs
   from the approval page in the extension is a follow-up.
-- Tailscale Funnel can't be the public route on Donovan's tailnet: Tailnet Lock rejects Funnel
+- Tailscale Funnel can't be the public route on a locked tailnet: Tailnet Lock rejects Funnel
   ingress (field note `lab-a/tailscale-funnel-never-reachable-on-a-tailnet-lock-tailnet`).
   The free route is a Cloudflare named tunnel (every account includes 1,000 at no cost) on an
   always-on host, reaching the browser's computer over the tailnet. A quick tunnel won't do:
@@ -681,7 +681,7 @@ setup` (docs/remote.md) is the one command for it.
 
 ## D32. Many devices behind one hub, still single-owner (Claude, 2026-11-02)
 
-Owner, 2026-11-02: one public URL (for example `https://local-studio-browser.dbaney.com/mcp`) that claude.ai,
+Owner, 2026-11-02: one public URL (for example `https://local-studio-browser.example.com/mcp`) that claude.ai,
 ChatGPT and grok.com add once, with any number of his own computers behind it.
 
 - `local-studio-browser hub setup` turns an always-on box into the hub. It needs no browser. It serves the D30
@@ -1939,7 +1939,7 @@ rename and expected a minisigned zip that release.yml doesn't publish.
   another host.
 - The welcome learns the helper's state from `chrome.storage.session` (`local-studio.hostConnected`), written by the
   worker when a host first talks and when the port closes, so it changes without a reload.
-- The updater reads baney75/local-studio and counts only releases with a `local-studio-browser-<version>` asset. A release with only
+- The updater reads gildrb/local-studio and counts only releases with a `local-studio-browser-<version>` asset. A release with only
   release.yml's attested archives is reported by the check, and `update` refuses to install it in place and prints the
   one command. It doesn't install attested archives itself: that needs the channel design #13 waits on.
 
@@ -1973,7 +1973,7 @@ route with the same exact paths: a Cloudflare ingress of its nine paths then 404
 443. Aliases let the joined route keep answering an older name, with OAuth and tokens bound to each host.
 
 **Why.** Two tunnels on one machine fight for the port, the DNS name and the sign-in; one owner and exact paths let both
-apps share one address without either catching the other's traffic. Design: baney75/local-studio `docs/tunnel.md`.
+apps share one address without either catching the other's traffic. Design: gildrb/local-studio `docs/tunnel.md`.
 
 **Proof.** `cli/test/one-tunnel.test.mjs`, and a live `remote setup --tailnet` with `remote test` passing.
 
@@ -2344,9 +2344,9 @@ sign. The helper linked agent-desktop's engine as a dylib beside it.
 and a grant to the app it runs under (Terminal) is unaffected. Keeping the hardened runtime intact matters more than a
 second file's convenience, for a program that can read and act on every window.
 
-## D69. A sign-in an agent needs is typed by the person, in a window of the extension's own (Donovan, 2026-11-24)
+## D69. A sign-in an agent needs is typed by the person, in a window of the extension's own (maintainer, 2026-11-24)
 
-**Problem.** An agent that reaches a sign-in form had one way on: hand the whole tab to the person. Donovan: "An agent can
+**Problem.** An agent that reaches a sign-in form had one way on: hand the whole tab to the person. Maintainer: "An agent can
 type a password into a field, a secure field pops up for the user to type in their password and username."
 
 **Decision.** `tabs_show` takes `username_ref` and `password_ref`. The extension checks the fields, then opens a small
@@ -2384,7 +2384,7 @@ tab moved to another site; one field alone).
 
 **Context.** The owner wants one click: a person makes their own free relay on their own Cloudflare
 account. Tailscale Funnel needs a Tailscale account and an admin's yes; a Cloudflare tunnel with a fixed name needs a
-domain. The relay Worker in baney75/local-studio-tunnels (`relay/`) needs neither: its address is
+domain. The relay Worker in gildrb/local-studio-tunnels (`relay/`) needs neither: its address is
 `<name>.<subdomain>.workers.dev`, and a connector on this computer dials out to it.
 
 **Decision.**
@@ -2405,7 +2405,7 @@ domain. The relay Worker in baney75/local-studio-tunnels (`relay/`) needs neithe
 - A new key each run means a `remote.json` copied elsewhere stops working at the next setup.
 - Leaving the Worker matches the Cloudflare tunnel route, which leaves its tunnel and record.
 
-## D71. The browser keeps no list, lint or copy of the skills (Donovan's skill store spec, 2026-11-24; details by Claude, 2026-11-25)
+## D71. The browser keeps no list, lint or copy of the skills (skill store spec, 2026-11-24; details by Claude, 2026-11-25)
 
 **Context.** Local Studio has one skill store, searched by `skill_search`. The browser had its own: 43 skills compiled into
 the CLI, a catalog, a lint with red-team tests, and `local-studio-browser skill` to install copies in other agents' folders.
@@ -2428,9 +2428,9 @@ the CLI, a catalog, a lint with red-team tests, and `local-studio-browser skill`
 
 **Proof.** `cli/test/skill.test.mjs`, `cli/test/skills.test.mjs`, and `scripts/tests/skills-recall-test.sh` at the root.
 
-## D72. The panel and Settings show less, and a model is connected from the home screen (Donovan, 2026-11-25; details by Claude)
+## D72. The panel and Settings show less, and a model is connected from the home screen (maintainer, 2026-11-25; details by Claude)
 
-**Context.** Donovan: "All of the ui and ux needs to be less cluttered" and easier to link subscriptions to, with the skills
+**Context.** Maintainer: "All of the ui and ux needs to be less cluttered" and easier to link subscriptions to, with the skills
 organized. The panel had a welcome dialog, eleven settings tabs built at once, and provider sign-in three clicks deep.
 
 **Decision.**
@@ -2446,9 +2446,9 @@ organized. The panel had a welcome dialog, eleven settings tabs built at once, a
 **Proof.** `cli/test/e2e-panel.test.mjs` (home list, sections readable at 320 px, Esc path), `test/privacy-hosts.test.mjs`,
 `scripts/settings-speed.mjs` against its floor.
 
-## D73. Agents restyle sites, the person undoes it in one click, and the changes outlive the browser (Donovan, 2026-11-25; details by Claude)
+## D73. Agents restyle sites, the person undoes it in one click, and the changes outlive the browser (maintainer, 2026-11-25; details by Claude)
 
-**Context.** Donovan asked that agents easily modify sites and save it, "maybe it modifies an x feed for someone, or youtube, or
+**Context.** Maintainer asked that agents easily modify sites and save it, "maybe it modifies an x feed for someone, or youtube, or
 colors or themes, few clicks as possible to use and strong link to local studio". Hide, block, filter and script existed;
 colors and layout needed a script, which is off until the person turns it on.
 
@@ -2471,9 +2471,9 @@ over raw CSS, misses the next way to fetch. One document for the file, export an
 
 **Proof.** `test/site-styles.test.mjs`, `test/site-edits.test.mjs`, `test/site-saved.test.mjs`, `cli/test/sites.test.mjs`, `cli/test/e2e-panel.test.mjs` ("Change this site").
 
-## D74. Agents open settings pages, and their buttons act only on the person's click (Donovan, 2026-11-25; details by Claude)
+## D74. Agents open settings pages, and their buttons act only on the person's click (maintainer, 2026-11-25; details by Claude)
 
-**Context.** Donovan: "make it so agents can open settings menus for them", and "agents can provide links to do actions on the individuals mac
+**Context.** Maintainer: "make it so agents can open settings menus for them", and "agents can provide links to do actions on the individuals mac
 or open things".
 
 **Decision.**
@@ -2488,9 +2488,9 @@ or open things".
 
 **Proof.** `test/links.test.mjs`, `cli/test/open-link.test.mjs`, `cli/test/e2e-panel.test.mjs` ("an agent opens the browser's and the panel's settings").
 
-## D75. Side panel chats and Local Studio threads are one list (Donovan, 2026-11-25; details by Claude)
+## D75. Side panel chats and Local Studio threads are one list (maintainer, 2026-11-25; details by Claude)
 
-**Context.** Donovan: "make it so the sessions in the extension sync with the local studio app".
+**Context.** Maintainer: "make it so the sessions in the extension sync with the local studio app".
 
 **Decision.**
 - A panel chat is a session file `browser-<id>` in the app's sessions folder, written by the host while the app has it closed. Once the app
@@ -2503,9 +2503,9 @@ or open things".
 
 **Proof.** `test/chat-sync.test.mjs`, `cli/test/chat-sync.test.mjs`, `cli/test/e2e-chat-sync.test.mjs` (with a real Eukhe).
 
-## D76. Models and chats are pages, and settings are one kit of rows (Donovan, 2026-11-25; details by Claude)
+## D76. Models and chats are pages, and settings are one kit of rows (maintainer, 2026-11-25; details by Claude)
 
-**Context.** Donovan: "Hill climb the design", "this needs to be easy to use". Earlier: "full screen with a back arrow, NOT a weird overlay thing".
+**Context.** Maintainer: "Hill climb the design", "this needs to be easy to use". Earlier: "full screen with a back arrow, NOT a weird overlay thing".
 
 **Decision.**
 - The model picker and Past chats are full pages. The model page starts with the free choice and recent models, then connected providers.

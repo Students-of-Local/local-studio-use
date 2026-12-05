@@ -1,5 +1,5 @@
 /**
- * One public route per machine (docs/decisions.md, D59; baney75/local-studio docs/tunnel.md). The Local Studio app owns it on every route
+ * One public route per machine (docs/decisions.md, D59; gildrb/local-studio docs/tunnel.md). The Local Studio app owns it on every route
  * (cloudflare, tailnet): it carries browser use's nine paths to serve and the app's two to local-studio-serve, and anything
  * else is a 404. The app writes the route record, `<Local Studio data dir>/tunnel/route.json`; this helper only reads it, to join
  * that route (`remote join`). A machine without the app keeps browser use's own route, with the same exact paths.

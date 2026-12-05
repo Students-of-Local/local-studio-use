@@ -43,7 +43,7 @@ The best value in each row is in bold.
 
 ### Install
 
-- Local Studio: `install.sh, the one command that release had` (release 1.4.0), 3 steps (run the one install command; load the unpacked extension; add the MCP server to the agent). Source: https://github.com/baney75/local-studio#install
+- Local Studio: `install.sh, the one command that release had` (release 1.4.0), 3 steps (run the one install command; load the unpacked extension; add the MCP server to the agent). Source: https://github.com/gildrb/local-studio#install
 - agent-browser: `agent-browser@0.43.0`, 3 steps (npm install -g agent-browser; agent-browser install, which downloads Chrome for Testing; add its skill or an AGENTS.md line to the agent). Source: https://github.com/vercel-labs/agent-browser#install
 - browse: `@opencode/browse@0.1.5`, 2 steps (run the install script, which adds the MCP server to the agent; add the extension from the Chrome Web Store). Source: https://github.com/anomalyco/browse#install
 - Chrome DevTools MCP: `chrome-devtools-mcp@1.13.0`, 1 step (add the MCP server to the agent with npx). Source: https://github.com/ChromeDevTools/chrome-devtools-mcp#getting-started

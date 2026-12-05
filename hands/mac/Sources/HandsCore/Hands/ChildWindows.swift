@@ -38,7 +38,7 @@ public struct ChildWindowFacts: Equatable, Sendable {
     public var window: HandsWindow { HandsWindow(id: id, pid: pid, app: app, bundle: bundle, title: title, workspace: nil) }
 }
 
-/// Which windows the host does not place an agent may still use (Donovan, 2026-11-10: "if a window pops up and it
+/// Which windows the host does not place an agent may still use (the user, 2026-11-10: "if a window pops up and it
 /// needs to press something on that window it should be able too"). A child window W is usable, with the scope of its
 /// parent, only when all of these hold:
 ///
@@ -46,12 +46,12 @@ public struct ChildWindowFacts: Equatable, Sendable {
 ///    placed like any other) and never a menu; and W's process has at least one window the agent may use now.
 /// 2. Ownership is plain: every placed window of that process is one the agent may use, or W first appeared within
 ///    10 s after an action by this agent session on a window of that process (`ChildAttribution`). An app split between
-///    the agent workspace and Donovan's can raise a dialog for his window; the agent never gets that one. A child whose
+///    the agent workspace and the user's can raise a dialog for his window; the agent never gets that one. A child whose
 ///    window is known and not one the agent may use is refused whatever the timing says.
 /// 3. W is not an Open or Save panel (refused with `PanelDetector.refusal`), and not a system authentication, password,
 ///    keychain or permission prompt (SecurityAgent, coreauthd, UserNotificationCenter, TCC).
 /// 4. The in-use rule is unchanged: the child counts as its app, and it is never on the agent workspace, so its
-///    actions wait while Donovan uses the app.
+///    actions wait while the user uses the app.
 public enum ChildWindowRule {
     /// How long after an action a new child window counts as that action's.
     public static let attributionWindow: TimeInterval = 10
@@ -119,7 +119,7 @@ public enum ChildWindowRule {
     public static func noSheetToCheck(sheets: Int?) -> Bool { sheets == 0 }
 
     /// A placed window that holds a sheet (with or without a window number of its own) on an app split between the agent and
-    /// Donovan: its snapshot and refs reach the sheet, so the window is usable only while every sheet on it is one this
+    /// The user: its snapshot and refs reach the sheet, so the window is usable only while every sheet on it is one this
     /// session's action raised. Unsure counts as not.
     public static func sheetOnWindowRefusal(window w: HandsWindow, sheetsAttributed: [Bool], split: Bool) -> HandsError? {
         guard split, sheetsAttributed.contains(false) else { return nil }
@@ -181,14 +181,14 @@ public enum ChildWindowRule {
         let ofPid = placed.filter { $0.window.pid == c.pid }
         let all = !ofPid.isEmpty && ofPid.allSatisfy { $0.scope.allowed }
         // A sheet or dialog whose window is known belongs to that window: when it is not one the agent may use, the child
-        // is Donovan's, whoever acted last. Attribution only settles a child whose window is unknown.
+        // is the user's, whoever acted last. Attribution only settles a child whose window is unknown.
         if let p = c.parent, !usable.contains(where: { $0.window.id == p }) {
             return .refused(.ownership, HandsError(.outsideAgentWorkspace,
                 "window \(c.id) is a \(kindName) of \(c.app) on window \(p), which is not one you may use, so it is the person's (rule 2)",
                 suggestion: "Leave it for the person. Work in a window of yours meanwhile.", retry: .never))
         }
         // A child whose window is unknown is the agent's only when every window of that process is: on a split app it may
-        // be Donovan's, whatever the timing says.
+        // be the user's, whatever the timing says.
         if c.parent == nil, !all {
             return .refused(.ownership, HandsError(.outsideAgentWorkspace,
                 "window \(c.id) is a \(kindName) of \(c.app), which also has windows you may not use, and which window it belongs to is unknown, so it may be the person's (rule 2)",
@@ -352,7 +352,7 @@ public enum ChildLook {
 }
 
 /// One row of `windows` for a child window: what it is, which window it belongs to, whether the app waits on it, and,
-/// when it is refused, why (without its title, which may be Donovan's).
+/// when it is refused, why (without its title, which may be the user's).
 public enum ChildWindowList {
     public static func entry(_ c: ChildWindowFacts, decision: ChildWindowRule.Decision, inUse: InUseState) -> JSONValue {
         var o: [String: JSONValue] = ["id": .int(Int(c.id)), "pid": .int(Int(c.pid)), "app": .string(c.app), "workspace": .null,
@@ -566,7 +566,7 @@ public enum WorkspaceVerbs {
     }
 
     /// `move`: onto the agent workspace only. A window already there just stays (or takes `frame`); a lent or Full Access
-    /// window comes off Donovan's workspace, never from under him (`sourceShown`: its own workspace is on a display); never
+    /// window comes off the user's workspace, never from under him (`sourceShown`: its own workspace is on a display); never
     /// onto a workspace he is looking at; never a child window.
     public static func moveRefusal(window w: HandsWindow, scope: ScopeDecision, agentWorkspace: Int?, agentShown: Bool, sourceShown: Bool) -> HandsError? {
         if case .denied(let e) = scope { return e }
@@ -662,7 +662,7 @@ public struct WorkspaceRow: Equatable, Sendable {
 
 public enum WorkspaceList {
     /// `workspaces`: every workspace (which one is the agent's, which are shown) and, for each window the agent may use,
-    /// where it is. Counts only, never the titles of Donovan's windows.
+    /// where it is. Counts only, never the titles of the user's windows.
     public static func json(rows: [WorkspaceRow], agentWorkspace: Int?, access: AgentAccessMode,
                             usable: [(window: HandsWindow, scope: ScopeDecision)]) -> JSONValue {
         .object([
@@ -740,7 +740,7 @@ public struct MutationTarget: Equatable, Sendable {
     /// The window now; nil when it is gone.
     public var live: HandsWindow?
     public var scope: ScopeDecision
-    /// The in-use refusal when Donovan is using the app now.
+    /// The in-use refusal when the user is using the app now.
     public var inUse: HandsError?
     /// sol-F1: the inspection refusal read in the same pass (a sheet that isn't the session's, an outside document, a file panel).
     public var inspection: HandsError?

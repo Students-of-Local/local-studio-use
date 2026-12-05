@@ -25,7 +25,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	say(id, { content: [{ type: "text", text: readFileSync(dir + "/answer", "utf8") }] });
 });
 `;
-const INSTAGRAM = 'instagram (Donovan): Post and reply | parts: Post; Reply | for: instagram.com\n\nskill_read {"name": ...} reads one.';
+const INSTAGRAM = 'instagram (personal): Post and reply | parts: Post; Reply | for: instagram.com\n\nskill_read {"name": ...} reads one.';
 const frame = (m) => {
 	const body = Buffer.from(JSON.stringify(m));
 	const head = Buffer.alloc(4);

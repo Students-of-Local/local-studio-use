@@ -224,7 +224,7 @@ tunnel, credentials-file and log lines as they are.
 ## One tunnel with the app
 
 On a computer with the Local Studio app, the app owns the one tunnel, on every route (Cloudflare or tailnet), and
-browser use joins it. The design is in `docs/tunnel.md` (baney75/local-studio). The app writes the route
+browser use joins it. The design is in `docs/tunnel.md` (gildrb/local-studio). The app writes the route
 record, `$LOCAL_STUDIO_DATA_DIR/tunnel/route.json` (else `~/.local-studio/tunnel/route.json`):
 
 ```json
@@ -246,7 +246,7 @@ Browser use only reads it and never creates that folder. The route carries eleve
   folder alone proves nothing (`install --local-studio` makes one). Funnel, no route, `--public-url`, and a re-run on
   this install's own Funnel, Cloudflare or relay route stay browser use's own setup; `remote join` moves that route.
 - The app's Cloudflare route runs on your own Cloudflare account; `local-studio tunnel byo` gives the steps
-  ([its guide](https://github.com/baney75/local-studio/blob/main/docs/tunnel.md#your-own-cloudflare-tunnel-step-by-step)).
+  ([its guide](https://github.com/gildrb/local-studio/blob/main/docs/tunnel.md#your-own-cloudflare-tunnel-step-by-step)).
   A `local-studio` that answers no JSON (a build from before tunnel setup) leaves browser use its own route. One that answers
   JSON and fails is a refusal with code `local_studio`.
 - Setup through the app makes the passcode and connect code the way its own setup does: a passcode unless
@@ -735,10 +735,10 @@ on that device for this session (once, then reused, and closed when this session
 - The second session gets the caller's own scopes, narrowed by that device's own cap on the device,
   as any new session is. What the session's first device allows never carries over.
 - The hub checks the target's cap before it sends anything, and refuses a tool outside it:
-  `Parish1 doesn't allow computer.act (allows: browser.read, ...). Only its owner can add it, on Parish1.`
-- An offline device: `Chapel1 is offline (last seen 2026-11-10 14:02). Nothing was sent. Online now: Mac, Parish1.`
-  A name the hub doesn't know: `No device called "X". Devices: Mac, Parish1, Chapel1.`
-- A device that drops while the call runs: `Parish1 went offline while this call ran. The action may
+  `Workstation doesn't allow computer.act (allows: browser.read, ...). Only its owner can add it, on Workstation.`
+- An offline device: `Laptop is offline (last seen 2026-11-10 14:02). Nothing was sent. Online now: Mac, Workstation.`
+  A name the hub doesn't know: `No device called "X". Devices: Mac, Workstation, Laptop.`
+- A device that drops while the call runs: `Workstation went offline while this call ran. The action may
   have landed: read it back before you repeat it.`
 - Each of these is a tool result marked as an error, never an HTTP failure, so the session stays.
 - A call that still names another device when it reaches one (an older hub, or a JSON-RPC batch, which

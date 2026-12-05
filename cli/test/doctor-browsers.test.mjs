@@ -163,7 +163,7 @@ test("first-F6/sol-F5: the repair command for a two-word browser is quoted", { s
 	assert.equal(beta.fix, "local-studio-browser install --browser 'Chrome Beta'");
 });
 
-// Twice on Donovan's Mac an old npm-linked copy rewrote the launchers. They still ran, so doctor passed, while the
+// Previously an old npm-linked copy could rewrite the launchers. They still ran, so doctor passed, while the
 // panel talked to old code that called a valid remote.json unreadable.
 test("a launcher that runs an older copy of the helper fails doctor, with install --force as the fix", async () => {
 	const name = (await doctor()).find((c) => c.id.startsWith("host:")).id.slice("host:".length);

@@ -234,7 +234,7 @@ Chromium (`cli/test/e2e-feed-filter.test.mjs` fails over 50 ms).
 ## Sessions and tab groups
 
 Each agent works in a session: its own tab group, titled with the agent and the project,
-for example **Local Studio · claude · dbaney.com**. The group is how you see what an agent is
+for example **Local Studio · claude · example.com**. The group is how you see what an agent is
 doing, and what you do to it means something:
 
 | You | Local Studio |
@@ -629,19 +629,6 @@ node media/brand/build.mjs              # regenerate the icons from docs/brand
 the rules coding agents follow in this repo. The brand (mark, palette, type, voice) is
 documented in [media/brand/BRAND.md](media/brand/BRAND.md).
 
-## Support Local Studio
-
-Local Studio is free and open source, and it will stay that way. If it saves you time, you can
-help pay the developer program fees that let Donovan's free software install without
-warnings. Every dollar in and out is listed on [dbaney.com/support](https://dbaney.com/support/).
-
-- [Give any amount](https://donate.stripe.com/fZubJ00IU6ys4Cu3GC0oM00) (card, Apple Pay or Google Pay through Stripe)
-- [Sponsor on GitHub](https://github.com/sponsors/baney75) (no fee, can repeat monthly)
-
-Gifts go to Donovan personally and aren't tax-deductible. Nothing is locked behind them.
-Free ways to help count as much: a clear bug report, a star, or telling someone who would
-use it.
-
 ## Credits
 
 - **[0xSero](https://github.com/0xSero)**, [0xSero/sitegeist](https://github.com/0xSero/sitegeist):
@@ -653,13 +640,10 @@ use it.
   the original Sitegeist extension, its side panel agent and tools, and the
   [pi](https://github.com/badlogic/pi-mono) and [mini-lit](https://github.com/badlogic/mini-lit)
   libraries it runs on.
-- **Local Studio's browser and computer use** ([baney75/local-studio](https://github.com/baney75/local-studio/tree/main/browser)), by Donovan Baney:
-  the name and brand, `local-studio-browser setup` and `doctor`, the Helium host registration, the MCP
-  polish and the end-to-end test, the skills, the source library,
-  private mode and bug reports, scoped remote MCP, signed updates, and the API-keys-only
-  sign-in policy.
-- Fonts: Instrument Sans, Instrument Serif and JetBrains Mono, all under the SIL Open Font
-  License.
+- **Local Studio browser and computer use** ([gildrb/local-studio](https://github.com/gildrb/local-studio/tree/main/browser)):
+  the Local Studio integration, `local-studio-browser setup` and `doctor`, Helium host registration,
+  MCP tooling and end-to-end tests, skills, source library, private mode and bug reports,
+  scoped remote MCP, signed updates, and the sanctioned sign-in policy.
 
 ## License
 
