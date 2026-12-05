@@ -873,7 +873,14 @@ export const handlers: Record<string, Handler> = {
 		const tabId = num(params, "tabId");
 		if (tabId === undefined)
 			throw new BridgeError(ERR.BAD_PARAMS, "tabId is required (tabs_context lists your tabs)");
-		await ctx.session.closeTab(tabId);
+		const outcome = await ctx.session.closeTab(tabId);
+		if (outcome.released) {
+			return {
+				released: tabId,
+				closed: false,
+				note: "Released this shared user tab instead of closing it so the user's work stays open.",
+			};
+		}
 		return { closed: tabId };
 	},
 
