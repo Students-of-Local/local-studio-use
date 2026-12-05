@@ -346,11 +346,17 @@ function settleProbe(
 		const token = /(^|[-_])(skeleton|shimmer|spinner)([-_]|$)|^(is-)?loading$/i;
 		let busy = "";
 		const marked = document.querySelectorAll(
-			"[aria-busy=true],[class*=skeleton i],[class*=shimmer i],[class*=spinner i],[class*=loading i]",
+			"[aria-busy=true],[role=progressbar],progress,[class*=skeleton i],[class*=shimmer i],[class*=spinner i],[class*=loading i]",
 		);
 		for (let i = 0; i < marked.length && i < 200 && !busy; i++) {
 			const el = marked[i];
-			if (el.getAttribute("aria-busy") !== "true" && !Array.from(el.classList).some((c) => token.test(c))) continue;
+			const isProgress = el.getAttribute("role") === "progressbar" || el.tagName === "PROGRESS";
+			if (
+				el.getAttribute("aria-busy") !== "true" &&
+				!isProgress &&
+				!Array.from(el.classList).some((c) => token.test(c))
+			)
+				continue;
 			const r = el.getBoundingClientRect();
 			if (
 				r.width === 0 ||

@@ -9,6 +9,7 @@ export interface FindNode {
 	name: string;
 	value?: string;
 	href?: string;
+	context?: string;
 	visible?: boolean;
 }
 
@@ -19,6 +20,7 @@ function score(node: FindNode, query: string, words: string[]): { points: number
 	const name = node.name.toLowerCase();
 	const role = node.role.toLowerCase();
 	const value = (node.value ?? "").toLowerCase();
+	const context = (node.context ?? "").toLowerCase();
 	const href = (node.href ?? "").toLowerCase();
 	let points = 0;
 	let direct = false;
@@ -44,6 +46,10 @@ function score(node: FindNode, query: string, words: string[]): { points: number
 		}
 		if (value.includes(w)) {
 			points += 4;
+			direct = true;
+		}
+		if (context.includes(w)) {
+			points += 8;
 			direct = true;
 		}
 		if (href.includes(w)) points += 1;

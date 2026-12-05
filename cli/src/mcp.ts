@@ -951,11 +951,13 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"drag",
 		{
 			title: "Drag",
-			description: "Press, move and release the mouse between two points of your latest screenshot: draw shapes, move items, connect arrows. Example: {\"from\":{\"x\":200,\"y\":200},\"to\":{\"x\":360,\"y\":300}}",
+			description: "Drag between two elements (fromRef/toRef) or screenshot points (from/to). Example: {\"fromRef\":\"e1\",\"toRef\":\"e5\"}",
 			inputSchema: {
 				tabId,
-				from: z.object({ x: z.number(), y: z.number() }).describe("Start, screenshot pixels"),
-				to: z.object({ x: z.number(), y: z.number() }).describe("End, screenshot pixels"),
+				from: z.object({ x: z.number(), y: z.number() }).optional().describe("Start pixels"),
+				to: z.object({ x: z.number(), y: z.number() }).optional().describe("End pixels"),
+				fromRef: z.string().optional().describe("Start ref"),
+				toRef: z.string().optional().describe("End ref"),
 			},
 		},
 		(args) => call("drag", args),
@@ -964,11 +966,11 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"actions",
 		{
 			title: "Run several input steps",
-			description: "Up to 40 input steps in one call, optionally ending with a screenshot: for canvas apps and multi-step input instead of one call per key. Step kinds: press, click ({x,y}|{ref}|{selector}, clickCount), doubleClick, drag ({from,to}), type, hover, scroll ({dx,dy}|{to}), wait (ms); x/y are pixels of your latest screenshot. Steps are settleMs apart (default 80); the run stops at the first failing step. Example: {\"steps\":[{\"press\":\"r\"},{\"drag\":{\"from\":{\"x\":200,\"y\":200},\"to\":{\"x\":360,\"y\":300}}},{\"type\":\"Start\"},{\"press\":\"Escape\"}],\"screenshot\":true}",
+			description: "Up to 40 steps in one call, optionally with a screenshot: batch form fills or canvas input. Kinds: fill, click, doubleClick, press, type, paste, drag, hover, scroll, wait. Stops on error and reports changes. Example: {\"steps\":[{\"fill\":{\"ref\":\"e1\",\"value\":\"Ada\"}},{\"click\":{\"ref\":\"e5\"}}]}",
 			inputSchema: {
-				steps: z.array(z.record(z.string(), z.any())).min(1).max(40).describe("Each step is an object with one key, e.g. {\"press\":\"Enter\"}; no on_dialog: use a single click or press"),
-				screenshot: z.boolean().optional().describe("Return a screenshot after the last step"),
-				settleMs: z.number().int().optional().describe("Pause between steps in ms (default 80)"),
+				steps: z.array(z.record(z.string(), z.any())).min(1).max(40).describe("Steps, each {kind: args}; no on_dialog"),
+				screenshot: z.boolean().optional().describe("Screenshot after last step"),
+				settleMs: z.number().int().optional().describe("Step pause in ms (default 25)"),
 				tabId,
 			},
 		},
@@ -978,9 +980,25 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 					steps: number;
 					/** Set when a step opened a dialog: what it is and how to answer it. */
 					note?: string;
+					changes?: unknown;
+					effect?: unknown;
+					settled?: boolean;
+					waitingOn?: string;
+					newTabs?: unknown;
+					downloads?: unknown;
 					screenshot?: { data: string; mimeType: string; width: number; height: number };
 				};
-				const content: Content[] = [{ type: "text", text: `${res.steps} steps done.${res.note ? ` ${res.note}` : ""}` }];
+				const extras: Record<string, unknown> = {};
+				if (res.changes !== undefined) extras.changes = res.changes;
+				if (res.effect !== undefined) extras.effect = res.effect;
+				if (res.settled === false) {
+					extras.settled = false;
+					if (res.waitingOn) extras.waitingOn = res.waitingOn;
+				}
+				if (res.newTabs !== undefined) extras.newTabs = res.newTabs;
+				if (res.downloads !== undefined) extras.downloads = res.downloads;
+				const summary = `${res.steps} steps done.${res.note ? ` ${res.note}` : ""}${Object.keys(extras).length ? `\n${capJson(extras)}` : ""}`;
+				const content: Content[] = [{ type: "text", text: capOutput(summary) }];
 				if (res.screenshot) {
 					content.unshift({ type: "image", data: res.screenshot.data, mimeType: res.screenshot.mimeType });
 					content.push({
@@ -1031,21 +1049,23 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"wait",
 		{
 			title: "Wait",
-			description: "Wait until text or a selector appears, the URL contains a fragment, or the page settles, instead of polling read_page; or wait a fixed ms. Example: {\"text\":\"Order confirmed\",\"timeoutMs\":15000}",
+			description: "Wait for text/selector to appear or disappear, URL match, settle, or fixed ms. Example: {\"text\":\"Order confirmed\"}",
 			inputSchema: {
 				tabId,
-				until: z.enum(["settled"]).optional().describe("No pending requests, DOM changes or loading markers"),
+				until: z.enum(["settled"]).optional().describe("No pending requests, DOM changes or loaders"),
 				selector,
-				text: z.string().optional().describe("Text that must appear on the page"),
-				urlIncludes: z.string().optional().describe("Substring the URL must contain"),
-				ms: z.number().int().optional().describe("Fixed wait in milliseconds"),
-				timeoutMs: z.number().int().optional().describe("Give up after this many ms (default 10000)"),
+				text: z.string().optional().describe("Text to appear"),
+				selectorGone: z.string().optional().describe("Selector to disappear"),
+				textGone: z.string().optional().describe("Text to disappear"),
+				urlIncludes: z.string().optional().describe("URL substring"),
+				ms: z.number().int().optional().describe("Fixed wait in ms"),
+				timeoutMs: z.number().int().optional().describe("Timeout in ms (default 10000)"),
 			},
 		},
 		async (args) => {
 			// A plain pause needs no browser: an agent waiting on a native app (computer_*) gets it with Local Studio's
 			// extension closed. The bridge would sleep the same way (src/bridge/tools.ts wait).
-			if (args.ms !== undefined && !args.until && !args.selector && !args.text && !args.urlIncludes && args.tabId === undefined) {
+			if (args.ms !== undefined && !args.until && !args.selector && !args.text && !args.selectorGone && !args.textGone && !args.urlIncludes && args.tabId === undefined) {
 				const ms = Math.max(0, Math.min(args.ms, 30000));
 				await new Promise((r) => setTimeout(r, ms));
 				return { content: text({ waited: ms }) };
