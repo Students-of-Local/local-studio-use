@@ -220,14 +220,6 @@ export async function runComputer(positional: string[], opts: { json: boolean; o
 		return report.answered ? 0 : 1;
 	}
 
-	const helper = localComputerHelper();
-	if (!helper) {
-		const msg = "local-studio-computer is not installed. Run `local-studio-browser doctor` for details.";
-		if (opts.json) printJson({ ok: false, error: msg });
-		else console.error(msg);
-		return 1;
-	}
-
 	let verb: string;
 	let argsObj: Record<string, unknown> = {};
 	if (sub === "windows") {
@@ -243,11 +235,19 @@ export async function runComputer(positional: string[], opts: { json: boolean; o
 				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
 				argsObj = parsed as Record<string, unknown>;
 			} catch {
-				throw new DriveUsageError("Tool arguments must be a JSON object, e.g. '{\"window\":\"...\"}'.");
+				throw new DriveUsageError('Tool arguments must be a JSON object, e.g. \'{"window":"..."}\'.');
 			}
 		}
 	} else {
 		throw new DriveUsageError(`Unknown computer subcommand "${sub}". Use: status, windows, call.`);
+	}
+
+	const helper = localComputerHelper();
+	if (!helper) {
+		const msg = "local-studio-computer is not installed. Run `local-studio-browser doctor` for details.";
+		if (opts.json) printJson({ ok: false, error: msg });
+		else console.error(msg);
+		return 1;
 	}
 
 	const client = new ComputerClient(helper, "local");

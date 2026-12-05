@@ -63,7 +63,7 @@ test("drive and computer commands reject missing arguments and unknown options w
 		["computer", "call"],
 		["computer", "call", "windows", "not-json"],
 	]) {
-		const r = run(args, { LOCAL_STUDIO_BROWSER_SOCKET_DIR: scratch });
+		const r = run(args, { LOCAL_STUDIO_BROWSER_SOCKET_DIR: scratch, LOCAL_STUDIO_COMPUTER_BIN: "", PATH: dirname(process.execPath) });
 		assert.equal(r.code, 2, `expected exit 2 for ${args.join(" ")}, got ${r.code}: ${r.out}${r.err}`);
 	}
 });
