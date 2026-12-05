@@ -21,6 +21,13 @@ import { veilTag } from "./veil-shared.js";
 /** After an input tool: how long the page must stay quiet, and the most a call waits. */
 export const ACTION_SETTLE = { quietMs: 300, capMs: 2500, longMs: 2000 };
 /**
+ * Quiet window when an action only mutated the DOM synchronously (zero in-flight or completed
+ * network requests, no pending/requested navigation, no loader/spinner, no new tab, no download,
+ * after a drained probe). Cuts the 300 ms wait on synchronous React/ARIA/DOM updates while
+ * keeping the full quietMs whenever any async activity occurs.
+ */
+export const DOM_QUIET_MS = 50;
+/**
  * After a click or fill the page showed no sign of reacting to: no DOM change, request, navigation or loader since the
  * action began. Waiting out the whole quiet window then only adds its 300 ms to every such action (D50). A sign that
  * comes within this time keeps the quiet window. 60 ms until D56, which drains the page's queued tasks before it looks;
@@ -63,8 +70,17 @@ const lastEnd = new Map<number, number>();
  * commits, and the old page goes on with its own loader.
  */
 const loaders = new Map<number, Map<string, string>>();
-/** Each tab's main document (its loaderId): a reload of the same URL is a new one. */
+/** Each tab's main document (its loaderId) and main frame id: a reload of the same URL is a new one. */
 const mainDoc = new Map<number, string>();
+const mainFrame = new Map<number, string>();
+/** Settle loops waiting for pending network requests on a tab to drain. */
+const idleWaiters = new Map<number, Set<() => void>>();
+
+function wakeIdle(tabId: number): void {
+	const set = idleWaiters.get(tabId);
+	if (!set?.size) return;
+	for (const fn of [...set]) fn();
+}
 /**
  * When a tab last opened another (a target=_blank link, window.open). The opening tab itself may not change at all, so
  * an idle settle (idleMs) counts this as the page reacting, and the full quiet window gives the new tab time to join the
@@ -112,13 +128,62 @@ function install(): void {
 		} else if (method === "Page.frameNavigated") {
 			const frame = (params as { frame?: { id?: string; loaderId?: string; parentId?: string } }).frame;
 			if (!frame?.id || !frame.loaderId) return;
-			if (!frame.parentId) mainDoc.set(tabId, frame.loaderId);
+			if (!frame.parentId) {
+				mainDoc.set(tabId, frame.loaderId);
+				mainFrame.set(tabId, frame.id);
+			}
 			const frames = loaders.get(tabId) ?? new Map<string, string>();
 			loaders.set(tabId, frames);
 			frames.set(frame.id, frame.loaderId);
 			if (frames.size > 100) frames.delete(frames.keys().next().value as string);
 			const map = pending.get(tabId);
-			for (const [k, r] of map ?? []) if (r.frameId === frame.id && r.loaderId !== frame.loaderId) map?.delete(k);
+			let removed = false;
+			for (const [k, r] of map ?? []) {
+				if (r.frameId === frame.id && r.loaderId !== frame.loaderId) {
+					map?.delete(k);
+					removed = true;
+				}
+			}
+			if (removed && (!map || map.size === 0)) wakeIdle(tabId);
+		} else if (method === "Page.frameDetached") {
+			// A subframe removed or swapped into an out-of-process iframe (OOPIF): its Document request
+			// finishes on the child target session, so the main session never sees Network.loadingFinished.
+			const frameId = String((params as { frameId?: string }).frameId ?? "");
+			if (!frameId) return;
+			const map = pending.get(tabId);
+			let removed = false;
+			for (const [k, r] of map ?? []) {
+				if (r.frameId === frameId) {
+					map?.delete(k);
+					removed = true;
+				}
+			}
+			if (removed && (!map || map.size === 0)) wakeIdle(tabId);
+		} else if (method === "Page.frameStoppedLoading") {
+			const frameId = String((params as { frameId?: string }).frameId ?? "");
+			if (!frameId) return;
+			const map = pending.get(tabId);
+			let removed = false;
+			for (const [k, r] of map ?? []) {
+				if (r.frameId === frameId && r.type === "Document") {
+					map?.delete(k);
+					removed = true;
+				}
+			}
+			if (removed && (!map || map.size === 0)) wakeIdle(tabId);
+		} else if (method === "Page.loadEventFired") {
+			// The main document's load event only fires once initial subframes have finished loading.
+			// Clear any orphaned subframe Document requests left behind by OOPIF target swaps.
+			const map = pending.get(tabId);
+			const top = mainFrame.get(tabId);
+			let removed = false;
+			for (const [k, r] of map ?? []) {
+				if (r.type === "Document" && (!top || (r.frameId && r.frameId !== top))) {
+					map?.delete(k);
+					removed = true;
+				}
+			}
+			if (removed && (!map || map.size === 0)) wakeIdle(tabId);
 		} else if (method === "Page.frameRequestedNavigation") {
 			// The page asked to go somewhere (a link, a form, a script setting location): sent by the page's own process
 			// as it asks, so it comes before the reply to a probe that drained the task that asked. The browser's
@@ -132,7 +197,10 @@ function install(): void {
 			if ((params as { userGesture?: boolean }).userGesture) lastNewTab.set(tabId, Date.now());
 		} else if (method === "Network.loadingFinished" || method === "Network.loadingFailed") {
 			const map = pending.get(tabId);
-			if (map?.delete(String(p.requestId))) lastEnd.set(tabId, Date.now());
+			if (map?.delete(String(p.requestId))) {
+				lastEnd.set(tabId, Date.now());
+				if (map.size === 0) wakeIdle(tabId);
+			}
 		}
 	});
 	const forget = (tabId: number) => {
@@ -140,11 +208,13 @@ function install(): void {
 		lastEnd.delete(tabId);
 		loaders.delete(tabId);
 		mainDoc.delete(tabId);
+		mainFrame.delete(tabId);
 		lastOpened.delete(tabId);
 		lastNewTab.delete(tabId);
 		lastAsked.delete(tabId);
 		networkWatched.delete(tabId);
 		sessionGen.set(tabId, (sessionGen.get(tabId) ?? 0) + 1);
+		wakeIdle(tabId);
 	};
 	const opened = (tabId: number) => {
 		lastOpened.set(tabId, Date.now());
@@ -451,6 +521,11 @@ export async function settle(
 		 */
 		idleMs?: number;
 		/**
+		 * Shorter quiet window when the action only mutated the DOM synchronously (zero network,
+		 * navigation, loader, new-tab, or download activity). Escalates to `quietMs` on any async signal.
+		 */
+		domQuietMs?: number;
+		/**
 		 * The quiet window once the page's load event has fired (the probe reads readyState "complete"), when nothing
 		 * else holds the wait: a navigation's settle (D56). A page still loading, or one the probe can't read, keeps
 		 * `quietMs`.
@@ -470,11 +545,14 @@ export async function settle(
 		if (!options.watched || !networkWatched.has(tabId)) await watchNetwork(tabId);
 		const veil = (await within(veilTag(tabId), 300)) ?? "";
 		// The short windows look only after the page has run what is already queued (settleProbe's drain).
-		let drain = options.idleMs !== undefined || options.loadedQuietMs !== undefined;
+		let drain =
+			options.idleMs !== undefined || options.loadedQuietMs !== undefined || options.domQuietMs !== undefined;
 		const hosts = options.guardedHosts ?? [];
 		let lastActivity = start;
 		/** Something on the page answered the action (idleMs): never reset once set. */
 		let reacted = options.idleMs === undefined;
+		/** An async or opaque signal fired (network, navigation, loader, new tab, download, failed probe). */
+		let asyncReacted = options.domQuietMs === undefined;
 		/** The idle window: FRESH_IDLE_MS once a probe was the first in its document. */
 		let idleMs = options.idleMs ?? 0;
 		/** Probes refused in a row. A page the extension may not script (a store page, a viewer) is judged by its requests alone. */
@@ -507,6 +585,7 @@ export async function settle(
 				waitingOn = "navigation";
 				lastActivity = t0;
 				reacted = true;
+				asyncReacted = true;
 			} else if (refused < 2) {
 				// Never let one probe hold the loop, or run past the cap.
 				const budget = Math.max(0, Math.min(PROBE_MS, deadline - t0));
@@ -524,6 +603,7 @@ export async function settle(
 					// says nothing about the page, so it is not counted as busy.
 					drain = false;
 					reacted = true;
+					asyncReacted = true;
 					continue;
 				}
 				// A drained probe measured "since" after its drain, so its answer, not the call, is the time it is relative to;
@@ -534,8 +614,17 @@ export async function settle(
 				if (page === "refused") refused++;
 				else if (page !== undefined) refused = 0;
 				// A page that can't be looked at, or is too busy to answer, may be reacting: no shortcut.
-				if (page === undefined || page === "refused") reacted = true;
-				else if (!("guarded" in page) && (page.parsing || page.busy || at - page.since >= since)) reacted = true;
+				if (page === undefined || page === "refused") {
+					reacted = true;
+					asyncReacted = true;
+				} else if (!("guarded" in page)) {
+					if (page.parsing || page.busy) {
+						reacted = true;
+						asyncReacted = true;
+					} else if (at - page.since >= since) {
+						reacted = true;
+					}
+				}
 				if (page === undefined) {
 					// No answer in time: the page's main thread is busy (a long task, hydration). Cut
 					// short by the cap instead, it says nothing new about the page.
@@ -550,7 +639,10 @@ export async function settle(
 					// Only a drained probe reads Resource Timing, so only its answer can show the data requests ended.
 					loaded = drain && page.complete === true && (lateAgo === null || lateAgo >= quietMs);
 					if (typeof page.fileAgo === "number" && Number.isFinite(page.fileAgo)) fileAsked = at - page.fileAgo;
-					if (page.fresh === true) idleMs = Math.max(idleMs, FRESH_IDLE_MS);
+					if (page.fresh === true) {
+						idleMs = Math.max(idleMs, FRESH_IDLE_MS);
+						asyncReacted = true;
+					}
 					if (page.parsing || page.busy) {
 						waitingOn = "loading";
 						lastActivity = Date.now();
@@ -562,20 +654,29 @@ export async function settle(
 				waitingOn = "network";
 				lastActivity = now;
 				reacted = true;
+				asyncReacted = true;
 			} else lastActivity = Math.max(lastActivity, Math.min(now, lastEnd.get(tabId) ?? 0));
-			if ((lastEnd.get(tabId) ?? 0) >= since) reacted = true;
-			if ((lastOpened.get(tabId) ?? 0) >= since) reacted = true;
+			if ((lastEnd.get(tabId) ?? 0) >= since) {
+				reacted = true;
+				asyncReacted = true;
+			}
+			if ((lastOpened.get(tabId) ?? 0) >= since) {
+				reacted = true;
+				asyncReacted = true;
+			}
 			// A navigation the page asked for since the action began: the browser may not show it pending yet, so the
 			// quiet window runs from the ask and the next pass reads the tab again.
 			const asked = lastAsked.get(tabId) ?? 0;
 			if (asked >= since) {
 				reacted = true;
+				asyncReacted = true;
 				lastActivity = Math.max(lastActivity, asked);
 			}
 			// A download link clicked since the action began: the file is fetched before the download begins, often after
 			// the page went quiet. Wait for it to begin (downloads.ts), then look again; a download that never begins
 			// holds the wait FILE_START_MS at most.
 			if (fileAsked >= since && now - fileAsked < FILE_START_MS && now < deadline) {
+				asyncReacted = true;
 				const left = Math.min(FILE_START_MS - (now - fileAsked), deadline - now);
 				if (!(await downloadBegun(tabId, since, 0))) {
 					await downloadBegun(tabId, since, left);
@@ -584,14 +685,38 @@ export async function settle(
 			}
 			lastReason = waitingOn;
 			const quiet =
-				loaded && options.loadedQuietMs !== undefined ? Math.min(quietMs, options.loadedQuietMs) : quietMs;
+				loaded && options.loadedQuietMs !== undefined
+					? Math.min(quietMs, options.loadedQuietMs)
+					: !asyncReacted && drain && options.domQuietMs !== undefined
+						? Math.min(quietMs, options.domQuietMs)
+						: quietMs;
 			if (!waitingOn && now - lastActivity >= quiet) return { settled: true, ms: now - start };
 			const idleLeft = reacted ? Number.POSITIVE_INFINITY : idleMs - (now - start);
 			if (!waitingOn && idleLeft <= 0) return { settled: true, ms: now - start, idle: true };
 			if (now >= deadline) return { settled: false, ms: now - start, waitingOn: waitingOn ?? "dom" };
-			// The next look comes when the quiet window would end (or the idle one, or the cap), and at least every 100 ms.
+			// The next look comes when the quiet window would end (or the idle one, or the cap), and wakes
+			// immediately if in-flight network requests drain before the timer expires.
 			const quietLeft = waitingOn ? quiet : quiet - (now - lastActivity);
-			await new Promise((r) => setTimeout(r, Math.max(10, Math.min(100, deadline - now, idleLeft, quietLeft))));
+			const delay = Math.max(10, Math.min(100, deadline - now, idleLeft, quietLeft));
+			await new Promise<void>((r) => {
+				let done = false;
+				const finish = () => {
+					if (done) return;
+					done = true;
+					clearTimeout(waitTimer);
+					idleWaiters.get(tabId)?.delete(finish);
+					r();
+				};
+				const waitTimer = setTimeout(finish, delay);
+				if (waitingOn === "network") {
+					let set = idleWaiters.get(tabId);
+					if (!set) {
+						set = new Set();
+						idleWaiters.set(tabId, set);
+					}
+					set.add(finish);
+				}
+			});
 		}
 	};
 	let timer: ReturnType<typeof setTimeout> | undefined;
