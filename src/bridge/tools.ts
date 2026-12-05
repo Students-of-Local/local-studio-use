@@ -673,7 +673,7 @@ const pasteText: Handler = async (ctx, params) => {
 		}
 	}
 	const done = { pasted: text.length, handledBy };
-	return { ...done, ...(await settleAfter(ctx, tabId, since, done, { before, domQuiet: true })) };
+	return { ...done, ...(await settleAfter(ctx, tabId, since, done, { before })) };
 };
 
 const agentName = (ctx: HandlerContext): string => ctx.session.groupName || ctx.clientId;
@@ -1354,7 +1354,7 @@ export const handlers: Record<string, Handler> = {
 		}
 		return {
 			typed: text.length,
-			...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before, domQuiet: true })),
+			...(await settleAfter(ctx, tabId, since, { typed: text.length }, { before })),
 		};
 	},
 
