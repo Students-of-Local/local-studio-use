@@ -303,9 +303,9 @@ export function handsInstallPath(home: string = homedir()): string {
 	return join(home, ".local", "bin", HANDS_COMMAND);
 }
 
-/** The computer-use helper a version folder carries, if it carries one for this computer (macOS only, for now). */
+/** The computer-use helper a version folder carries, if it carries one for this computer (macOS and Linux). */
 export function versionHands(versionDir: string, platform: string = process.platform): string | undefined {
-	if (platform !== "darwin") return undefined;
+	if (platform !== "darwin" && platform !== "linux") return undefined;
 	const path = join(versionDir, "bin", HANDS_COMMAND);
 	return existsSync(path) ? path : undefined;
 }
@@ -354,7 +354,7 @@ export function reportHands(versionDir: string): void {
 	try {
 		const hands = installHands(versionDir);
 		if (hands) console.log(`${sym.ok} Computer-use helper ${c.dim(hands.path)}${hands.changed ? "" : " is already this version"}`);
-		if (hands?.replaced) console.log(`${sym.warn} ${handsGrantLine(hands.path)}`);
+		if (hands?.replaced && process.platform === "darwin") console.log(`${sym.warn} ${handsGrantLine(hands.path)}`);
 	} catch (err) {
 		console.log(`${sym.warn} The computer-use helper wasn't copied to ${handsInstallPath()}: ${(err as Error).message}`);
 	}

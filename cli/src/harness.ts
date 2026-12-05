@@ -7,9 +7,9 @@
 
 import { ourPiExtension } from "./pi-extension.ts";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { cliLauncherPath, launcherWorks } from "./install.ts";
 import { parseJsonc } from "./jsonc.ts";
 import { COMPILED } from "./self.ts";
@@ -27,7 +27,13 @@ export type Configured = boolean | "stale" | "other" | undefined;
  */
 export const MCP_NAME = "local-studio";
 
-export type HarnessId = "claude" | "codex" | "opencode" | "cursor" | "omp" | "pi";
+export type HarnessId = "claude" | "codex" | "gemini" | "opencode" | "cursor" | "windsurf" | "omp" | "pi";
+
+export interface JsonMcpEntry {
+	file: string;
+	key: string;
+	entry: Record<string, unknown>;
+}
 
 export interface Harness {
 	id: HarnessId;
@@ -42,6 +48,8 @@ export interface Harness {
 	removeCommand?: string[];
 	/** Command that adds the server, when the harness has one. */
 	addCommand?: string[];
+	/** Safe JSON config write target for harnesses without an `mcp add` CLI. */
+	jsonEntry?: JsonMcpEntry;
 	/** Where to paste `snippet`, when there is no add command. */
 	configFile?: string;
 	snippet?: string;
@@ -180,38 +188,73 @@ export function harnesses(binary = launcherBinary()): Harness[] {
 		removeCommand: ["codex", "mcp", "remove", MCP_NAME],
 	});
 
+	const gemini = which("gemini");
+	const geminiFile = join(home, ".gemini", "settings.json");
+	const geminiStdio = { command: binary, args: ["mcp"] };
+	list.push({
+		id: "gemini",
+		name: "Gemini CLI",
+		detected: Boolean(gemini) || existsSync(geminiFile),
+		...jsonServerState(geminiFile, "mcpServers", (e) => ({ command: e.command, args: e.args })),
+		...(gemini
+			? {
+					addCommand: ["gemini", "mcp", "add", "--scope", "user", MCP_NAME, binary, "mcp"],
+					removeCommand: ["gemini", "mcp", "remove", "--scope", "user", MCP_NAME],
+				}
+			: { jsonEntry: { file: geminiFile, key: "mcpServers", entry: geminiStdio } }),
+		configFile: geminiFile,
+		snippet: snippet({ mcpServers: { [MCP_NAME]: geminiStdio } }),
+	});
+
 	const opencodeFile = join(configHome, "opencode", "opencode.json");
+	const opencodeEntry = { type: "local", command: [binary, "mcp"], enabled: true };
 	list.push({
 		id: "opencode",
 		name: "OpenCode",
 		detected: Boolean(which("opencode")) || existsSync(join(configHome, "opencode")),
 		...jsonServerState(opencodeFile, "mcp", (e) => (Array.isArray(e.command) ? { command: e.command[0], args: e.command.slice(1) } : { command: e.command, args: e.args }), true),
+		jsonEntry: { file: opencodeFile, key: "mcp", entry: opencodeEntry },
 		configFile: opencodeFile,
-		snippet: snippet({ mcp: { [MCP_NAME]: { type: "local", command: [binary, "mcp"], enabled: true } } }),
+		snippet: snippet({ mcp: { [MCP_NAME]: opencodeEntry } }),
 	});
 
 	const cursorFile = join(home, ".cursor", "mcp.json");
+	const cursorEntry = { command: binary, args: ["mcp"] };
 	list.push({
 		id: "cursor",
 		name: "Cursor",
 		detected: Boolean(which("cursor") || which("cursor-agent")) || existsSync(join(home, ".cursor")),
 		...jsonServerState(cursorFile, "mcpServers", (e) => ({ command: e.command, args: e.args })),
+		jsonEntry: { file: cursorFile, key: "mcpServers", entry: cursorEntry },
 		configFile: cursorFile,
-		snippet: snippet({ mcpServers: { [MCP_NAME]: { command: binary, args: ["mcp"] } } }),
+		snippet: snippet({ mcpServers: { [MCP_NAME]: cursorEntry } }),
+	});
+
+	const windsurfFile = join(home, ".codeium", "windsurf", "mcp_config.json");
+	const windsurfEntry = { command: binary, args: ["mcp"] };
+	list.push({
+		id: "windsurf",
+		name: "Windsurf",
+		detected: Boolean(which("windsurf")) || existsSync(join(home, ".codeium", "windsurf")),
+		...jsonServerState(windsurfFile, "mcpServers", (e) => ({ command: e.command, args: e.args })),
+		jsonEntry: { file: windsurfFile, key: "mcpServers", entry: windsurfEntry },
+		configFile: windsurfFile,
+		snippet: snippet({ mcpServers: { [MCP_NAME]: windsurfEntry } }),
 	});
 
 	const ompFile = join(home, ".omp", "agent", "mcp.json");
+	const ompEntry = { type: "stdio", command: binary, args: ["mcp"], enabled: true };
 	list.push({
 		id: "omp",
 		name: "OMP",
 		detected: Boolean(which("omp")) || existsSync(join(home, ".omp")),
 		...jsonServerState(ompFile, "mcpServers", (e) => ({ command: e.command, args: e.args })),
+		jsonEntry: { file: ompFile, key: "mcpServers", entry: ompEntry },
 		configFile: ompFile,
-		snippet: snippet({ mcpServers: { [MCP_NAME]: { type: "stdio", command: binary, args: ["mcp"], enabled: true } } }),
+		snippet: snippet({ mcpServers: { [MCP_NAME]: ompEntry } }),
 	});
 
-	// pi has no MCP client; `local-studio-browser pi-extension` writes a native pi extension instead.
-	// Setup prints that command rather than running it, like the other print-only harnesses.
+	// pi has no MCP client; `local-studio-browser pi-extension` writes a native pi extension idempotently.
 	const piDir = join(home, ".pi", "agent", "extensions");
 	const piFile = ourPiExtension(piDir) ?? join(piDir, "local-studio.ts");
 	list.push({
@@ -219,6 +262,7 @@ export function harnesses(binary = launcherBinary()): Harness[] {
 		name: "pi",
 		detected: Boolean(which("pi")) || existsSync(join(home, ".pi")),
 		configured: ourPiExtension(piDir) !== undefined,
+		addCommand: [binary, "pi-extension"],
 		configFile: piFile,
 		snippet: `${binary} pi-extension`,
 	});
@@ -235,6 +279,42 @@ export function shellJoin(argv: string[]): string {
 export function runCommand(argv: string[]): boolean {
 	try {
 		execFileSync(argv[0], argv.slice(1), { stdio: "inherit", timeout: 30000 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * True when `file` can be updated cleanly as plain JSON without stripping comments or trailing commas:
+ * either the file does not exist yet or strict `JSON.parse` succeeds on an object root.
+ */
+export function canSafelyEditJson(file: string): boolean {
+	if (!existsSync(file)) return true;
+	try {
+		const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+		return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Atomically add or update `MCP_NAME` under `spec.key` in a plain JSON config file, preserving all other keys
+ * and servers. Returns false without modifying the file if the file is JSONC/unparseable or write fails.
+ */
+export function writeJsonMcpEntry(spec: JsonMcpEntry): boolean {
+	if (!canSafelyEditJson(spec.file)) return false;
+	try {
+		const data: Record<string, unknown> = existsSync(spec.file) ? (JSON.parse(readFileSync(spec.file, "utf8")) as Record<string, unknown>) : {};
+		const existing = data[spec.key];
+		if (existing !== undefined && (typeof existing !== "object" || existing === null || Array.isArray(existing))) return false;
+		const servers = { ...(existing as Record<string, unknown> | undefined), [MCP_NAME]: spec.entry };
+		data[spec.key] = servers;
+		mkdirSync(dirname(spec.file), { recursive: true });
+		const tmp = `${spec.file}.tmp-${process.pid}`;
+		writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+		renameSync(tmp, spec.file);
 		return true;
 	} catch {
 		return false;

@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BridgeClient, listSockets } from "./client.ts";
 import { buildState, builtVersion, sourceVersion } from "./doctor.ts";
-import { harnesses, launcherBinary, launcherValid, MCP_NAME, runCommand, shellJoin, which } from "./harness.ts";
+import { canSafelyEditJson, harnesses, launcherBinary, launcherValid, MCP_NAME, runCommand, shellJoin, which, writeJsonMcpEntry } from "./harness.ts";
 import { browserDirs, install, installedBrowserDirs, registeredBrowserNames } from "./install.ts";
 import { extensionDir, repoRoot } from "./paths.ts";
 import { banner, box, c, confirm, sym } from "./ui.ts";
@@ -238,6 +238,24 @@ async function connectHarnesses(options: SetupOptions): Promise<boolean> {
 				console.log(`    ${c.dim("Later:")} ${shown}`);
 			}
 			continue;
+		}
+		if (h.jsonEntry && (h.configured === false || h.configured === "stale") && canSafelyEditJson(h.jsonEntry.file)) {
+			const question =
+				h.configured === "stale"
+					? `${c.bold(h.name)}'s ${MCP_NAME} entry points at a missing command. Update ${c.cyan(h.jsonEntry.file)}?`
+					: `Add ${MCP_NAME} to ${c.bold(h.name)} (${c.cyan(h.jsonEntry.file)})?`;
+			if (await confirm(`  ${sym.dot} ${question}`, { assumeYes: options.yes, defaultYes: true })) {
+				if (writeJsonMcpEntry(h.jsonEntry)) {
+					console.log(`  ${sym.ok} ${h.name} is set up.`);
+					continue;
+				}
+				ok = false;
+				console.log(`  ${sym.fail} Could not update ${h.jsonEntry.file}. Add this manually:`);
+			} else if (h.snippet) {
+				console.log(`    ${c.dim(`Later, add to ${h.jsonEntry.file}:`)}`);
+				for (const line of h.snippet.split("\n")) console.log(`    ${line}`);
+				continue;
+			}
 		}
 		if (h.snippet?.startsWith("{")) {
 			console.log(`  ${sym.dot} ${c.bold(h.name)}: ${replacing ? `replace the ${MCP_NAME} entry in` : "add this to"} ${c.cyan(h.configFile ?? "its MCP config")}`);
