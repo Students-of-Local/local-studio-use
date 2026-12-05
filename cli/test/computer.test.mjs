@@ -29,7 +29,7 @@ writeFileSync(
 	helper,
 	`#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
-const seen = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "LOCAL_STUDIO_BROWSER_DIR", "FAKE_LEAK"].map((k) => [k, process.env[k]]));
+const seen = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "LOCAL_STUDIO_BROWSER_DIR", "XDG_CONFIG_HOME", "FAKE_LEAK"].map((k) => [k, process.env[k]]));
 appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), env: seen }) + "\\n");
 const tool = (name, properties = {}, required = []) => ({ name, description: name + " it", inputSchema: { type: "object", properties, required } });
 const tools = [
@@ -484,6 +484,25 @@ test("doctor names the helper that answered, or says there is none", () => {
 	const hung = doctorComputer({ LOCAL_STUDIO_COMPUTER_BIN: silent });
 	assert.equal(hung.status, "warn");
 	assert.match(hung.label, /didn't answer/);
+	const denied = namedHelper(join(root, "doctor-denied"), "local-studio-computer", "local-studio-computer", "FAKE_GRANTS=missing ");
+	const lacked = doctorComputer({ LOCAL_STUDIO_COMPUTER_BIN: denied });
+	assert.equal(lacked.status, "warn");
+	assert.match(lacked.label, /lacks OS permission/);
+	assert.match(lacked.detail, /Accessibility/);
+});
+
+test("small profile computer instructions omit hidden computer_run_steps, and connector passes XDG vars", async () => {
+	const small = await local({ LOCAL_STUDIO_COMPUTER_BIN: localHelper }, ["--tools", "computer", "--profile", "small"]);
+	assert.doesNotMatch(small.getInstructions(), /computer_run_steps/);
+	const full = await local({ LOCAL_STUDIO_COMPUTER_BIN: localHelper }, ["--tools", "computer"]);
+	assert.match(full.getInstructions(), /computer_run_steps/);
+	rmSync(log, { force: true });
+	const url = await serve({ LOCAL_STUDIO_COMPUTER_BIN: helper, XDG_CONFIG_HOME: join(root, "xdg-cfg") });
+	const client = await connect(url, token("xdg-env", "computer.read"));
+	await client.callTool({ name: "computer_windows", arguments: {} });
+	const first = JSON.parse(readFileSync(log, "utf8").trim().split("\n")[0]);
+	assert.equal(first.env.XDG_CONFIG_HOME, join(root, "xdg-cfg"));
+	await client.close();
 });
 
 test("a connector's helper gets the way to the desktop and the settings folder, and nothing else of the service's", async () => {
