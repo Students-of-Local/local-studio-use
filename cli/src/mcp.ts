@@ -12,12 +12,14 @@ import { registerLinks } from "./links.ts";
 import { waitForUser } from "./handback.ts";
 import { type FilesTool, registerFiles } from "./files-tool.ts";
 import {
+	diffSnapshot,
 	formatAnnotationsLegend,
 	formatNodes,
 	formatSnapshot,
 	oneLine,
 	type ScreenshotAnnotation,
 	type SnapNode,
+	type Snapshot,
 } from "../../src/bridge/format.ts";
 import { FILE_ASK_TIMEOUT_MS } from "../../src/bridge/protocol.ts";
 import { byteSize } from "./saved-files.ts";
@@ -707,11 +709,18 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		},
 		(args) => call("navigate", args),
 	);
+	// Bounded per-tab snapshot cache for `read_page({ since: "last" })` diff mode.
+	const lastSnapshots = new Map<string, Snapshot>();
+	const rememberSnap = (key: string, snap: Snapshot) => {
+		lastSnapshots.delete(key);
+		lastSnapshots.set(key, snap);
+		if (lastSnapshots.size > 20) lastSnapshots.delete(lastSnapshots.keys().next().value as string);
+	};
 	server.registerTool(
 		"read_page",
 		{
 			title: "Read the page (elements + text)",
-			description: "The main way to see a page: elements with refs, roles, names, values, links, then the text. Click, type, fill by ref; refs expire when the page changes. Example: {\"filter\":\"interactive\"}",
+			description: 'Elements with refs, roles, names, values, links, then text; refs expire on change. since:"last" returns only changes. Example: {"filter":"interactive"}',
 			inputSchema: {
 				tabId,
 				filter: z.enum(["all", "interactive"]).optional().describe('"interactive": controls, nearest first'),
@@ -719,10 +728,14 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 				maxTextChars: z.number().int().optional().describe("Cap on text (3000; interactive 0)"),
 				offset: z.number().int().optional().describe("Interactive: skip this many controls"),
 				snapshot: z.string().regex(/^r[a-z0-9]+$/).optional().describe("Interactive: the read to continue"),
+				since: z.literal("last").optional().describe('"last": diff since previous read_page'),
 			},
 		},
 		async (args) => {
 			try {
+				const { since, ...snapArgs } = args;
+				const snapKey = `${args.tabId ?? "current"}:${args.filter ?? "all"}`;
+				const prevSnap = since === "last" ? lastSnapshots.get(snapKey) : undefined;
 				// Only a ranked read can skip: anywhere else an offset would be ignored and the same first page come back.
 				if (args.filter !== "interactive" && (args.offset !== undefined || args.snapshot !== undefined))
 					return { content: text('bad_params: offset and snapshot work only with {"filter":"interactive"}. For more of a full read, raise maxNodes, or use find.'), isError: true };
@@ -731,7 +744,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 					const maxTextChars = Math.max(0, args.maxTextChars ?? 0);
 					// One more of each than is shown, so a cut is seen rather than guessed.
 					const raw = (await client.call("snapshot", {
-						...args,
+						...snapArgs,
 						rank: true,
 						maxNodes: maxNodes + 1,
 						maxTextChars: maxTextChars ? maxTextChars + 1 : 0,
@@ -743,24 +756,30 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 						const { nodes, next, shown } = rankedSlice(ranked, whole.nodes, maxNodes);
 						const { snap } = fitSnapshot({ ...whole, nodes }, maxNodes, maxTextChars);
 						const cut = whole.text.length > maxTextChars;
-						return { content: text(formatSnapshot(snap) + rankNote(ranked, shown, { maxTextChars, cut }, { next, has })) };
+						if (!args.offset && !args.snapshot) rememberSnap(snapKey, snap);
+						const diff = !args.offset && !args.snapshot && prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
+						return { content: text((diff ?? formatSnapshot(snap)) + rankNote(ranked, shown, { maxTextChars, cut }, { next, has })) };
 					}
 					const { snap, note } = fitSnapshot(whole, maxNodes, maxTextChars);
 					// An extension from before ranking can't skip controls: an offset there would give the first ones again.
 					if (args.offset || args.snapshot !== undefined)
 						return { content: text("This Local Studio extension is older than ranked reads, so it can't continue a read from an offset. Ask the user to update the extension; until then, use find for a control further down."), isError: true };
-					return { content: text(formatSnapshot(snap) + note) };
+					rememberSnap(snapKey, snap);
+					const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
+					return { content: text((diff ?? formatSnapshot(snap)) + note) };
 				}
 				const maxTextChars = Math.max(0, args.maxTextChars ?? 3000);
 				const maxNodes = Math.max(1, args.maxNodes ?? 300);
 				// One more of each than is shown, so a cut is seen rather than guessed (fitSnapshot).
 				const raw = (await client.call("snapshot", {
-					...args,
+					...snapArgs,
 					maxNodes: maxNodes + 1,
 					maxTextChars: maxTextChars ? maxTextChars + 1 : 0,
 				})) as Parameters<typeof formatSnapshot>[0];
 				const { snap, note } = fitSnapshot(raw, maxNodes, maxTextChars);
-				return { content: text(formatSnapshot(snap) + note) };
+				rememberSnap(snapKey, snap);
+				const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
+				return { content: text((diff ?? formatSnapshot(snap)) + note) };
 			} catch (err) {
 				return errorResult(err);
 			}
@@ -964,9 +983,9 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"actions",
 		{
 			title: "Run several input steps",
-			description: "Up to 40 input steps in one call, optionally ending with a screenshot: for canvas apps and multi-step input instead of one call per key. Step kinds: press, click ({x,y}|{ref}|{selector}, clickCount), doubleClick, drag ({from,to}), type, hover, scroll ({dx,dy}|{to}), wait (ms); x/y are pixels of your latest screenshot. Steps are settleMs apart (default 80); the run stops at the first failing step. Example: {\"steps\":[{\"press\":\"r\"},{\"drag\":{\"from\":{\"x\":200,\"y\":200},\"to\":{\"x\":360,\"y\":300}}},{\"type\":\"Start\"},{\"press\":\"Escape\"}],\"screenshot\":true}",
+			description: 'Up to 40 steps in one call, returning changes and optional screenshot: fill ({ref,value}|{selector,value}), press, click ({x,y}|{ref}|{selector}, clickCount), doubleClick, drag ({from,to}), type, hover, scroll ({dx,dy}|{to}), wait (ms). Stops on first failure. Example: {"steps":[{"fill":{"ref":"e1","value":"Ada"}},{"click":{"ref":"e5"}}]}',
 			inputSchema: {
-				steps: z.array(z.record(z.string(), z.any())).min(1).max(40).describe("Each step is an object with one key, e.g. {\"press\":\"Enter\"}; no on_dialog: use a single click or press"),
+				steps: z.array(z.record(z.string(), z.any())).min(1).max(40).describe('One-key step objects, e.g. {"fill":{"ref":"e1","value":"Ada"}} or {"press":"Enter"}; no on_dialog'),
 				screenshot: z.boolean().optional().describe("Return a screenshot after the last step"),
 				settleMs: z.number().int().optional().describe("Pause between steps in ms (default 80)"),
 				tabId,
@@ -978,9 +997,22 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 					steps: number;
 					/** Set when a step opened a dialog: what it is and how to answer it. */
 					note?: string;
+					changes?: Record<string, unknown>;
+					effect?: string[];
+					newTabs?: unknown[];
+					downloads?: unknown[];
+					downloadNote?: string;
+					refound?: unknown;
+					settled?: boolean;
+					waitingOn?: string;
 					screenshot?: { data: string; mimeType: string; width: number; height: number };
 				};
-				const content: Content[] = [{ type: "text", text: `${res.steps} steps done.${res.note ? ` ${res.note}` : ""}` }];
+				const summary: Record<string, unknown> = {};
+				for (const key of ["effect", "changes", "newTabs", "downloads", "downloadNote", "refound", "settled", "waitingOn"] as const) {
+					if (res[key] !== undefined) summary[key] = res[key];
+				}
+				const extra = Object.keys(summary).length > 0 ? `\n${JSON.stringify(summary)}` : "";
+				const content: Content[] = [{ type: "text", text: `${res.steps} steps done.${res.note ? ` ${res.note}` : ""}${extra}` }];
 				if (res.screenshot) {
 					content.unshift({ type: "image", data: res.screenshot.data, mimeType: res.screenshot.mimeType });
 					content.push({

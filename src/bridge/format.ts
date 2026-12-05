@@ -63,6 +63,65 @@ export function formatSnapshot(snap: Snapshot, actWith = "click/type/fill/scroll
 	return parts.join("\n");
 }
 
+function sameDocPath(a: string, b: string): boolean {
+	try {
+		const ua = new URL(a);
+		const ub = new URL(b);
+		return ua.origin === ub.origin && ua.pathname === ub.pathname;
+	} catch {
+		return a === b;
+	}
+}
+
+/**
+ * Compact diff between two snapshots of the same page path (`read_page({ since: "last" })`).
+ * Returns undefined when the page navigated to a different path or more than 60% of controls
+ * turned over, so the caller falls back to a full snapshot automatically.
+ */
+export function diffSnapshot(prev: Snapshot, next: Snapshot, actWith = "click/type/fill/scroll"): string | undefined {
+	if (!sameDocPath(prev.url, next.url)) return undefined;
+	const formatOne = (n: SnapNode, url: string) => formatNodes([n], url);
+	const prevMap = new Map<string, string>();
+	for (const n of prev.nodes) prevMap.set(n.ref, formatOne(n, prev.url));
+	const nextMap = new Map<string, string>();
+	const added: string[] = [];
+	const changed: string[] = [];
+	let unchanged = 0;
+	for (const n of next.nodes) {
+		const line = formatOne(n, next.url);
+		nextMap.set(n.ref, line);
+		const before = prevMap.get(n.ref);
+		if (before === undefined) added.push(line);
+		else if (before !== line) changed.push(line);
+		else unchanged++;
+	}
+	const removed: string[] = [];
+	for (const [ref, line] of prevMap) {
+		if (!nextMap.has(ref)) removed.push(line);
+	}
+	const churn = added.length + changed.length + removed.length;
+	const total = Math.max(prev.nodes.length, next.nodes.length, 1);
+	if (next.nodes.length > 10 && churn / total > 0.6) return undefined;
+
+	const titleChanged = prev.title !== next.title;
+	const urlChanged = prev.url !== next.url;
+	const scrollChanged = prev.viewport.scrollY !== next.viewport.scrollY;
+	if (churn === 0 && !titleChanged && !urlChanged && !scrollChanged) {
+		return `Page unchanged: ${next.title} | ${next.url} (${next.nodes.length} elements; refs from last read_page still apply).`;
+	}
+	const parts = [
+		`Page diff: ${next.title} | ${next.url} (unchanged: ${unchanged}, added: ${added.length}, changed: ${changed.length}, removed: ${removed.length}; use refs with ${actWith})`,
+	];
+	if (scrollChanged)
+		parts.push(
+			`Viewport ${next.viewport.width}x${next.viewport.height}, scrollY ${next.viewport.scrollY} of ${next.viewport.pageHeight}`,
+		);
+	if (added.length) parts.push("", "Added:", ...added);
+	if (changed.length) parts.push("", "Changed:", ...changed);
+	if (removed.length) parts.push("", "Removed:", ...removed);
+	return parts.join("\n");
+}
+
 export interface ScreenshotAnnotation {
 	ref: string;
 	role: string;
