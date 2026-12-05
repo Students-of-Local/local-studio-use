@@ -52,7 +52,7 @@ chrome.tabs.get = async (id) => {
 	if (slow.delete(id)) await new Promise((r) => setTimeout(r, 2_000));
 	return tabsGet.call(chrome.tabs, id);
 };
-const { captureScreenshot } = await import("../src/browser/cdp.ts");
+const { captureScreenshot } = await import("../src/browser/screenshot.ts");
 const { startVeil, veilBegin, veilEnd } = await import("../src/browser/veil.ts");
 startVeil();
 

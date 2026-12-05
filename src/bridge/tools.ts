@@ -9,7 +9,6 @@ import { CaptureError } from "../browser/capture.js";
 import { captures } from "../browser/capture-chrome.js";
 import {
 	answerDialog,
-	captureScreenshot,
 	scroll as cdpScroll,
 	click,
 	cuePointer,
@@ -72,6 +71,7 @@ import {
 	takeRefound,
 	waitFor,
 } from "../browser/page.js";
+import { captureScreenshot } from "../browser/screenshot.js";
 import { type BrowserSession, TabLimitError, takeNotices } from "../browser/session.js";
 import {
 	IDLE_MS,

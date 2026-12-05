@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { imageDimensions } from "../src/browser/cdp.ts";
+import { imageDimensions } from "../src/browser/screenshot.ts";
 
 test("imageDimensions reads PNG IHDR and JPEG SOF headers without decoding pixels", () => {
 	// Minimal 24-byte PNG signature + IHDR chunk: 1280 x 800
