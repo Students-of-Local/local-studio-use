@@ -676,12 +676,8 @@ impl Engine {
     fn wait_free(&mut self, w: &Win, initial_all: &[Win], wait: Option<i64>) -> HResult<bool> {
         let wait = wait.unwrap_or(DEFAULT_WAIT);
         let deadline = Instant::now() + Duration::from_secs(wait.max(0) as u64);
-        let is_busy = |all: &[Win]| {
-            all.iter()
-                .any(|x| x.wm.focused && x.wm.pid == w.wm.pid && x.wm.pid != 0)
-        };
         let mut waited = false;
-        let mut busy = is_busy(initial_all);
+        let mut busy = window_in_use(w, initial_all);
         loop {
             if !busy {
                 return Ok(waited);
@@ -700,7 +696,11 @@ impl Engine {
             }
             waited = true;
             std::thread::sleep(Duration::from_millis(250));
-            busy = self.all_windows().map(|all| is_busy(&all)).unwrap_or(false);
+            // Fail closed: if window focus cannot be queried transiently, keep treating the window as busy.
+            busy = self
+                .all_windows()
+                .map(|all| window_in_use(w, &all))
+                .unwrap_or(true);
         }
     }
 
@@ -2430,7 +2430,8 @@ impl Engine {
                     while Instant::now() < watch {
                         let now = self.backend.windows().unwrap_or_default();
                         let took = now.iter().find(|x| x.focused).is_some_and(|x| {
-                            Some(x.id) != focused_before && AgentProcesses::owns(&[pid], x.pid)
+                            Some(x.id) != focused_before
+                                && (x.id == w.wm.id || AgentProcesses::owns(&[pid], x.pid))
                         });
                         if took {
                             changed = true;
@@ -2478,6 +2479,14 @@ impl Engine {
             .retry(Retry::Never));
         }
         let w = self.window(id, mode)?;
+        let all = self.all_windows()?;
+        // Never close a window while the person is actively focused in it.
+        if self.wait_free(&w, &all, arg_i(a, "wait"))? {
+            if self.mode() == Mode::ReadOnly {
+                return Err(read_only("close"));
+            }
+            let _ = self.window(id, self.mode())?;
+        }
         self.backend
             .close(id)
             .map_err(|e| not_supported(format!("can't close window {id}: {e}")))?;
@@ -2523,6 +2532,13 @@ impl Engine {
             json!({"action": "close", "window": id, "verified": false, "showing": showing, "note": "the window is still open: the app may be asking something; snapshot it to answer"}),
         ))
     }
+}
+
+/// Whether the user is actively focused in `target` (matching by window id even if pid is 0, or by pid).
+pub fn window_in_use(target: &Win, all: &[Win]) -> bool {
+    all.iter().any(|x| {
+        x.wm.focused && (x.wm.id == target.wm.id || (target.wm.pid != 0 && x.wm.pid == target.wm.pid))
+    })
 }
 
 pub fn read_only(what: &str) -> HandsError {
@@ -3252,5 +3268,33 @@ mod tests {
         let b = snapshot_id(2);
         assert_ne!(a, b);
         assert!(a.starts_with('s') && a.len() == 9);
+    }
+
+    #[test]
+    fn window_in_use_catches_focused_window_even_when_pid_is_zero() {
+        let mk = |id: i64, pid: u32, focused: bool| Win {
+            wm: WmWindow {
+                id,
+                pid,
+                title: String::new(),
+                app: "app".into(),
+                workspace: None,
+                visible: true,
+                rect: None,
+                focused,
+                dialog: false,
+            },
+            frame: None,
+            scope: "agent_started",
+            kind: "window",
+        };
+        let pid_zero = mk(10, 0, true);
+        let other_pid_zero = mk(11, 0, false);
+        assert!(window_in_use(&pid_zero, &[pid_zero.clone(), other_pid_zero.clone()]));
+        assert!(!window_in_use(&other_pid_zero, &[pid_zero, other_pid_zero.clone()]));
+
+        let w1 = mk(20, 4242, false);
+        let sibling_focused = mk(21, 4242, true);
+        assert!(window_in_use(&w1, &[w1.clone(), sibling_focused]));
     }
 }
