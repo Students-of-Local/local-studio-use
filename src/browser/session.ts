@@ -723,9 +723,13 @@ export class BrowserSession {
 	async reconcile(): Promise<void> {
 		await this.refresh();
 		const seen = this.state;
-		const dead = new Set<number>();
-		for (const id of seen.tabIds) if (!(await tabExists(id))) dead.add(id);
-		const homeDead = seen.homeTabId !== undefined && !(await tabExists(seen.homeTabId));
+		const ids =
+			seen.homeTabId !== undefined && !seen.tabIds.includes(seen.homeTabId)
+				? [...seen.tabIds, seen.homeTabId]
+				: seen.tabIds;
+		const live = new Map(await Promise.all(ids.map(async (id) => [id, await tabExists(id)] as const)));
+		const dead = new Set(seen.tabIds.filter((id) => !live.get(id)));
+		const homeDead = seen.homeTabId !== undefined && !live.get(seen.homeTabId);
 		// A group belongs to exactly one session. (Re-finding a group by title used to hand a
 		// fresh session another agent's group whenever their labels matched.)
 		const table = await readTable();
@@ -767,10 +771,11 @@ export class BrowserSession {
 		// Tabs that never made it into the group go in, so the user sees an agent's tabs together.
 		// A tab of an agent session that was in the group and is now outside it was moved by the
 		// user (dragged out, ungrouped, even the last one, which deletes the group): it is theirs.
-		for (const id of this.state.tabIds) {
-			// The user's own tabs stay where they keep them.
-			if (this.state.loose?.includes(id)) continue;
-			const tab = await tabExists(id);
+		for (const [id, tab] of await Promise.all(
+			this.state.tabIds
+				.filter((id) => !this.state.loose?.includes(id))
+				.map(async (id) => [id, await tabExists(id)] as const),
+		)) {
 			if (!tab || (this.state.groupId !== undefined && tab.groupId === this.state.groupId)) continue;
 			// Still in the group this session just lost track of (another record claims it, or
 			// the lookup failed): nobody moved it, so it is neither handed over nor regrouped.
@@ -1186,9 +1191,9 @@ export class BrowserSession {
 	/** Owned tabs with live titles and urls. */
 	async tabs(): Promise<TabInfo[]> {
 		await this.reconcile();
+		const fetched = await Promise.all(this.state.tabIds.map(async (id) => [id, await tabExists(id)] as const));
 		const out: TabInfo[] = [];
-		for (const id of this.state.tabIds) {
-			const tab = await tabExists(id);
+		for (const [id, tab] of fetched) {
 			if (!tab) continue;
 			out.push({
 				id,

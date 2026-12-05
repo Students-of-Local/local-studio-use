@@ -419,7 +419,7 @@ const CAUSE_KINDS = new Set(["click", "press", "type", "fill"]);
  * Handlers that call actionStart before their first input, which waits for the veil's begin (ctx.inputReady). A pointer
  * move into a cross-origin frame comes earlier, in locate, which waits for the same begin first (its beforeInput).
  */
-const VEIL_AT_INPUT = new Set(["click", "fill", "type", "press", "scroll"]);
+const VEIL_AT_INPUT = new Set(["click", "fill", "type", "press", "scroll", "drag", "hover"]);
 
 /** The answer a single click or press set in advance, checked. `actions` takes none (D48): refused here. */
 function wantedPreset(method: string, params: Record<string, unknown>): WantedPreset | undefined {
