@@ -17,7 +17,7 @@
 				"load the unpacked extension",
 				"add the MCP server to the agent"
 			],
-			"source": "https://github.com/baney75/local-studio#install"
+			"source": "https://github.com/gildrb/local-studio#install"
 		},
 		"playwright-mcp": {
 			"installed": "@playwright/mcp@0.0.85",

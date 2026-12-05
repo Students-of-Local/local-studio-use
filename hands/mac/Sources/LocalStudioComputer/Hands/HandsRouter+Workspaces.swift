@@ -2,7 +2,7 @@ import AppKit
 import HandsCore
 
 /// Child windows (dialogs, alerts, sheets, palettes an app raises) and the verbs that let an agent manage its own workspace
-/// (`workspaces`, `arrange`, `move`, `close`). Donovan, 2026-11-10: "make it so spaces can be managed by the agents so they
+/// (`workspaces`, `arrange`, `move`, `close`). The user, 2026-11-10: "make it so spaces can be managed by the agents so they
 /// can start windows in a BG if they so choose so the user doesnt have to deal with it". Every rule here is in the core:
 /// `ChildWindowRule`, `ChildAttribution`, `WorkspaceVerbs`, `AgentArrange`, `SessionWindows`. Nothing here switches the
 /// shown workspace, focuses or raises a window, or quits an app.
@@ -93,7 +93,7 @@ extension HandsRouter {
         return (decideChildren(facts, all: all, agent: agent, session: session), readings.reduce(into: [UInt32: Int]()) { $0.merge($1.sheetsOn) { a, _ in a } })
     }
 
-    /// sol-F1: a placed window of an app split between the agent and Donovan, holding a sheet this session's action didn't
+    /// sol-F1: a placed window of an app split between the agent and the user, holding a sheet this session's action didn't
     /// raise (`ChildWindowRule.sheetOnWindowRefusal`). Nothing to read when the app isn't split.
     func sheetProblem(_ w: HandsWindow, agent: Int?, session: String) -> HandsError? {
         // Most windows hold no sheet: then nothing else is read (round 1 first-F2, round 2 first-F2).

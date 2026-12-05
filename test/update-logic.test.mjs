@@ -149,7 +149,7 @@ test("what's new shows after the reload into the new build, until dismissed", ()
 });
 
 test("only https links reach the What's new card", () => {
-	assert.equal(safeLink("https://github.com/baney75/local-studio/compare/a...b"), "https://github.com/baney75/local-studio/compare/a...b");
+	assert.equal(safeLink("https://github.com/gildrb/local-studio/compare/a...b"), "https://github.com/gildrb/local-studio/compare/a...b");
 	assert.equal(safeLink("javascript:alert(1)"), undefined);
 	assert.equal(safeLink("http://example.com"), undefined);
 	assert.equal(safeLink("not a url"), undefined);

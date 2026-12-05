@@ -2,7 +2,7 @@ import Foundation
 
 /// The agent's clipboard: text a session read with `get` (copy: true), typed into a ref with `type` (paste: true). It
 /// lives in the host's memory, one entry per agent session, and never reads or writes the general pasteboard, which is
-/// Donovan's. An entry goes when its session ends, or after an hour unused (a client that never says it ended).
+/// The user's. An entry goes when its session ends, or after an hour unused (a client that never says it ended).
 public struct SessionClipboard: Equatable, Sendable {
     public static let maxCharacters = 100_000
     public static let idle: TimeInterval = 3600

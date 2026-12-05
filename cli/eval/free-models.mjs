@@ -140,7 +140,7 @@ async function chat(model, messages, tools) {
 			r = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
 				method: "POST",
 				signal: AbortSignal.timeout(180000),
-				headers: { ...auth, "HTTP-Referer": "https://github.com/baney75/local-studio", "X-Title": "Local Studio free-model eval" },
+				headers: { ...auth, "HTTP-Referer": "https://github.com/gildrb/local-studio", "X-Title": "Local Studio free-model eval" },
 				body: JSON.stringify({ model, messages, tools, max_tokens: 4096, provider: { max_price: FREE_MAX_PRICE }, usage: { include: true } }),
 			});
 		} catch (err) {

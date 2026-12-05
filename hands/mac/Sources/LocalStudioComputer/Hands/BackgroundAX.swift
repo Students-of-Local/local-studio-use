@@ -118,7 +118,7 @@ enum BackgroundAX {
     }
 
     /// Whether `window` is the app's focused window and whether it is its main window (`AXFocusedWindow`, `AXMainWindow`),
-    /// for the in-use rule: an accessibility action on a window that is neither may go ahead while Donovan uses the app.
+    /// for the in-use rule: an accessibility action on a window that is neither may go ahead while the user uses the app.
     /// An app that says it has no such window answers false; one that can't be read, or a window that can't be mapped to an
     /// id, answers nil, which never lets an action through.
     static func isFocusedOrMain(_ window: UInt32, pid: pid_t) -> (focused: Bool?, main: Bool?) {

@@ -85,7 +85,7 @@ extension HandsRouter {
 
     private func background(_ w: HandsWindow, _ scope: ScopeDecision, name: String, kind: InputKind, ref: String?,
                             chords: [KeyChord], path: [CGPoint], drag: Bool, style: ClickStyle = .single, session: String, wait: Int?) -> HandsEnvelope {
-        // Keys and the pointer are posted events: while Donovan uses the app they always wait (never the other-window rule).
+        // Keys and the pointer are posted events: while the user uses the app they always wait (never the other-window rule).
         // Before the mark, so an activation while it waits is his.
         if let e = awaitUse(w, verb: name, delivery: .posted, wait: wait, session: session) { return .failure(e) }
         // The mark covers the whole action: the queue wait, the readings, the post and the proof, and a short tail.
@@ -112,7 +112,7 @@ extension HandsRouter {
     }
 
     /// What a span's front app means for `w`: nil when nothing changed. An app that came forward by itself is shut out of
-    /// the route for `kind`; one Donovan brought forward is not blamed.
+    /// the route for `kind`; one the user brought forward is not blamed.
     private func frontVerdict(_ w: HandsWindow, kind: InputKind, _ span: FrontChange, events: [SessionEvent]?) -> HandsError? {
         switch PostGuard.verdict(span, events: events) {
         case .same: return nil
@@ -166,7 +166,7 @@ extension HandsRouter {
             PostGuard.span(activations: activations.activated, start: frontStart, now: frontPid(), target: w.pid)
         }
         /// What the span so far means: nil when nothing changed. An app that came forward by itself is shut out of the
-        /// route; one Donovan brought forward is not blamed.
+        /// route; one the user brought forward is not blamed.
         func frontFailure() -> HandsError? { frontVerdict(w, kind: kind, spanFront(), events: tap.snapshot) }
         func stop() -> HandsError? {
             if cancelled() { return HandsError(.timeout, "the caller stopped waiting", suggestion: "Read the element back before trying again.", retry: .never) }
@@ -339,7 +339,7 @@ extension HandsRouter {
 
         // The tail: a second after the last post (not after the proof) still counts, but the agent doesn't wait for it. An
         // app that comes forward late is shut out of the route here, so its next action is refused. The window stays marked
-        // as the agent's until then, so the focus watcher doesn't take a late activation for Donovan switching apps.
+        // as the agent's until then, so the focus watcher doesn't take a late activation for the user switching apps.
         watchHandedOff = true
         let tailMark = AgentActivity.shared.begin(pid: w.pid, window: w.id)
         let lastPost = lastPostAt
@@ -386,7 +386,7 @@ extension HandsRouter {
               let server = BackgroundAX.serverWindow(w.id) else { return nil }
         let scope: ScopeKind
         switch decide(live, agent, session: session) {
-        // Under Full Access one of Donovan's processes with a window claimed onto the agent workspace is his, like a lent one.
+        // Under Full Access one of the user's processes with a window claimed onto the agent workspace is his, like a lent one.
         case .onAgentWorkspace: scope = access == .full && !owned.contains(w.pid) ? .full : .agentWorkspace
         case .lent: scope = .lent
         case .fullAccess: scope = .full

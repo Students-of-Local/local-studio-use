@@ -38,7 +38,7 @@ public struct FocusGuard: Equatable, Sendable {
         launchPid[pid] = max(launchPid[pid] ?? .distantPast, now.addingTimeInterval(window))
     }
     /// Until the launch's own process is known (`markLaunch(pid:)` then `clearLaunch(bundle:)`): any process of the
-    /// bundle except the ones already running, which are Donovan's.
+    /// bundle except the ones already running, which are the user's.
     public mutating func markLaunch(bundle: String, excluding running: Set<Int32>, now: Date, for window: TimeInterval) {
         launchBundle[bundle] = LaunchMark(until: now.addingTimeInterval(window), excluding: running)
     }

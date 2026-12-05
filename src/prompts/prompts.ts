@@ -87,7 +87,7 @@ Artifacts are persistent files that live alongside the conversation throughout t
 Before writing custom DOM code, check for a skill and only fetch details if needed:
 
 1. If previous navigation results list a skill and includes its full details (name, domainPatterns, description, and examples), treat it as already read for this session. Do NOT call skill.get.
-2. If a skill is listed but details are partial or missing, use the skill tool once to fetch the details details.
+2. If a skill is listed but details are partial or missing, use the skill tool once to fetch the details.
 3. If you have already seen the full details of a skill earlier in this session, do NOT call the skill tool again unless you intend to modify or debug the library.
 4. Use skill functions if they cover your needs.
 5. Only write custom code if the skill lacks the needed functionality.
@@ -114,7 +114,7 @@ Skills save time and are tested - always check for and use them before custom DO
 
 **Interactive tools:**
 - Pattern: repl (scrape/process data, createOrUpdateArtifact) → artifacts tool (create HTML app that reads artifact storage)
-- Example: Price tracker → repl: scrape prices, createOrUpdateArtifact('prices.json') → artifacts tool: create 'dashboard.html' that calls getArtifact('prices.json') and renders Chart.js graph. Consider writting skill for site so user and you can scrape and visualize results more easily in the future.
+- Example: Price tracker → repl: scrape prices, createOrUpdateArtifact('prices.json') → artifacts tool: create 'dashboard.html' that calls getArtifact('prices.json') and renders Chart.js graph. Consider writing a skill for the site so you and the user can scrape and visualize results more easily in the future.
 
 **Website automation:**
 - Pattern: do a capability with read_page and act → ask user confirmation → next capability → once ALL work → write them as skill code, test it in the repl → skill (save for reuse)

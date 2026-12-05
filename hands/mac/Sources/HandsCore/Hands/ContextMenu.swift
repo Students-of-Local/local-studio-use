@@ -3,7 +3,7 @@ import Foundation
 
 /// A right click (`click-at` with `button: right`). Its context menu is a window of its own, which AppKit draws on a
 /// display a person can see and which takes the keyboard while it is open. Agent windows wait parked off every display
-/// (`Geometry.hidingSpot`), so a right click there would bring the menu onto Donovan's screen. Three rules:
+/// (`Geometry.hidingSpot`), so a right click there would bring the menu onto the user's screen. Three rules:
 ///
 /// 1. Nothing is posted unless the window is the agent workspace's own (not lent, not Full Access) and the agent
 ///    workspace is shown on the display that holds most of it (`gate`), and unless the cancel's key permit is planned.
@@ -25,7 +25,7 @@ public enum ContextMenu {
     }
 
     /// Rule 1, before anything is posted. `point` is the click in screen coordinates. `agentWindow`: the window is on
-    /// the agent workspace by scope and by placement now; a lent window is Donovan's, wherever it sits (210 r1 second-S4).
+    /// the agent workspace by scope and by placement now; a lent window is the user's, wherever it sits (210 r1 second-S4).
     public static func gate(agentShown: Bool, agentWindow: Bool, window: CGRect, point: CGPoint, displays: [CGRect]) -> HandsError? {
         guard agentShown, agentWindow, let d = display(window: window, displays: displays), d.contains(point) else {
             return HandsError(.outsideAgentWorkspace,
@@ -37,7 +37,7 @@ public enum ContextMenu {
 
     /// Rule 1 for a right click on a ref (`click` with `button: right`): the engine's AXShowMenu opens the menu at the
     /// element, so the window must be on screen under the agent workspace and the whole element on that same display:
-    /// a window that spans two displays can hold the element on Donovan's (231 r1 second-S1). `element`: its bounds read
+    /// a window that spans two displays can hold the element on the user's (231 r1 second-S1). `element`: its bounds read
     /// now; nil (unreadable) refuses. Only its part inside the window counts: a scrolled view's bounds are its whole content,
     /// which runs past the window and the display (269 r2 second-S1); none of it inside refuses. Nothing is sent otherwise.
     public static func gate(agentShown: Bool, agentWindow: Bool, window: CGRect, element: CGRect?, displays: [CGRect]) -> HandsError? {
@@ -54,7 +54,7 @@ public enum ContextMenu {
 
     /// The roles whose `select` or `click` opens a pop-up menu. The engine names a pop-up button `combobox` (its
     /// `ax_role_to_str`), and a combobox's select opens its list when the value can't be set. AppKit draws that menu on a
-    /// display a person can see, so a parked window's comes onto Donovan's screen.
+    /// display a person can see, so a parked window's comes onto the user's screen.
     public static let popups: Set<String> = ["combobox", "popupbutton", "menubutton"]
 
     /// A role as the engine or AppKit spells it (`popupbutton`, `AXPopUpButton`, `pop_up_button`), in the engine's form.
@@ -75,7 +75,7 @@ public enum ContextMenu {
         default: opens = false
         }
         guard opens else { return nil }
-        // Only where the window sits: a pop-up in a lent window is the app Donovan lent, not a menu on a parked one.
+        // Only where the window sits: a pop-up in a lent window is the app the user lent, not a menu on a parked one.
         if let window, gate(agentShown: agentShown, agentWindow: true, window: window, point: CGPoint(x: window.midX, y: window.midY), displays: displays) == nil { return nil }
         return HandsError(.outsideAgentWorkspace,
                           "a \(verb) on a pop-up opens its menu where the person can see it unless the agent workspace is on screen under the window; it isn't, so nothing was sent",
@@ -171,7 +171,7 @@ public enum ContextMenu {
     static func plain(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// Whether a window is the agent's own for a right click: on the agent workspace, and under Full Access not one of
-    /// Donovan's processes claimed onto it, which the planner treats as his (256 first-F3).
+    /// The user's processes claimed onto it, which the planner treats as his (256 first-F3).
     public static func agentsOwn(onAgentWorkspace: Bool, fullAccess: Bool, agentProcess: Bool) -> Bool {
         onAgentWorkspace && (!fullAccess || agentProcess)
     }
@@ -223,7 +223,7 @@ public enum ContextMenu {
     }
 
     /// The cancel's key permit couldn't be planned, so nothing is posted: a menu that couldn't be cancelled would hold
-    /// Donovan's keyboard (210 r1 first-F1).
+    /// The user's keyboard (210 r1 first-F1).
     public static func noCancel(_ app: String) -> HandsError {
         HandsError(.notSupported, "a right click in \(app) would open a menu Local Studio couldn't cancel: Escape can't be sent to this window now, so nothing was posted",
                    suggestion: "Use `click` on a ref for the element's own action, or `menu` for the app's menu bar.", retry: .never, nextCall: .null)

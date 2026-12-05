@@ -173,7 +173,7 @@ public enum KeyParse {
         for w in words {
             switch chord(w) {
             case .success(let c):
-                // Cut, copy and paste reach the general pasteboard, which is Donovan's.
+                // Cut, copy and paste reach the general pasteboard, which is the user's.
                 if SessionClipboard.usesPasteboard(c) { return .failure(SessionClipboard.pasteboardRefusal(c.label)) }
                 if let e = refusal(c) { return .failure(e) }
                 out.append(c)
@@ -213,7 +213,7 @@ public enum BackgroundRoute: String, Codable, Sendable {
     case windowPointer = "window_pointer"
 }
 
-/// `full`: one of Donovan's windows under Full Access. Like a lent window it is his own process, so it is not
+/// `full`: one of the user's windows under Full Access. Like a lent window it is his own process, so it is not
 /// asked to be one the hands started; every later check (in front, hidden, sheet, siblings) still holds.
 public enum ScopeKind: String, Sendable { case agentWorkspace, lent, full, outside }
 public enum WindowCondition: String, Sendable { case normal, minimized, appHidden }
@@ -258,7 +258,7 @@ public struct BackgroundFacts: Equatable, Sendable {
     public var hasSheetOrPanel: Bool
     public var focusedWindow: UInt32?
     public var focusedElementWindow: UInt32?
-    /// Donovan is in this app.
+    /// The user is in this app.
     public var targetIsFront: Bool
     public var transports: TransportSupport
     public var block: RouteBlock?
@@ -271,7 +271,7 @@ public struct BackgroundFacts: Equatable, Sendable {
     /// Pointer only: a point lies in the title bar (close, minimize, zoom, and the drag that moves the window).
     public var pointInTitleBar: Bool
     /// The window is on the agent workspace now. Keys go only there (`AgentKeys`): a lent window or one Full Access
-    /// reaches is refused on a workspace of Donovan's.
+    /// reaches is refused on a workspace of the user's.
     public var onAgentWorkspace: Bool
 
     public init(kind: InputKind, app: String, pid: Int32, window: UInt32, scope: ScopeKind, pidIsAgentOwned: Bool,
@@ -303,7 +303,7 @@ public struct BackgroundPermit: Equatable, Sendable {
 }
 
 /// Every refusal says what to do instead.
-/// Keys and typed text reach only windows on the agent workspace (council gap A2): never a window on one of Donovan's
+/// Keys and typed text reach only windows on the agent workspace (council gap A2): never a window on one of the user's
 /// workspaces, lent or not, in any access mode. A lent window can be brought over first with `move --window`.
 public enum AgentKeys {
     /// nil when `verb` may send keys or text to the window: it is the agent workspace's own, or sits there now.
@@ -446,10 +446,10 @@ public enum BackgroundTarget {
 
 public enum BackgroundPlanner {
     /// One route or one refusal, from the facts as they are now. The first unmet condition decides, in the order
-    /// that matters: whose process, then whether Donovan is there, then the window, then the route's own needs.
+    /// that matters: whose process, then whether the user is there, then the window, then the route's own needs.
     public static func plan(_ f: BackgroundFacts) -> Result<BackgroundPermit, HandsError> {
         if f.scope == .outside { return .failure(BackgroundRefusal.outside(f.app, window: f.window)) }
-        // On the agent workspace the process must be one the hands started. A lent app is Donovan's own process;
+        // On the agent workspace the process must be one the hands started. A lent app is the user's own process;
         // the lend names its windows.
         if f.scope == .agentWorkspace, !f.pidIsAgentOwned { return .failure(BackgroundRefusal.notOurProcess(f.app, pid: f.pid)) }
         if f.windowOwnerPid != f.pid { return .failure(BackgroundRefusal.windowChanged(window: f.window, owner: f.windowOwnerPid, pid: f.pid)) }
@@ -499,7 +499,7 @@ public struct RouteBreaker: Equatable, Sendable {
     /// The app became the front app by itself after a post (or the target was activated while one ran).
     public mutating func selfActivated(bundle: String, kind: InputKind) { shut["b:" + bundle + "|" + kind.rawValue] = .selfActivates }
 
-    /// This process came forward after a post and nothing says Donovan did it (no tap to ask): shut for this process only.
+    /// This process came forward after a post and nothing says the user did it (no tap to ask): shut for this process only.
     public mutating func selfActivated(pid: Int32, kind: InputKind) { shut["p:\(pid)|" + kind.rawValue] = .selfActivates }
 
     /// Events whose effect was certain to show (text typed into a readable text field) changed nothing. Two in a row
@@ -634,7 +634,7 @@ public enum EventRunner {
 
 public enum FrontChange: Equatable, Sendable {
     case same
-    /// The app we posted to is the front app now: it activated itself (or Donovan chose it).
+    /// The app we posted to is the front app now: it activated itself (or the user chose it).
     case targetCameForward
     case other(Int32?)
     /// The front app could not be read at the start or now. That is not a pass.
@@ -659,7 +659,7 @@ public enum PostGuard {
         case unmoved
         /// A reading was missing, or the pointer moved and nothing can say whose doing it was.
         case unchecked
-        /// The pointer moved and a hardware event explains it: Donovan's own hand.
+        /// The pointer moved and a hardware event explains it: the user's own hand.
         case userMoved
         case moved(from: CGPoint, to: CGPoint)
         /// An event posted by the helper's own process reached the session: it was not sent to one process only.
@@ -743,7 +743,7 @@ public struct SessionEvent: Equatable, Sendable {
 }
 
 public enum PointerAudit {
-    /// The real pointer is Donovan's, and he moves it while agents work. It fails an action only when it ends where
+    /// The real pointer is the user's, and he moves it while agents work. It fails an action only when it ends where
     /// we posted, when nothing from the hardware explains that it moved, or when one of our events reached the
     /// session. `tap` is what a listen-only session tap saw during the action (nil: no tap could be made).
     public static func verdict(before: CGPoint?, after: CGPoint?, posted: [CGPoint], tap: [SessionEvent]?, ownPid: Int64) -> PostGuard.PointerVerdict {
@@ -762,7 +762,7 @@ public enum PointerAudit {
 // MARK: - Delivery proof
 
 /// What accessibility says about one element, kept by value so a reading from one moment can be compared
-/// with another. Content is hashed and measured, never kept: it can be Donovan's.
+/// with another. Content is hashed and measured, never kept: it can be the user's.
 public struct ElementReading: Equatable, Sendable {
     /// The window the element belongs to, as accessibility maps it. A reading with no window proves nothing.
     public var window: UInt32?

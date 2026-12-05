@@ -29,7 +29,7 @@ public struct Lend: Codable, Equatable, Sendable {
     public var session: String
 }
 
-/// The apps lent right now. Only Donovan lends (the menu, the launcher, or a terminal he types in); the book
+/// The apps lent right now. Only the user lends (the menu, the launcher, or a terminal he types in); the book
 /// is recorded in state.json, and an app goes back when he returns it, when its session ends, or when
 /// the time runs out.
 public struct LendBook: Equatable, Sendable {
@@ -103,7 +103,7 @@ public struct LendBook: Equatable, Sendable {
 public enum ScopeDecision: Equatable, Sendable {
     case onAgentWorkspace
     case lent
-    /// One of Donovan's windows, open to agents because he set Full Access.
+    /// One of the user's windows, open to agents because he set Full Access.
     case fullAccess
     case denied(HandsError)
 
@@ -119,7 +119,7 @@ public enum ScopeDecision: Equatable, Sendable {
 }
 
 /// The one rule that keeps agents off the user's screen: an agent may read or act only on a window
-/// on the agent workspace, or on a window that is lent right now. Under Full Access (`mode`, Donovan's to set)
+/// on the agent workspace, or on a window that is lent right now. Under Full Access (`mode`, the user's to set)
 /// every window the host places is open too. A window the host doesn't place (a menu, a panel) is refused in
 /// every mode. Whether he is using the app is not part of scope: reads never look at it, and actions wait for it
 /// (`InUseRule`, `InUseWait`).
@@ -148,7 +148,7 @@ public enum ScopeGuard {
     /// A window the host doesn't place, given what a fresh look at its app's children decided (`child`). With no
     /// decision the look missed it (a 0.25 s timeout, a busy app, the window list leaving it out for a moment), and it is
     /// refused: `check` would call a dialog of a lent app `lent`, and the gate skips its panel checks for windows that
-    /// aren't placed, so an Open panel of Donovan's would be acted on unchecked.
+    /// aren't placed, so an Open panel of the user's would be acted on unchecked.
     public static func unplaced(_ w: HandsWindow, child: ScopeDecision?) -> ScopeDecision {
         child ?? .denied(HandsError(.windowNotFound, "window \(w.id) of \(w.app) isn't a child window an agent can use right now",
                                     suggestion: "Run `computer_windows` and use the id it lists.", retry: .afterSnapshot))

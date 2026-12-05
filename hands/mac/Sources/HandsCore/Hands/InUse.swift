@@ -1,6 +1,6 @@
 import Foundation
 
-/// How Donovan's use of an app stands right now, from `UserUse`.
+/// How the user's use of an app stands right now, from `UserUse`.
 public enum InUseState: Equatable, Sendable {
     case free
     /// The app is in front.
@@ -35,7 +35,7 @@ public enum InUseDelivery: Equatable, Sendable {
     case posted
 }
 
-/// What an agent may do while Donovan is using an app (Donovan, 2026-11-10: agents work in the background without him
+/// What an agent may do while the user is using an app (the user, 2026-11-10: agents work in the background without him
 /// babysitting them). Reads never wait. An action waits for the app to be free, except a semantic accessibility verb on a
 /// window of the agent workspace that is neither the app's focused window nor its main window.
 public enum InUseRule {
@@ -114,7 +114,7 @@ public enum InUseWait {
         }
     }
 
-    /// What an agent hears when the app stayed in use. It tells the agent what to do on its own; asking Donovan to leave the
+    /// What an agent hears when the app stayed in use. It tells the agent what to do on its own; asking the user to leave the
     /// app is for when he wants the result now. `waited` is nil for the check right before delivery, after the wait had
     /// found the app free.
     public static func refusal(app: String, state: InUseState, waited: TimeInterval?) -> HandsError {

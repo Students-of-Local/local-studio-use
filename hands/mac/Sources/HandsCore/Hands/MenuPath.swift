@@ -121,8 +121,8 @@ public enum MenuPath {
     }
 
     /// A menu command goes to the app's key window, not to a window the caller names. So it is sent only to a copy the
-    /// agent's own `open` started (never Donovan's process: not lent, not under Full Access), with no other window, that
-    /// window focused in the app, and the app not in front (Donovan would be using it). `front` is left out of the check
+    /// agent's own `open` started (never the user's process: not lent, not under Full Access), with no other window, that
+    /// window focused in the app, and the app not in front (the user would be using it). `front` is left out of the check
     /// before the in-use wait (which handles it) and kept in the one at the press.
     /// `sessionOwns`: this session's `open` made the window (another session's copy is not yours either).
     /// `panels`: the app's Open or Save panel windows. A modal one is the focused window while it is up, and it is cancelled
@@ -226,7 +226,7 @@ public enum MenuPath {
             return steps.count == 2 && (menu.at == first || menu.chosen.chord(",")) ? nil : refuse(path, why: appMenu)
         }
         if isWindowMenu(menu.items, title: top) { return refuse(path, why: windows) }
-        // The Help menu, the bar's last: search and help pages open Help Viewer or Tips on Donovan's screen.
+        // The Help menu, the bar's last: search and help pages open Help Viewer or Tips on the user's screen.
         if bar.at == bar.items.lastIndex(where: { !$0.title.isEmpty }) || top == "help" || menu.items.contains(where: { $0.id == "showhelp:" }) {
             return refuse(path, why: outside)
         }
@@ -324,7 +324,7 @@ public enum MenuPath {
             || i.chord("v", shift: true) || i.chord("v", shift: true, option: true)
     }
 
-    /// Cut, copy and paste reach the Mac's clipboard, which is Donovan's.
+    /// Cut, copy and paste reach the Mac's clipboard, which is the user's.
     static func clipboard(_ path: String) -> HandsError {
         HandsError(.notSupported, "\(path) uses the Mac's clipboard, which is the person's, so Local Studio doesn't send it",
                    suggestion: "Use the agent clipboard, held per session: `get` with copy, then `type` with paste. To delete a selection, press Delete.",

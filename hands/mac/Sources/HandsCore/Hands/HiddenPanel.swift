@@ -12,7 +12,7 @@ public enum HiddenPanel {
     }
 
     /// The windows a menu command raised that the session may close: only when the window it pressed in is the session's,
-    /// since a panel raised from Donovan's window is his.
+    /// since a panel raised from the user's window is his.
     public static func adopt(raised: [UInt32], target: UInt32, sessionOwnsTarget: Bool) -> [UInt32] {
         sessionOwnsTarget ? raised.filter { $0 != target } : []
     }

@@ -69,13 +69,13 @@ A note on provider terms: using a consumer chat subscription through automation 
 
 Chats through the Local Studio app need macOS or Linux for now.
 
-Source: https://github.com/baney75/local-studio/tree/main/browser
+Source: https://github.com/gildrb/local-studio/tree/main/browser
 Built on 0xSero's agent bridge and Mario Zechner's Sitegeist.
 ```
 
-**Homepage:** https://github.com/baney75/local-studio/tree/main/browser
+**Homepage:** https://github.com/gildrb/local-studio/tree/main/browser
 
-**Support:** https://github.com/baney75/local-studio/issues
+**Support:** https://github.com/gildrb/local-studio/issues
 
 **Images:**
 
@@ -113,7 +113,7 @@ Leave the other boxes empty.
 **Certify all three:** not sold to third parties, not used or transferred for purposes unrelated to the single purpose,
 not used to determine creditworthiness or for lending.
 
-**Privacy policy:** https://github.com/baney75/local-studio/blob/main/browser/PRIVACY.md
+**Privacy policy:** https://github.com/gildrb/local-studio/blob/main/browser/PRIVACY.md
 
 ## Distribution tab
 
