@@ -214,18 +214,30 @@ test("the Mac helper's copy: new, the same again, its mode restored, a link repl
 		symlinkSync(join(version, "bin", "local-studio-computer"), path);
 		assert.deepEqual(install(), { path, changed: true, replaced: true });
 		assert.ok(lstatSync(path).isFile(), "a link into the version folder becomes a copy at the fixed path");
-		assert.equal(installHands(version, "linux"), undefined);
+		assert.equal(installHands(version, "win32"), undefined);
 	} finally {
 		process.env.HOME = real;
 	}
 });
 
-test("off a Mac, a release's local-studio-computer is not put in ~/.local/bin", { skip: process.platform === "darwin" || process.platform === "win32" }, () => {
+test("on Linux, install puts the release's local-studio-computer in ~/.local/bin without macOS ad-hoc warning", { skip: process.platform !== "linux" }, () => {
+	const linuxHook = join(scratch, "linux-hook.mjs");
+	writeFileSync(linuxHook, 'process.execPath = process.env.VERSION_PROGRAM;\n');
+	const linuxProgram = `#!/bin/sh\nVERSION_PROGRAM="$0" exec "${process.execPath}" --import "${linuxHook}" "${cli}" "$@"\n`;
 	const home = freshHome();
-	const { dir } = makeRelease("9.9.9", undefined, { hands: fakeHands("1.0.0") });
-	const r = run(home, ["install", "--release", dir], noHelperEnv);
+	mkdirSync(join(home, ".config", "chromium"), { recursive: true });
+	const first = makeRelease("9.9.9", linuxProgram, { hands: fakeHands("1.0.0") });
+	const r = run(home, ["install", "--release", first.dir], noHelperEnv);
 	assert.equal(r.status, 0, r.out);
-	assert.ok(!existsSync(handsPath(home)), r.out);
+	const installed = handsPath(home);
+	assert.equal(readFileSync(installed, "utf8"), fakeHands("1.0.0"));
+	assert.equal(statSync(installed).mode & 0o111, 0o111, "executable");
+	assert.doesNotMatch(r.out, /Privacy & Security > Accessibility/);
+	const next = makeRelease("9.9.10", linuxProgram, { hands: fakeHands("1.0.1") });
+	const upgraded = run(home, ["install", "--release", next.dir], noHelperEnv);
+	assert.equal(upgraded.status, 0, upgraded.out);
+	assert.equal(readFileSync(installed, "utf8"), fakeHands("1.0.1"));
+	assert.doesNotMatch(upgraded.out, /Privacy & Security > Accessibility/);
 });
 
 for (const [name, tamper, why] of [
