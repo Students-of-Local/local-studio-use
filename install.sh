@@ -182,7 +182,7 @@ try_github_release() {
 
 	# Extract download URLs for SHA256SUMS and this platform's tarball from the release JSON.
 	urls="$(tr ',' '\n' < "$json" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-	archive_url="$(printf '%s\n' "$urls" | grep -E "/local-studio-browser-[0-9]+\.[0-9]+\.[0-9]+-${PLATFORM_TAG}\.tar\.gz$" | head -n 1 || true)"
+	archive_url="$(printf '%s\n' "$urls" | awk -v tag="$PLATFORM_TAG" '$0 ~ "/local-studio-browser-[0-9]+\\.[0-9]+\\.[0-9]+-" tag "\\.tar\\.gz$" { print; exit }')"
 	[ -n "$archive_url" ] || return 1
 	release_prefix="${archive_url%/*}"
 	sums_url="${release_prefix}/SHA256SUMS"
@@ -276,7 +276,9 @@ fi
 if [ "$WIRE_AGENTS" -eq 1 ] && [ -x "$INSTALLED_BIN" ]; then
 	say ""
 	say "Configuring detected coding agents..."
-	"$INSTALLED_BIN" setup --agents --yes || true
+	if ! "$INSTALLED_BIN" setup --agents --yes; then
+		say "Warning: some coding agents could not be configured automatically; run local-studio-browser setup --agents"
+	fi
 fi
 
 EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/local-studio-browser/extension"
