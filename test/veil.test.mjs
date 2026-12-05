@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { MOTE, VEIL_CSS, veilPage } from "../src/browser/veil-page.ts";
+import { MOTE, PILL_MARK, VEIL_CSS, veilPage } from "../src/browser/veil-page.ts";
 import { isVeilTag, newVeilTag } from "../src/browser/veil-shared.ts";
 import { EMPTY_VEIL, nextWake, pointerCue, VEIL_IDLE_MS, veilStep, veilViewFor } from "../src/browser/veil-state.ts";
 
@@ -215,11 +215,17 @@ test("the pointer character is plain inline SVG, takes no clicks and holds still
 		for (const kid of n.kids ?? []) walk(kid);
 	};
 	walk(MOTE);
+	walk(PILL_MARK);
 	for (const t of tags) assert.ok(["svg", "g", "path", "ellipse", "circle"].includes(t), t);
 	// Its tip is the point the input lands on: (3, 3) of 32, drawn at 28 px, so 2.625 px in from the corner.
 	assert.match(MOTE.kids[0].kids[1].attrs.d, /^M3 3 /);
+	assert.equal(MOTE.kids[0].kids[2].kids[0].attrs.class, "emblem");
+	assert.ok(!VEIL_CSS.includes(".pupil") && !VEIL_CSS.includes(".eyes"), "pointer uses the Local Studio mark, not cartoon eyes");
+	assert.match(VEIL_CSS, /--g-blue:\s*#1b4ed8;/);
+	assert.match(VEIL_CSS, /--g-blue:\s*#346bf1;/);
 	assert.match(VEIL_CSS, /\.mote \{[^}]*width: 28px;[^}]*margin: -2\.625px 0 0 -2\.625px;/);
 	assert.ok(!veilPage.toString().includes("MOTE"), "the page gets the drawing in the command");
+	assert.ok(!veilPage.toString().includes("PILL_MARK"), "the page gets the pill mark in the command");
 	assert.match(VEIL_CSS, /prefers-reduced-motion: reduce\) \{\s*\.mote, \.mote \* \{ transition: none !important; animation: none !important; \}/);
 	assert.match(VEIL_CSS, /\.veil\.nomote \.mote \{ display: none; \}/);
 	assert.doesNotMatch(VEIL_CSS, /\.mote[^{]*\{[^}]*pointer-events/);

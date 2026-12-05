@@ -1,34 +1,27 @@
 # Brand
 
-The mark is one ember with two drops pulling away from it: a thread and the subagents it fans out, still joined while they work. While Local Studio works, the drops orbit the core, split off and flow back in. At rest the mark holds the shape in `mark.svg`.
+The Local Studio mark is a solid cobalt disc cut by a cloud with three solid leaves inside, matching the native Local Studio app (`macos/Sources/Design/LogoMark.swift` and `macos/AppIcon.icon`). Both `mark.svg` and `mark-mono.svg` use a single flat vector `<path>` with `fill-rule="evenodd"`, cropped tightly to `viewBox="0 0 524 524"` so the silhouette stays crisp at 16px and 32px without gradients or filters.
 
-<p align="center"><img src="mark.svg" width="160" alt="The Local Studio mark: a large amber drop joined to two smaller drops"></p>
+<p align="center"><img src="mark.svg" width="160" alt="Local Studio mark: a cobalt disc cut by a cloud with three inner leaves"></p>
 
 ## Files
 
 | File | Use |
 | --- | --- |
-| `mark.svg` | Full color mark on any background |
-| `mark-mono.svg` | One color (`currentColor`), for small monochrome places |
+| `mark.svg` | Flat cobalt mark (`#346BF1`), readable on light and dark backgrounds |
+| `mark-mono.svg` | Single-ink mark (`currentColor`) for monochrome chrome and overlays |
 
-`media/brand/build.mjs` copies both into the extension and renders its icons from them, so a change to the shape changes all of them together.
+`node media/brand/build.mjs` copies both into `src/components/local-studio-svg.ts` and renders `static/icon-{16,32,48,128}.png`.
 
 ## Color
 
+Matches Local Studio's default palette (`linux/src/colors.rs` `DEFAULT_DARK` and `DEFAULT_LIGHT`):
+
 | Role | Dark | Light |
 | --- | --- | --- |
-| Canvas | `#120C0F` ink | `#FBF6EE` cream |
-| Surface | `#1F151A` | `#FFFDF9` |
-| Accent | `#DC6F42` amber | `#B8512A` burnt amber |
-| Gold (warning, cursor) | `#F4C76E` | `#B86E00` |
-| Wine (second glow) | `#E06690` | `#A8345F` |
-| Text | `#F3EBDD` | `#1F1418` |
-
-The mark's own fill runs from gold `#FFF4D6` through amber `#E58A4E` to wine `#7A2448`, and is the same in both appearances.
-
-## Motion
-
-- The mark moves only while something runs (a turn, a tool, a page loading) and stops when it is done.
-- Reduce Motion shows the mark at rest. A hidden or covered window stops the animation.
-- The window glows faintly amber behind the composer, a little brighter while a thread works. It never moves.
-- The composer gets an amber edge while its thread works.
+| Canvas | `#0A0A0A` | `#FAFAFA` |
+| Surface | `#111111` | `#FFFFFF` |
+| Accent | `#346BF1` cobalt | `#1B4ED8` deep cobalt |
+| Text | `#ECECEC` | `#1F2328` |
+| Muted | `#8B949E` | `#59636E` |
+| Danger | `#F85149` | `#CF222E` |

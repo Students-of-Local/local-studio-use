@@ -48,9 +48,11 @@ export type VeilCommand =
 			theme: VeilTheme;
 			interactive: boolean;
 			concealed: boolean;
-			/** Draw the pointer character (Settings > Agents). */
+			/** Draw the pointer (Settings > Agents). */
 			pointer: boolean;
 			mote: MoteNode;
+			/** Local Studio mark rendered in the status pill. */
+			mark?: MoteNode;
 			/** The agent waits for the user: what it asked them to do. */
 			waiting?: string;
 	  }
@@ -69,7 +71,7 @@ export interface VeilPageResult {
 const GROUP_COLORS = `
 .veil {
 	--g-grey: #5f6368;
-	--g-blue: #1a73e8;
+	--g-blue: #1b4ed8;
 	--g-red: #d93025;
 	--g-yellow: #e37400;
 	--g-green: #1e8e3e;
@@ -78,12 +80,12 @@ const GROUP_COLORS = `
 	--g-cyan: #007b83;
 	--g-orange: #fa7b17;
 	/* The pointer's ink and halo stay the same on every page, so it reads on light and dark alike. */
-	--mote-ink: #1f1418;
+	--mote-ink: #1f2328;
 	--mote-light: #fff;
 }
 .veil.dark {
 	--g-grey: #dadce0;
-	--g-blue: #8ab4f8;
+	--g-blue: #346bf1;
 	--g-red: #f28b82;
 	--g-yellow: #fdd663;
 	--g-green: #81c995;
@@ -187,12 +189,18 @@ ${GROUP_COLORS}
 }
 .dot {
 	flex: none;
-	width: 8px;
-	height: 8px;
+	width: 16px;
+	height: 16px;
 	border-radius: 50%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
 	background: var(--session);
 	animation: pulse 1.6s ease-out infinite;
 }
+.dot svg { display: block; width: 100%; height: 100%; }
+.dot .mark-bg { fill: var(--session); }
+.dot .mark-fg { fill: var(--mote-light); }
 .who { font-weight: 650; }
 .status, .detail, .sep { color: var(--muted-foreground); }
 .detail { overflow: hidden; text-overflow: ellipsis; max-width: 30ch; }
@@ -252,12 +260,9 @@ ${GROUP_COLORS}
 .mote svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .mote .bod { transform-box: view-box; transform-origin: 3px 3px; }
 .mote.seen .bod { animation: idle 3.4s ease-in-out infinite alternate; }
-.mote .rim { fill: var(--mote-light); stroke: var(--mote-light); stroke-width: 4.5; stroke-linejoin: round; }
-.mote .fill { fill: var(--session); stroke: var(--mote-ink); stroke-width: 1.4; stroke-linejoin: round; }
-.mote .shine { fill: var(--mote-light); opacity: 0.35; }
-.mote .white { fill: var(--mote-light); stroke: var(--mote-ink); stroke-width: 0.9; }
-.mote .pupil { fill: var(--mote-ink); }
-.mote .eyes { transform-box: fill-box; transform-origin: center; animation: blink 5.2s infinite; }
+.mote .rim { fill: var(--mote-light); stroke: var(--mote-light); stroke-width: 4.2; stroke-linejoin: round; }
+.mote .fill { fill: var(--session); stroke: var(--mote-ink); stroke-width: 1.35; stroke-linejoin: round; }
+.mote .emblem { fill: var(--mote-light); }
 .mote .ping { fill: none; stroke: var(--session); stroke-width: 1.6; opacity: 0; transform-box: fill-box; transform-origin: center; }
 .mote .chev { fill: none; stroke: var(--session); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
 .mote .caret { position: absolute; left: -6px; top: 4px; width: 2px; height: 13px; border-radius: 1px; background: var(--session); opacity: 0; }
@@ -271,7 +276,6 @@ ${GROUP_COLORS}
 .mote.r-nudge .chev { animation: chev 420ms ease-out; }
 .veil.nomote .mote { display: none; }
 @keyframes idle { from { transform: none; } to { transform: translate(0.5px, 0.9px) rotate(-4deg); } }
-@keyframes blink { 0%, 93%, 100% { transform: none; } 95.5% { transform: scaleY(0.12); } }
 @keyframes press { 0% { transform: none; } 40% { transform: scale(0.78, 0.7); } 100% { transform: none; } }
 @keyframes ping { from { opacity: 0.9; transform: scale(0.4); } to { opacity: 0; transform: scale(2.4); } }
 @keyframes perk { 50% { transform: rotate(-10deg) scale(1.06); } }
@@ -303,20 +307,36 @@ ${GROUP_COLORS}
 	.pill { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; backdrop-filter: none; }
 	.status, .detail, .sep { color: CanvasText; }
 	.dot { background: Highlight; animation: none; }
+	.dot .mark-bg { fill: Highlight; }
+	.dot .mark-fg { fill: Canvas; }
 	.take { background: ButtonFace; color: ButtonText; border-color: ButtonText; }
 	.go { background: ButtonText; color: ButtonFace; border-color: ButtonText; }
 	.mote .fill { fill: Highlight; stroke: CanvasText; }
 	.mote .rim { fill: Canvas; stroke: Canvas; }
+	.mote .emblem { fill: Canvas; }
 	.mote .caret { background: Highlight; forced-color-adjust: none; }
 	.mote .ping, .mote .chev { stroke: Highlight; }
 }
 @media print { .veil { display: none; } }
 `;
 
+/** Local Studio cloud-and-three-leaves silhouette in the 524x524 brand grid (docs/brand/mark.svg). */
+const LOCAL_STUDIO_EMBLEM_PATH =
+	"M409.5 214.6c-1.8 5.4-4.2 10.7-7.1 15.8-19.1 33.1-56.9 48.9-92.5 41.7 11.6-34.4 44.1-59.2 82.4-59.2 5.9 0 11.6.6 17.2 1.7 12.9-38.4-2.5-81.9-38.9-102.9-36.4-21-81.9-12.6-108.6 17.8 3.7 4.2 7.1 8.9 10.1 14 19.1 33.1 14 73.7-10 100.9-24-27.2-29.2-67.8-10.1-100.9 2.9-5.1 6.3-9.8 10.1-14-26.8-30.4-72.2-38.8-108.6-17.7-36.4 21-51.8 64.5-38.9 102.9 5.6-1.1 11.3-1.7 17.3-1.7 38.3 0 70.8 24.8 82.4 59.2-35.6 7.2-73.3-8.6-92.5-41.7-3-5.1-5.3-10.4-7.1-15.8-39.7 8-69.6 43.1-69.6 85.2 0 48 38.9 86.9 86.9 86.9h260.6c48 0 86.9-38.9 86.9-86.9 0-42.1-30-77.2-69.7-85.2Z";
+
+/** Mini Local Studio disc rendered inside the status pill. */
+export const PILL_MARK: MoteNode = {
+	tag: "svg",
+	attrs: { viewBox: "0 0 524 524" },
+	kids: [
+		{ tag: "circle", attrs: { class: "mark-bg", cx: "262", cy: "262", r: "262" } },
+		{ tag: "path", attrs: { class: "mark-fg", d: LOCAL_STUDIO_EMBLEM_PATH } },
+	],
+};
+
 /**
- * The pointer character, Mote: a drop of the session's color with its tip up and to the left (the
- * brand's pointer direction) and two eyes looking at what it points at. Its tip, (3, 3) on this
- * grid, is the point the agent's input lands on. Colors come from VEIL_CSS classes.
+ * The Local Studio agent pointer: a teardrop in the session color with its click tip at (3, 3) and
+ * the Local Studio cloud-and-three-leaves mark centered in the circular bulb at (17, 17).
  */
 export const MOTE: MoteNode = {
 	tag: "svg",
@@ -329,25 +349,9 @@ export const MOTE: MoteNode = {
 				{ tag: "path", attrs: { class: "rim", d: "M3 3 L19.15 6.21 A11 11 0 1 1 6.21 19.15 Z" } },
 				{ tag: "path", attrs: { class: "fill", d: "M3 3 L19.15 6.21 A11 11 0 1 1 6.21 19.15 Z" } },
 				{
-					tag: "ellipse",
-					attrs: {
-						class: "shine",
-						cx: "20.5",
-						cy: "12.5",
-						rx: "3.2",
-						ry: "1.6",
-						transform: "rotate(30 20.5 12.5)",
-					},
-				},
-				{
 					tag: "g",
-					attrs: { class: "eyes" },
-					kids: [
-						{ tag: "ellipse", attrs: { class: "white", cx: "15.2", cy: "17.6", rx: "2.5", ry: "2.9" } },
-						{ tag: "circle", attrs: { class: "pupil", cx: "14.4", cy: "16.7", r: "1.35" } },
-						{ tag: "ellipse", attrs: { class: "white", cx: "21.2", cy: "17.6", rx: "2.5", ry: "2.9" } },
-						{ tag: "circle", attrs: { class: "pupil", cx: "20.4", cy: "16.7", r: "1.35" } },
-					],
+					attrs: { transform: "translate(7.57 7.57) scale(0.036)" },
+					kids: [{ tag: "path", attrs: { class: "emblem", d: LOCAL_STUDIO_EMBLEM_PATH } }],
 				},
 			],
 		},
@@ -564,7 +568,16 @@ export function veilPage(cmd: VeilCommand): VeilPageResult {
 			pill.append(el);
 			return el;
 		};
-		span("dot").setAttribute("aria-hidden", "true");
+		const svgNs = "http://www.w3.org/2000/svg";
+		const draw = (node: MoteNode): Element => {
+			const el = document.createElementNS(svgNs, node.tag);
+			for (const [k, v] of Object.entries(node.attrs)) el.setAttribute(k, v);
+			for (const kid of node.kids ?? []) el.append(draw(kid));
+			return el;
+		};
+		const dot = span("dot");
+		dot.setAttribute("aria-hidden", "true");
+		if (cmd.mark) dot.append(draw(cmd.mark));
 		span("who");
 		span("sep", "·").setAttribute("aria-hidden", "true");
 		span("status", "working");
@@ -602,14 +615,7 @@ export function veilPage(cmd: VeilCommand): VeilPageResult {
 		});
 		pill.append(go, take);
 		box.append(pill);
-		// The pointer character. Its SVG comes in the command (MOTE), since only this function's text reaches the page.
-		const svgNs = "http://www.w3.org/2000/svg";
-		const draw = (node: MoteNode): Element => {
-			const el = document.createElementNS(svgNs, node.tag);
-			for (const [k, v] of Object.entries(node.attrs)) el.setAttribute(k, v);
-			for (const kid of node.kids ?? []) el.append(draw(kid));
-			return el;
-		};
+		// The pointer. Its SVG comes in the command (MOTE), since only this function's text reaches the page.
 		const mote = document.createElement("div");
 		mote.className = "mote";
 		mote.setAttribute("aria-hidden", "true");

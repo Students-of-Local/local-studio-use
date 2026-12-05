@@ -26,31 +26,31 @@ export interface Preset {
 }
 
 export const PRESETS: Record<string, Preset> = {
-	// Local Studio's own colors (docs/brand/README.md).
+	// Local Studio's default palette (docs/brand/README.md).
 	standard: {
 		light: {
-			bg: "#fbf6ee",
-			panel: "#fffdf9",
-			text: "#1f1418",
-			muted: "#76655f",
-			border: "#eadfd0",
-			soft: "#f3eadd",
-			hover: "#eee2d1",
-			accent: "#b8512a",
+			bg: "#fafafa",
+			panel: "#ffffff",
+			text: "#1f2328",
+			muted: "#59636e",
+			border: "#d8dee4",
+			soft: "#f2f2f2",
+			hover: "#e8ecf0",
+			accent: "#1b4ed8",
 			accentText: "#ffffff",
-			danger: "#b3261e",
+			danger: "#cf222e",
 		},
 		dark: {
-			bg: "#120c0f",
-			panel: "#1f151a",
-			text: "#f3ebdd",
-			muted: "#9e8d89",
-			border: "#2a1d23",
-			soft: "#261a20",
-			hover: "#2e2127",
-			accent: "#dc6f42",
-			accentText: "#120c0f",
-			danger: "#f26b6b",
+			bg: "#0a0a0a",
+			panel: "#111111",
+			text: "#ececec",
+			muted: "#8b949e",
+			border: "#22262c",
+			soft: "#161616",
+			hover: "#1c1c1e",
+			accent: "#346bf1",
+			accentText: "#ffffff",
+			danger: "#f85149",
 		},
 	},
 	slate: {
@@ -200,7 +200,7 @@ export function mix(a: string, b: string, t: number): string {
 
 /**
  * The accent as text on every one of `surfaces`: the accent itself when it reads at 4.5:1, otherwise blended
- * toward the body text color until it does, or until `target` (3 for a shape such as a switch's on track) (amber #dc6f42 is 3.3:1 on white, so it becomes a darker amber).
+ * toward the body text color until it does, or until `target` (3 for a shape such as a switch's on track).
  */
 export function accentInk(accent: string, surfaces: string[], text: string, target = 4.5): string {
 	for (let t = 0; t <= 1.0001; t += 0.05) {
