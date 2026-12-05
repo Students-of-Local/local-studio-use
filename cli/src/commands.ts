@@ -29,7 +29,7 @@ export interface CommandSpec {
 	what: string;
 	/** One line for the whole command in completions (commands with subcommands). */
 	summary?: string;
-	group: "Get started" | "Agents" | "Sessions" | "Remote" | "Library" | "Sites" | "Guests" | "Troubleshoot";
+	group: "Get started" | "Drive" | "Agents" | "Sessions" | "Remote" | "Library" | "Sites" | "Guests" | "Troubleshoot";
 	flags?: string[];
 	/** Second words (`hub setup`, `token list`); each gets its own help row and flags. */
 	subcommands?: SubcommandSpec[];
@@ -85,6 +85,10 @@ export const VALUE_HINTS: Record<string, string> = {
 	"--add": "<scope>",
 	"--remove": "<scope>",
 	"--release": "<folder>",
+	"--tab": "ID",
+	"--max-nodes": "N",
+	"--max-text": "N",
+	"--repeat": "N",
 };
 
 export const VALUE_FLAGS = new Set(Object.keys(VALUE_HINTS));
@@ -95,6 +99,28 @@ const PATH_VALUES = new Set(["--out", "--release", "--new-passcode-file"]);
 export const COMMANDS: CommandSpec[] = [
 	{ name: "setup", selfParsed: true, what: "Build, register, load, connect and add to your agents; --agents runs only the agent step", group: "Get started", flags: SETUP_FLAGS },
 	{ name: "status", what: "Is the extension connected? Which sites are allowed?", group: "Get started", flags: ["--json"] },
+	{ name: "open", positional: 1, args: "<url|back|forward>", what: "Open a URL in the CLI session's background tab group", group: "Drive", flags: ["--session", "--tab", "--json"] },
+	{ name: "read", what: "Read page elements with refs (e1, e2, ...) and text", group: "Drive", flags: ["--interactive", "--max-nodes", "--max-text", "--session", "--tab", "--json"] },
+	{ name: "text", positional: 1, args: "[query]", what: "Read page text, or search it for a query", group: "Drive", flags: ["--session", "--tab", "--json"] },
+	{ name: "find", positional: 1, args: "<query>", what: "Find elements matching a label, role, or text", group: "Drive", flags: ["--session", "--tab", "--json"] },
+	{ name: "click", positional: 1, args: "<ref|selector>", what: "Click a ref (e5 or @e5) or CSS selector", group: "Drive", flags: ["--double", "--right", "--session", "--tab", "--json"] },
+	{ name: "fill", positional: 2, args: "<ref|selector> <value>", what: "Fill an input, select, checkbox, or radio", group: "Drive", flags: ["--session", "--tab", "--json"] },
+	{ name: "type", positional: 1, args: "<text>", what: "Type text into the focused element", group: "Drive", flags: ["--submit", "--session", "--tab", "--json"] },
+	{ name: "press", positional: 1, args: "<key>", what: "Press a key or chord (Enter, Tab, Control+a)", group: "Drive", flags: ["--repeat", "--session", "--tab", "--json"] },
+	{ name: "eval", positional: 1, args: "<js>", what: "Run JavaScript in the page and print the result", group: "Drive", flags: ["--session", "--tab", "--json"] },
+	{ name: "shot", positional: 1, paths: true, args: "[file]", what: "Save a PNG screenshot of the tab and print its path", group: "Drive", flags: ["--full", "--out", "--session", "--tab", "--json"] },
+	{
+		name: "computer",
+		summary: "Drive desktop apps directly via local-studio-computer",
+		what: "Native desktop computer use",
+		group: "Drive",
+		defaultSubcommand: "status",
+		subcommands: [
+			{ name: "status", what: "Is local-studio-computer answering, and which OS grants are on?", flags: ["--json"] },
+			{ name: "windows", what: "List open desktop windows", flags: ["--json"] },
+			{ name: "call", args: "<tool> [json]", max: 2, what: "Invoke any local-studio-computer tool directly (snapshot, click, shot, ...)", flags: ["--out", "--json"] },
+		],
+	},
 	{ name: "mcp", what: "MCP server on stdio (what Claude Code, Codex, OpenCode run)", group: "Agents", flags: ["--session", "--profile", "--tools", "--name"] },
 	{
 		name: "copilot-sdk",

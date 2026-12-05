@@ -5,6 +5,7 @@ import { claudeAllows, setClaudeAllows } from "./always-allow.ts";
 import { harnesses } from "./harness.ts";
 import { BridgeClient, BridgeRpcError, isConnectionError, listSockets, NOT_CONNECTED } from "./client.ts";
 import { runDoctor } from "./doctor.ts";
+import { DriveUsageError, runComputer, runDrive } from "./drive.ts";
 import { runNativeHost } from "./host.ts";
 import { browserDirs, browserRunning, cliLauncherPath, extensionInProfile, hostStatus, install, isInstalled, manifestProgram, removeHosts } from "./install.ts";
 import { runMcpServer, toolGroups } from "./mcp.ts";
@@ -360,6 +361,48 @@ async function main(): Promise<void> {
 		case "status":
 			process.exitCode = await status(flag("--json"));
 			return;
+		case "open":
+		case "read":
+		case "text":
+		case "find":
+		case "click":
+		case "fill":
+		case "type":
+		case "press":
+		case "eval":
+		case "shot": {
+			const rest = argv.slice(1).filter((a, i, all) => !a.startsWith("-") && !VALUE_FLAGS.has(all[i - 1] ?? ""));
+			try {
+				process.exitCode = await runDrive(command, rest, {
+					session: option("--session"),
+					tab: option("--tab"),
+					json: flag("--json"),
+					interactive: flag("--interactive"),
+					maxNodes: option("--max-nodes"),
+					maxText: option("--max-text"),
+					double: flag("--double"),
+					right: flag("--right"),
+					submit: flag("--submit"),
+					repeat: option("--repeat"),
+					full: flag("--full"),
+					out: option("--out"),
+				});
+			} catch (err) {
+				if (err instanceof DriveUsageError) throw new UsageError(err.message);
+				throw err;
+			}
+			return;
+		}
+		case "computer": {
+			const rest = argv.slice(1).filter((a, i, all) => !a.startsWith("-") && !VALUE_FLAGS.has(all[i - 1] ?? ""));
+			try {
+				process.exitCode = await runComputer(rest, { json: flag("--json"), out: option("--out") });
+			} catch (err) {
+				if (err instanceof DriveUsageError) throw new UsageError(err.message);
+				throw err;
+			}
+			return;
+		}
 		case "host":
 			runNativeHost(argv.slice(1));
 			return;
