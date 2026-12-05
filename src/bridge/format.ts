@@ -15,6 +15,10 @@ export interface SnapNode {
 	states?: string[];
 	/** The same-origin frame the element is in. */
 	frame?: string;
+	/** Available option labels for a <select> control (first 8). */
+	options?: string[];
+	/** Compact row context attached only when multiple controls share the same role and name. */
+	context?: string;
 }
 
 export interface Snapshot {
@@ -40,7 +44,9 @@ export function formatNodes(nodes: SnapNode[], pageUrl: string): string {
 		.map((n) => {
 			let line = `${n.ref} ${oneLine(n.role)} ${JSON.stringify(oneLine(n.name))}`;
 			if (n.value) line += ` value=${JSON.stringify(oneLine(n.value))}`;
+			if (n.options?.length) line += ` options=${JSON.stringify(n.options.map(oneLine))}`;
 			if (n.states?.length) line += ` [${oneLine(n.states.join(", "))}]`;
+			if (n.context) line += ` (in ${JSON.stringify(oneLine(n.context))})`;
 			if (n.href)
 				line += ` -> ${oneLine(origin && n.href.startsWith(origin) ? n.href.slice(origin.length) || "/" : n.href)}`;
 			if (n.frame) line += ` (in frame ${JSON.stringify(oneLine(n.frame))})`;

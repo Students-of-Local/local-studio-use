@@ -938,7 +938,24 @@ export function pageSnapshot(
 				if (label?.textContent?.trim()) return label.textContent.trim();
 			}
 			const parentLabel = el.closest("label");
-			if (parentLabel?.textContent?.trim()) return parentLabel.textContent.trim();
+			if (parentLabel) {
+				// Exclude descendant <select>/<option>/<textarea> text so a wrapped <select> does not dump all options into its label.
+				let labelText = "";
+				if (tag === "select") {
+					const w2 = parentLabel.ownerDocument.createTreeWalker(parentLabel, NodeFilter.SHOW_TEXT);
+					const parts: string[] = [];
+					for (let tn = w2.nextNode(); tn; tn = w2.nextNode()) {
+						const p = tn.parentElement;
+						if (p?.closest("select,option,optgroup,textarea")) continue;
+						const s = (tn.textContent ?? "").trim();
+						if (s) parts.push(s);
+					}
+					labelText = parts.join(" ").replace(/\s+/g, " ").trim();
+				} else {
+					labelText = (parentLabel.textContent ?? "").replace(/\s+/g, " ").trim();
+				}
+				if (labelText) return labelText;
+			}
 			if (tag === "input" && (f.type === "checkbox" || f.type === "radio")) {
 				// No label of its own (TodoMVC's item toggle). Text a person would call its name, best first.
 				const clean = (t: string | null | undefined) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
@@ -1256,9 +1273,23 @@ export function pageSnapshot(
 			if (f.type === "checkbox" || f.type === "radio") node.value = f.checked ? "checked" : "unchecked";
 			else if (f.type !== "password" && f.value && !typed(el)) node.value = String(f.value).slice(0, 120);
 		} else if (tag === "textarea" && f.value) node.value = String(f.value).slice(0, 120);
-		else if (tag === "select" && f.options && f.selectedIndex !== undefined)
+		else if (tag === "select" && f.options && f.selectedIndex !== undefined) {
 			node.value = f.options[f.selectedIndex]?.text ?? "";
+			const opts: string[] = [];
+			for (let oi = 0; oi < f.options.length && opts.length < 8; oi++) {
+				const t = (f.options[oi]?.text ?? "").replace(/\s+/g, " ").trim();
+				if (t) opts.push(t.slice(0, 40));
+			}
+			if (opts.length) node.options = opts;
+		}
 		const states = statesOf(el);
+		if (
+			tag === "input" &&
+			f.type &&
+			/^(date|time|datetime-local|month|week|number|email|tel|url|file)$/.test(f.type)
+		) {
+			states.push(f.type === "date" ? "type=date, YYYY-MM-DD" : `type=${f.type}`);
+		}
 		// Said where the model decides, not only in the rules it read long ago: a small model typed a password the user
 		// had given it when nothing at the field said otherwise (evals/weak-model, signup-validation). It names the
 		// handoff too: one left the field empty and only said so, and the user never saw the tab (r4 rerun, t1). In a session
@@ -1278,6 +1309,25 @@ export function pageSnapshot(
 		else alikeGroups.set(key, [m]);
 	}
 	w.__localStudioRefSeq = seq;
+	// Attach compact row context only when multiple controls share the same (role, name) so repeated row buttons are distinguishable.
+	const dupByName = new Map<string, Array<{ node: Record<string, unknown>; ctx: string }>>();
+	for (const raw of nodes) {
+		const n = raw as Record<string, unknown>;
+		const m = meta.get(n.ref as string);
+		if (!m || !m.name) continue;
+		const k = `${m.role}\u0000${m.name}`;
+		const arr = dupByName.get(k);
+		if (arr) arr.push({ node: n, ctx: m.ctx });
+		else dupByName.set(k, [{ node: n, ctx: m.ctx }]);
+	}
+	for (const group of dupByName.values()) {
+		if (group.length < 2) continue;
+		for (const item of group) {
+			const name = String(item.node.name ?? "").trim();
+			const cleaned = item.ctx.split(name).join(" ").replace(/\s+/g, " ").trim().slice(0, 60);
+			if (cleaned) item.node.context = cleaned;
+		}
+	}
 	for (const group of alikeGroups.values()) if (group.length > 1) for (const m of group) m.alike = true;
 	for (const old of meta.keys()) {
 		if (meta.size <= 3000) break;
@@ -2365,8 +2415,11 @@ const FILL_LIB: PageLib = {
 		const limit = limited ? (${textLimit.toString()})((${FIELD_FACTS})(el)) : undefined;
 		if (limit) return { limit };
 		if (el instanceof W.HTMLSelectElement) {
-			const opt = Array.from(el.options).find(o => o.value === value || o.text.trim() === value);
-			if (!opt) throw new Error("No option matches " + value + ". read_page lists the options (value=...).");
+			const low = value.trim().toLowerCase();
+			const opt =
+				Array.from(el.options).find(o => o.value === value || o.text.trim() === value) ||
+				Array.from(el.options).find(o => o.value.toLowerCase() === low || o.text.trim().toLowerCase() === low);
+			if (!opt) throw new Error("No option matches " + value + ". read_page lists the options (options=[...]).");
 			el.value = opt.value;
 			el.dispatchEvent(new W.Event("input", { bubbles: true, composed: true }));
 			el.dispatchEvent(new W.Event("change", { bubbles: true }));
@@ -2375,6 +2428,13 @@ const FILL_LIB: PageLib = {
 		if (el instanceof W.HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) {
 			const want = value === "true" || value === "checked" || value === "1";
 			if (el.checked !== want) el.click();
+			return window.__localStudioRefound || true;
+		}
+		const ariaRole = (el.getAttribute("role") || "").trim().toLowerCase();
+		if (ariaRole === "checkbox" || ariaRole === "switch") {
+			const want = value === "true" || value === "checked" || value === "1";
+			const cur = el.getAttribute("aria-checked") === "true";
+			if (cur !== want) el.click();
 			return window.__localStudioRefound || true;
 		}
 		if (el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement) {

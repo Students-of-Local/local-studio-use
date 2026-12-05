@@ -586,6 +586,7 @@ export function normalizeStep(step: Params, i: number): [string, Params] {
 	if ("paste" in step)
 		return ["type", { ...(typeof step.paste === "string" ? { text: step.paste } : obj(step.paste)), paste: true }];
 	if ("text" in step) return ["type", { text: String(step.text) }];
+	if ("fill" in step) return ["fill", obj(step.fill)];
 	if ("click" in step) return ["click", obj(step.click)];
 	if ("doubleClick" in step || "dblclick" in step)
 		return ["click", { ...obj(step.doubleClick ?? step.dblclick), clickCount: 2 }];
@@ -597,7 +598,7 @@ export function normalizeStep(step: Params, i: number): [string, Params] {
 	if ("screenshot" in step) return ["screenshot", {}];
 	throw new BridgeError(
 		ERR.BAD_PARAMS,
-		`step ${i}: expected one of press, click, doubleClick, drag, type, paste, hover, scroll, wait, screenshot`,
+		`step ${i}: expected one of press, click, doubleClick, fill, drag, type, paste, hover, scroll, wait, screenshot`,
 	);
 }
 
@@ -1275,23 +1276,35 @@ export const handlers: Record<string, Handler> = {
 
 	drag: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
-		const from = params.from as { x: number; y: number } | undefined;
-		const to = params.to as { x: number; y: number } | undefined;
-		if (!from || !to)
+		const fromParam = params.from as { x: number; y: number } | undefined;
+		const toParam = params.to as { x: number; y: number } | undefined;
+		const fromRef = str(params, "fromRef");
+		const toRef = str(params, "toRef");
+		if ((!fromParam && !fromRef) || (!toParam && !toRef))
 			throw new BridgeError(
 				ERR.BAD_PARAMS,
-				'from and to are required, e.g. {"from":{"x":200,"y":200},"to":{"x":360,"y":300}}',
+				'from/to (or fromRef/toRef) are required, e.g. {"from":{"x":200,"y":200},"to":{"x":360,"y":300}} or {"fromRef":"e1","toRef":"e5"}',
 			);
 		// keepDrawing keeps hidden tabs at 60 fps during the 12 mouseMoved steps without turning Network on.
 		const [before] = await Promise.all([
 			changesBefore(ctx, tabId),
 			ctx.batch ? Promise.resolve() : Promise.all([keepDrawing(tabId), ctx.inputReady?.()]),
 		]);
+		const fromCss = fromRef
+			? await locate(tabId, { ref: fromRef }, skipFor(ctx, tabId), "click")
+			: screenshotToCss(tabId, fromParam as { x: number; y: number });
+		const toCss = toRef
+			? await locate(tabId, { ref: toRef }, skipFor(ctx, tabId), "click")
+			: screenshotToCss(tabId, toParam as { x: number; y: number });
 		const since = Date.now();
-		await drag(tabId, screenshotToCss(tabId, from), screenshotToCss(tabId, to));
+		await drag(tabId, { x: fromCss.x, y: fromCss.y }, { x: toCss.x, y: toCss.y });
+		const dragged = {
+			from: fromRef ? { ref: fromRef, x: fromCss.x, y: fromCss.y } : fromParam,
+			to: toRef ? { ref: toRef, x: toCss.x, y: toCss.y } : toParam,
+		};
 		return {
-			dragged: { from, to },
-			...(await settleAfter(ctx, tabId, since, { dragged: { from, to } }, { before, wait: DRAG_SETTLE })),
+			dragged,
+			...(await settleAfter(ctx, tabId, since, { dragged }, { before, wait: DRAG_SETTLE })),
 		};
 	},
 
@@ -1499,14 +1512,27 @@ export const handlers: Record<string, Handler> = {
 			};
 		}
 		const ms = num(params, "ms");
-		if (ms !== undefined && !params.selector && !params.text && !params.urlIncludes) {
+		if (
+			ms !== undefined &&
+			!params.selector &&
+			!params.text &&
+			!params.selectorGone &&
+			!params.textGone &&
+			!params.urlIncludes
+		) {
 			await new Promise((r) => setTimeout(r, Math.min(ms, 30000)));
 			return { waited: ms };
 		}
 		const tabId = await resolveTab(ctx, params, false);
 		const ok = await waitFor(
 			tabId,
-			{ selector: str(params, "selector"), text: str(params, "text"), urlIncludes: str(params, "urlIncludes") },
+			{
+				selector: str(params, "selector"),
+				text: str(params, "text"),
+				selectorGone: str(params, "selectorGone"),
+				textGone: str(params, "textGone"),
+				urlIncludes: str(params, "urlIncludes"),
+			},
 			num(params, "timeoutMs") ?? 10000,
 		);
 		if (!ok)
