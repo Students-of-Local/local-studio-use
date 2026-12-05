@@ -404,6 +404,11 @@ export async function computerCheck(timeout = 3000): Promise<Check> {
 		const hello = await client.hello(timeout);
 		const name = hello.serverInfo?.name ?? "an unnamed helper";
 		const version = hello.serverInfo?.version ? ` ${hello.serverInfo.version}` : "";
+		const missing = await client.grants(Math.min(timeout, 2000)).catch(() => []);
+		if (missing.length) {
+			const detail = missing.map((m) => `${m.message}${m.suggestion ? ` ${m.suggestion}` : ""}`).join(" ");
+			return { id: "computer", status: "warn", label: `Computer use: ${helperName(found)} lacks OS permission`, detail };
+		}
 		return { id: "computer", status: "ok", label: `Computer use: ${helperName(found)}, answered as ${name}${version}` };
 	} catch (err) {
 		const why = err instanceof Error ? (err.message === "timeout" ? `no answer within ${timeout / 1000} s` : err.message) : String(err);

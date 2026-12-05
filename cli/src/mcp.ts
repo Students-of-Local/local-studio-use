@@ -38,7 +38,7 @@ import { firecrawlCrawl, firecrawlMap, pageMarkdown } from "./firecrawl.ts";
 import { capCrawl, capJson, capOutput, fitSnapshot, MARKDOWN_CHARS, passwordHandoff, type RankCounts, rankedSlice, rankNote, sliceText, VALUE_CHARS } from "./output-cap.ts";
 import { searxSearch } from "./searx.ts";
 import { VERSION } from "./version.ts";
-import { COMPUTER_INSTRUCTION, COMPUTER_STATUS_TOOL, type ComputerClient, grantsText, HANDS_COMMAND, handsHowTo, LOCAL_COMPUTER_INSTRUCTION, LocalComputer, ONLY_COMPUTER_INSTRUCTION } from "./computer.ts";
+import { COMPUTER_INSTRUCTION, COMPUTER_STATUS_TOOL, type ComputerClient, grantsText, HANDS_COMMAND, handsHowTo, LocalComputer, localComputerInstruction } from "./computer.ts";
 import { COMMAND_NAME, COMPILED, RELEASE_BUILD } from "./self.ts";
 import { envVar } from "./env.ts";
 import { hopTracer } from "./hop-trace.ts";
@@ -355,7 +355,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 			instructions: (noBrowser ? [] : browserInstructions(has))
 				.concat(
 					options.computer?.tools.length ? [COMPUTER_INSTRUCTION] : [],
-					local?.present ? [noBrowser ? ONLY_COMPUTER_INSTRUCTION : LOCAL_COMPUTER_INSTRUCTION] : [],
+					local?.present ? [localComputerInstruction(has("computer_run_steps"), noBrowser)] : [],
 					options.hub ? [DEVICES_INSTRUCTION] : [],
 					small && !noBrowser ? [SMALL_INSTRUCTION] : [],
 					allowedTools ? [`This session's tools: ${[...allowedTools].sort().filter((t) => !t.startsWith("computer_") || t === COMPUTER_STATUS_TOOL || options.computer?.tools.some((c) => c.name === t)).join(", ")}.`] : [],
@@ -1476,10 +1476,14 @@ function registerLocalComputer(server: McpServer, local: LocalComputer, noBrowse
 		for (const tool of local.tools) {
 			if (registered.has(tool.name)) continue;
 			registered.add(tool.name);
-			// The helper's answer goes back as it is: text, a shot's image, and its structured errors.
-			server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape, annotations: { readOnlyHint: tool.readOnly, openWorldHint: false } }, (args: unknown) =>
-				local.call(tool.name, args),
-			);
+			// The helper's answer goes back as it is, with oversized text capped to protect context windows.
+			server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape, annotations: { readOnlyHint: tool.readOnly, openWorldHint: false } }, async (args: unknown) => {
+				const res = await local.call(tool.name, args);
+				return {
+					...res,
+					content: res.content.map((part) => (part.type === "text" ? { type: "text" as const, text: capOutput(part.text) } : part)),
+				};
+			});
 		}
 	};
 }

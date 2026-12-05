@@ -80,6 +80,12 @@ export const ONLY_COMPUTER_INSTRUCTION =
 /** For the local server's instructions: when to use computer tools and when browser tools. */
 export const LOCAL_COMPUTER_INSTRUCTION = `Use browser tools for web pages. ${ONLY_COMPUTER_INSTRUCTION}`;
 
+/** Local computer-use instruction adapted to whether computer_run_steps is exposed (small profile hides it). */
+export function localComputerInstruction(hasRunSteps: boolean, onlyComputer: boolean): string {
+	const base = hasRunSteps ? ONLY_COMPUTER_INSTRUCTION : ONLY_COMPUTER_INSTRUCTION.replace(", and do several actions in one computer_run_steps call", "");
+	return onlyComputer ? base : `Use browser tools for web pages. ${base}`;
+}
+
 /**
  * What a connector's helper gets from the service's environment besides HOME and PATH: the way to the person's desktop
  * on Linux (display, compositor, session and accessibility buses) and where the person's Local Studio settings live, so it
@@ -93,10 +99,15 @@ export const CONNECTOR_HELPER_ENV: readonly string[] = [
 	"SWAYSOCK",
 	"XDG_RUNTIME_DIR",
 	"XDG_CURRENT_DESKTOP",
+	"XDG_CONFIG_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_CACHE_HOME",
 	"DBUS_SESSION_BUS_ADDRESS",
 	"AT_SPI_BUS_ADDRESS",
 	"LOCAL_STUDIO_DATA_DIR",
 	"LOCAL_STUDIO_BROWSER_DIR",
+	"LOCAL_STUDIO_BROWSER_CACHE_DIR",
 ];
 
 /** The connector helper's whole environment, built from `from` (the service's). */
@@ -147,8 +158,9 @@ export function helperName(found: HelperFound): string {
  * messages that say it is missing. The install story is docs/hands-protocol.md's: Linux builds it from hands/linux.
  */
 export function handsHowTo(platform: string | undefined = process.platform): string {
-	if (platform === "linux") return `To get it, build ${HANDS_COMMAND} from hands/linux in the Local Studio source (cargo build --release) and put it in ~/.local/bin.`;
-	if (platform === "darwin") return `To get it, put a ${HANDS_COMMAND} build on PATH or in ~/.local/bin (docs/hands-protocol.md in the Local Studio source).`;
+	const dest = COMPILED ? dirname(selfExec()) : "~/.local/bin";
+	if (platform === "linux") return `To get it, build ${HANDS_COMMAND} from hands/linux in the Local Studio source (cargo build --release) and put it in ${dest}.`;
+	if (platform === "darwin") return `To get it, put a ${HANDS_COMMAND} build in ${dest} (docs/hands-protocol.md in the Local Studio source).`;
 	if (platform) return `${HANDS_COMMAND} has no build for this OS yet.`;
 	return `How to get it: docs/hands-protocol.md in the Local Studio source.`;
 }
@@ -222,6 +234,7 @@ export class ComputerClient {
 	/** A connector session's allowed tools, set by `load`; the local server's client has none and checks no steps. */
 	private connector?: Set<string>;
 	private waiting = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
+	private stderrTail = "";
 	tools: ComputerTool[] = [];
 
 	/** `connector` for a remote session (the app caps it), `local` for the stdio server, which runs as the user. */
@@ -240,7 +253,9 @@ export class ComputerClient {
 			this.child.unref();
 			for (const stream of [this.child.stdin, this.child.stdout, this.child.stderr]) (stream as unknown as { unref?: () => void }).unref?.();
 		}
-		this.child.stderr.resume();
+		this.child.stderr.on("data", (chunk: Buffer | string) => {
+			this.stderrTail = (this.stderrTail + chunk.toString()).slice(-512);
+		});
 		createInterface({ input: this.child.stdout, crlfDelay: Number.POSITIVE_INFINITY }).on("line", (line) => this.received(line));
 		const gone = (err: Error) => {
 			this.stopped = err;
@@ -251,7 +266,11 @@ export class ComputerClient {
 			this.waiting.clear();
 		};
 		this.child.on("error", gone);
-		this.child.on("exit", () => gone(new Error("The computer-use helper stopped.")));
+		this.child.on("exit", (code) => {
+			const detail = this.stderrTail.trim();
+			const msg = detail ? `The computer-use helper stopped (${code ?? "signal"}): ${detail}` : "The computer-use helper stopped.";
+			gone(new Error(msg));
+		});
 		// A write after it stopped is answered by the exit above.
 		this.child.stdin.on("error", () => {});
 	}
@@ -392,6 +411,7 @@ export class LocalComputer {
 	private loading?: Promise<void>;
 	private failedAt = 0;
 	private reason?: string;
+	private stderrTail = "";
 	tools: ComputerTool[] = [];
 	/** Called when tools arrive, so the server can register them (and tell the client its list changed). */
 	onTools?: () => void;
