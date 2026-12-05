@@ -9,9 +9,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-// Settings and its sections load when Settings opens (2026-11-25), which took 320 KB out.
-// The slide and OpenDocument viewers, Past chats, costs and the recorder's dialog load when used, which took out 141 KB more.
-const OPEN_BYTES_LIMIT = 1_590_000;
+// Settings, heavy viewers, and deduplicated TypeBox keep panel open under 1.5 MB.
+const OPEN_BYTES_LIMIT = 1_500_000;
 // Each of these is large and needed only by some chats. None may load with the panel.
 const ON_FIRST_USE = ["pdfjs-dist", "xlsx", "docx-preview", "jszip", "katex", "chart.js", "@lmstudio/sdk", "@mistralai", "@google/genai", "openai/", "@anthropic-ai/sdk", "library-skills", "highlight.js/lib/languages/1c", "ajv/", "src/tools/default-skills", "public-suffixes", "settings-sections", "preview/pptx", "preview/odf", "SessionCostDialog"];
 
@@ -43,6 +42,9 @@ test("the panel opens with less than the budget, and without the libraries that 
 			const found = inputs.filter((path) => path.includes(library) && !path.startsWith("src/lazy/"));
 			assert.deepEqual(found.slice(0, 3), [], `${library} loads with the panel`);
 		}
+		// TypeBox must be deduplicated into a single copy.
+		const typeboxDirs = new Set(inputs.filter((p) => p.includes("@sinclair/typebox")).map((p) => p.slice(0, p.indexOf("@sinclair/typebox"))));
+		assert.ok(typeboxDirs.size <= 1, `duplicate @sinclair/typebox copies in panel bundle: ${[...typeboxDirs].join(", ")}`);
 		// A service worker can't run import(), so its file must hold everything.
 		assert.ok(!/\bimport\(/.test(readFileSync(join(out, "background.js"), "utf8")), "background.js has a dynamic import");
 		// PDF.js finds its worker next to the file holding it, so chunks stay beside the pages.

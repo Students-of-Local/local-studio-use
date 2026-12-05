@@ -35,7 +35,7 @@ if (!["linux", "darwin", "windows"].includes(os)) {
 	console.error("compile: --os takes linux, darwin or windows");
 	process.exit(2);
 }
-run("bun", ["build", "--compile", "--bytecode", `--target=bun-${os}-${arch === "x64" ? "x64-baseline" : arch}`, join(work, "index.js"), "--outfile", out]);
+run("bun", ["build", "--compile", "--bytecode", "--minify", `--target=bun-${os}-${arch === "x64" ? "x64-baseline" : arch}`, join(work, "index.js"), "--outfile", out]);
 // The x86_64 build is the baseline one: it runs on every Intel Mac and under Rosetta (which has no AVX).
 chmodSync(out, 0o755);
 if (!arg("--work")) rmSync(work, { recursive: true, force: true });
