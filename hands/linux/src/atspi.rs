@@ -5,11 +5,14 @@
 //! Calls go out concurrently on one connection: a tree read costs a few round trips per level, not per element.
 
 use futures_util::future::join_all;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Duration;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::Connection;
 
 pub const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+pub const CACHE: &str = "org.a11y.atspi.Cache";
 pub const ACTION: &str = "org.a11y.atspi.Action";
 pub const COMPONENT: &str = "org.a11y.atspi.Component";
 pub const TEXT: &str = "org.a11y.atspi.Text";
@@ -19,6 +22,8 @@ pub const SELECTION: &str = "org.a11y.atspi.Selection";
 pub const TABLE: &str = "org.a11y.atspi.Table";
 pub const TABLE_CELL: &str = "org.a11y.atspi.TableCell";
 const NULL_PATH: &str = "/org/a11y/atspi/null";
+/// Max concurrent per-node D-Bus fetches in fallback tree walks so large windows don't starve single-threaded toolkits.
+const WALK_CONCURRENCY: usize = 64;
 
 /// AtspiStateType bits.
 pub mod state {
@@ -34,6 +39,7 @@ pub mod state {
     pub const SENSITIVE: u32 = 24;
     pub const SHOWING: u32 = 25;
     pub const VISIBLE: u32 = 30;
+    pub const MANAGES_DESCENDANTS: u32 = 31;
     pub const INDETERMINATE: u32 = 32;
     pub const READ_ONLY: u32 = 43;
 
@@ -82,6 +88,8 @@ pub struct Atspi {
     conn: Connection,
     /// The accessibility bus's address, handed to apps an agent starts on a bus of their own.
     pub address: String,
+    /// Cached `Application.ToolkitName` per D-Bus bus name so `insert_text` avoids a round trip per keystroke.
+    toolkits: RefCell<HashMap<String, String>>,
 }
 
 fn runtime_dir() -> String {
@@ -125,7 +133,11 @@ impl Atspi {
             .build()
             .await
             .map_err(|e| format!("can't reach the accessibility bus ({e})"))?;
-        Ok(Atspi { conn, address })
+        Ok(Atspi {
+            conn,
+            address,
+            toolkits: RefCell::new(HashMap::new()),
+        })
     }
 
     async fn call<B, R>(&self, o: &Obj, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -149,6 +161,11 @@ impl Atspi {
 
     async fn prop(&self, o: &Obj, iface: &str, name: &str) -> Result<OwnedValue, String> {
         self.call(o, "org.freedesktop.DBus.Properties", "Get", &(iface, name))
+            .await
+    }
+
+    async fn props_all(&self, o: &Obj, iface: &str) -> Result<HashMap<String, OwnedValue>, String> {
+        self.call(o, "org.freedesktop.DBus.Properties", "GetAll", &(iface,))
             .await
     }
 
@@ -256,42 +273,71 @@ impl Atspi {
         })
     }
 
-    /// Everything a row needs, in one concurrent round.
+    /// Everything a row needs, in at most two concurrent rounds. Uses `Properties.GetAll` to fetch
+    /// `Name`, `Description`, and `ChildCount` together and skips `GetChildren` on leaf or hidden nodes.
     pub async fn info(&self, o: &Obj, children: bool) -> Result<Info, String> {
-        let role = self.role(o);
-        let name = self.name(o);
-        let desc = async {
-            self.prop(o, ACCESSIBLE, "Description")
-                .await
-                .ok()
-                .and_then(|v| String::try_from(v).ok())
-                .unwrap_or_default()
-        };
-        let states = self.states(o);
-        let ifaces = self.ifaces(o);
-        let kids = async {
-            if children {
-                self.children(o).await
-            } else {
-                vec![]
+        self.info_inner(o, children, false).await
+    }
+
+    async fn info_inner(&self, o: &Obj, children: bool, is_root: bool) -> Result<Info, String> {
+        let role_f = self.role(o);
+        let all_f = self.props_all(o, ACCESSIBLE);
+        let states_f = self.states(o);
+        let ifaces_f = self.ifaces(o);
+        let (role, all_props, states, ifaces) =
+            futures_util::join!(role_f, all_f, states_f, ifaces_f);
+        let role = role?;
+        let (name, description, child_count) = match all_props {
+            Ok(mut m) => {
+                let name = m
+                    .remove("Name")
+                    .and_then(|v| String::try_from(v).ok())
+                    .unwrap_or_default();
+                let desc = m
+                    .remove("Description")
+                    .and_then(|v| String::try_from(v).ok())
+                    .unwrap_or_default();
+                let cc = m
+                    .remove("ChildCount")
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(-1);
+                (name, desc, cc)
+            }
+            Err(_) => {
+                let (name, desc) = futures_util::join!(self.name(o), async {
+                    self.prop(o, ACCESSIBLE, "Description")
+                        .await
+                        .ok()
+                        .and_then(|v| String::try_from(v).ok())
+                        .unwrap_or_default()
+                });
+                (name, desc, -1)
             }
         };
-        let (role, name, description, states, ifaces, kids) =
-            futures_util::join!(role, name, desc, states, ifaces, kids);
-        let role = role?;
         let mut info = Info {
             role,
             name,
             description,
             states,
             ifaces,
-            children: kids,
+            children: vec![],
             value: None,
             table_size: None,
             cell_pos: None,
         };
+        // Skip GetChildren on leaf nodes (ChildCount == 0) and hidden subtrees.
+        let want_kids = children
+            && child_count != 0
+            && (is_root || info.has(state::SHOWING) || info.role == "menu bar");
         let want_table = info.iface(TABLE);
         let want_cell = info.iface(TABLE_CELL);
+        let kids_f = async {
+            if want_kids {
+                self.children(o).await
+            } else {
+                vec![]
+            }
+        };
         let val_f = self.value_of(o, &info);
         let table_f = async {
             if want_table {
@@ -307,7 +353,9 @@ impl Atspi {
                 None
             }
         };
-        let (value, table_size, cell_pos) = futures_util::join!(val_f, table_f, cell_f);
+        let (kids, value, table_size, cell_pos) =
+            futures_util::join!(kids_f, val_f, table_f, cell_f);
+        info.children = kids;
         info.value = value;
         info.table_size = table_size;
         info.cell_pos = cell_pos;
@@ -391,16 +439,23 @@ impl Atspi {
     }
 
     pub async fn insert_text(&self, o: &Obj, at: i32, text: &str) -> Result<bool, String> {
-        let root = Obj {
-            bus: o.bus.clone(),
-            path: "/org/a11y/atspi/accessible/root".into(),
+        let cached = self.toolkits.borrow().get(&o.bus).cloned();
+        let toolkit = if let Some(tk) = cached {
+            tk
+        } else {
+            let root = Obj {
+                bus: o.bus.clone(),
+                path: "/org/a11y/atspi/accessible/root".into(),
+            };
+            let tk = self
+                .prop(&root, "org.a11y.atspi.Application", "ToolkitName")
+                .await
+                .ok()
+                .and_then(|v| String::try_from(v).ok())
+                .unwrap_or_default();
+            self.toolkits.borrow_mut().insert(o.bus.clone(), tk.clone());
+            tk
         };
-        let toolkit = self
-            .prop(&root, "org.a11y.atspi.Application", "ToolkitName")
-            .await
-            .ok()
-            .and_then(|v| String::try_from(v).ok())
-            .unwrap_or_default();
         self.call::<_, bool>(
             o,
             EDITABLE,
@@ -466,15 +521,12 @@ impl Atspi {
                     .ok()
                     .and_then(|v| i32::try_from(v).ok())
                     .unwrap_or(0);
-                let mut out = vec![];
-                for i in 0..n {
-                    out.push(
-                        self.call::<_, String>(o, ACTION, "GetName", &(i,))
-                            .await
-                            .unwrap_or_default(),
-                    );
-                }
-                out
+                let futs = (0..n).map(|i| async move {
+                    self.call::<_, String>(o, ACTION, "GetName", &(i,))
+                        .await
+                        .unwrap_or_default()
+                });
+                join_all(futs).await
             }
         }
     }
@@ -513,25 +565,16 @@ impl Atspi {
     }
 
     pub async fn value_range(&self, o: &Obj) -> (f64, f64, f64) {
-        let min = self
-            .prop(o, VALUE, "MinimumValue")
-            .await
-            .ok()
-            .and_then(|v| f64::try_from(v).ok())
-            .unwrap_or(0.0);
-        let max = self
-            .prop(o, VALUE, "MaximumValue")
-            .await
-            .ok()
-            .and_then(|v| f64::try_from(v).ok())
-            .unwrap_or(0.0);
-        let inc = self
-            .prop(o, VALUE, "MinimumIncrement")
-            .await
-            .ok()
-            .and_then(|v| f64::try_from(v).ok())
-            .unwrap_or(0.0);
-        (min, max, inc)
+        let (min, max, inc) = futures_util::join!(
+            self.prop(o, VALUE, "MinimumValue"),
+            self.prop(o, VALUE, "MaximumValue"),
+            self.prop(o, VALUE, "MinimumIncrement"),
+        );
+        (
+            min.ok().and_then(|v| f64::try_from(v).ok()).unwrap_or(0.0),
+            max.ok().and_then(|v| f64::try_from(v).ok()).unwrap_or(0.0),
+            inc.ok().and_then(|v| f64::try_from(v).ok()).unwrap_or(0.0),
+        )
     }
 
     pub async fn set_current_value(&self, o: &Obj, v: f64) -> Result<(), String> {
@@ -602,10 +645,163 @@ impl Atspi {
         per_app.into_iter().flatten().collect()
     }
 
-    /// The tree under `root`, read level by level with every call of a level in flight at once.
-    pub async fn walk(&self, root: &Obj, max_depth: usize, cap: usize) -> Tree {
+    /// Bulk AT-SPI2 cache read (`org.a11y.atspi.Cache.GetItems`): fetches an app's full structural tree in one D-Bus
+    /// round trip, then fills only dynamic `value`, `table_size`, and `cell_pos` fields for visible nodes that need them.
+    /// Returns `None` when the app doesn't expose the cache interface or doesn't include `root`.
+    async fn walk_cached(&self, root: &Obj, max_depth: usize, cap: usize) -> Option<Tree> {
+        type RawObj = (String, OwnedObjectPath);
+        type CacheItem = (
+            RawObj,
+            RawObj,
+            RawObj,
+            Vec<RawObj>,
+            Vec<String>,
+            String,
+            u32,
+            String,
+            Vec<u32>,
+        );
+        let cache_obj = Obj {
+            bus: root.bus.clone(),
+            path: "/org/a11y/atspi/cache".into(),
+        };
+        let items: Vec<CacheItem> = self.call(&cache_obj, CACHE, "GetItems", &()).await.ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let mut by_obj: HashMap<Obj, Info> = HashMap::with_capacity(items.len());
+        for (obj_raw, _app, _parent, kids_raw, ifaces, name, role_id, description, states_raw) in
+            items
+        {
+            let obj = Obj {
+                bus: obj_raw.0,
+                path: obj_raw.1.as_str().to_string(),
+            };
+            let states = states_raw.first().copied().unwrap_or(0) as u64
+                | ((states_raw.get(1).copied().unwrap_or(0) as u64) << 32);
+            let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+            by_obj.insert(
+                obj,
+                Info {
+                    role,
+                    name,
+                    description,
+                    states,
+                    ifaces,
+                    children: Self::objs(kids_raw),
+                    value: None,
+                    table_size: None,
+                    cell_pos: None,
+                },
+            );
+        }
+        let root_info = by_obj.remove(root)?;
         let mut tree = Tree { nodes: vec![] };
-        let Ok(info) = self.info(root, true).await else {
+        tree.nodes.push(Node {
+            obj: root.clone(),
+            info: root_info,
+            kids: vec![],
+        });
+        let mut level = vec![0usize];
+        let mut depth = 0;
+        while !level.is_empty() && depth < max_depth && tree.nodes.len() < cap {
+            let mut new_level = vec![];
+            for &i in &level {
+                let showing = i == 0
+                    || tree.nodes[i].info.has(state::SHOWING)
+                    || tree.nodes[i].info.role == "menu bar";
+                if !showing {
+                    continue;
+                }
+                // Virtualized trees/tables with MANAGES_DESCENDANTS may omit children from the static cache.
+                if tree.nodes[i].info.has(state::MANAGES_DESCENDANTS)
+                    && tree.nodes[i].info.children.is_empty()
+                {
+                    return None;
+                }
+                let kids = tree.nodes[i].info.children.clone();
+                for c in kids {
+                    if tree.nodes.len() >= cap {
+                        break;
+                    }
+                    let Some(info) = by_obj.remove(&c) else {
+                        // Missing child from cache: fall back to live walk so subtrees aren't silently lost.
+                        return None;
+                    };
+                    let idx = tree.nodes.len();
+                    tree.nodes.push(Node {
+                        obj: c,
+                        info,
+                        kids: vec![],
+                    });
+                    tree.nodes[i].kids.push(idx);
+                    new_level.push(idx);
+                }
+            }
+            level = new_level;
+            depth += 1;
+        }
+        // Populate only the dynamic fields (value, table_size, cell_pos) on nodes whose interfaces need them.
+        let need_extra: Vec<usize> = (0..tree.nodes.len())
+            .filter(|&i| {
+                let info = &tree.nodes[i].info;
+                info.iface(TABLE)
+                    || info.iface(TABLE_CELL)
+                    || info.iface(EDITABLE)
+                    || (info.iface(VALUE) && !info.iface(TEXT))
+                    || (info.role == "combo box" && info.iface(SELECTION))
+                    || (info.iface(TEXT)
+                        && matches!(
+                            info.role.as_str(),
+                            "text"
+                                | "entry"
+                                | "password text"
+                                | "spin button"
+                                | "paragraph"
+                                | "terminal"
+                        ))
+            })
+            .collect();
+        for chunk in need_extra.chunks(WALK_CONCURRENCY) {
+            let futs = chunk.iter().map(|&idx| {
+                let o = tree.nodes[idx].obj.clone();
+                let info = tree.nodes[idx].info.clone();
+                async move {
+                    let val_f = self.value_of(&o, &info);
+                    let table_f = async {
+                        if info.iface(TABLE) {
+                            self.table_size(&o).await
+                        } else {
+                            None
+                        }
+                    };
+                    let cell_f = async {
+                        if info.iface(TABLE_CELL) {
+                            self.cell_position(&o).await
+                        } else {
+                            None
+                        }
+                    };
+                    (idx, futures_util::join!(val_f, table_f, cell_f))
+                }
+            });
+            for (idx, (val, ts, cp)) in join_all(futs).await {
+                tree.nodes[idx].info.value = val;
+                tree.nodes[idx].info.table_size = ts;
+                tree.nodes[idx].info.cell_pos = cp;
+            }
+        }
+        Some(tree)
+    }
+
+    /// The tree under `root`: uses bulk `org.a11y.atspi.Cache.GetItems` when the app exposes it,
+    /// falling back to bounded-concurrency level-by-level `Properties.GetAll` traversal.
+    pub async fn walk(&self, root: &Obj, max_depth: usize, cap: usize) -> Tree {
+        if let Some(tree) = self.walk_cached(root, max_depth, cap).await {
+            return tree;
+        }
+        let mut tree = Tree { nodes: vec![] };
+        let Ok(info) = self.info_inner(root, true, true).await else {
             return tree;
         };
         tree.nodes.push(Node {
@@ -630,7 +826,12 @@ impl Atspi {
                 }
             }
             next.truncate(cap.saturating_sub(tree.nodes.len()));
-            let infos = join_all(next.iter().map(|(_, o)| self.info(o, true))).await;
+            let mut infos = Vec::with_capacity(next.len());
+            for chunk in next.chunks(WALK_CONCURRENCY) {
+                infos.extend(
+                    join_all(chunk.iter().map(|(_, o)| self.info_inner(o, true, false))).await,
+                );
+            }
             let mut new_level = vec![];
             for ((parent, obj), info) in next.into_iter().zip(infos) {
                 let Ok(info) = info else { continue };
@@ -699,6 +900,33 @@ pub struct Tree {
     pub nodes: Vec<Node>,
 }
 
+/// Standard AT-SPI2 `AtspiRole` numeric ID -> canonical role name string (from `atspi-constants.h`).
+#[rustfmt::skip]
+pub fn role_name_from_id(id: u32) -> Option<&'static str> {
+    const ROLES: &[&str] = &[
+        "invalid", "accelerator label", "alert", "animation", "arrow", "calendar", "canvas", "check box",
+        "check menu item", "color chooser", "column header", "combo box", "date editor", "desktop icon",
+        "desktop frame", "dial", "dialog", "directory pane", "drawing area", "file chooser", "filler",
+        "focus traversable", "font chooser", "frame", "glass pane", "html container", "icon", "image",
+        "internal frame", "label", "layered pane", "list", "list item", "menu", "menu bar", "menu item",
+        "option pane", "page tab", "page tab list", "panel", "password text", "popup menu", "progress bar",
+        "push button", "radio button", "radio menu item", "root pane", "row header", "scroll bar",
+        "scroll pane", "separator", "slider", "spin button", "split pane", "status bar", "table",
+        "table cell", "table column header", "table row header", "tearoff menu item", "terminal", "text",
+        "toggle button", "tool bar", "tool tip", "tree", "tree table", "unknown", "viewport", "window",
+        "extended", "header", "footer", "paragraph", "ruler", "application", "autocomplete", "editbar",
+        "embedded", "entry", "chart", "caption", "document frame", "heading", "page", "section",
+        "redundant object", "form", "link", "input method window", "table row", "tree item",
+        "document spreadsheet", "document presentation", "document text", "document web", "document email",
+        "comment", "list box", "grouping", "image map", "notification", "info bar", "level bar", "title bar",
+        "block quote", "audio", "video", "definition", "article", "landmark", "log", "marquee", "math",
+        "rating", "timer", "static", "math fraction", "math root", "subscript", "superscript",
+        "description list", "description term", "description value", "footnote", "content deletion",
+        "content insertion", "mark", "suggestion", "push button menu", "switch",
+    ];
+    ROLES.get(id as usize).copied()
+}
+
 /// 0.18518517911434174 prints as 0.19; whole numbers print without a point.
 pub fn format_number(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -736,5 +964,19 @@ mod tests {
         assert_eq!(insert_length("", text), 14);
         assert_eq!(insert_length("Qt", text), 9);
         assert_eq!(insert_length("qt6", "plain"), 5);
+    }
+
+    #[test]
+    fn role_ids_map_to_canonical_atspi_names() {
+        assert_eq!(role_name_from_id(0), Some("invalid"));
+        assert_eq!(role_name_from_id(7), Some("check box"));
+        assert_eq!(role_name_from_id(23), Some("frame"));
+        assert_eq!(role_name_from_id(43), Some("push button"));
+        assert_eq!(role_name_from_id(55), Some("table"));
+        assert_eq!(role_name_from_id(56), Some("table cell"));
+        assert_eq!(role_name_from_id(61), Some("text"));
+        assert_eq!(role_name_from_id(79), Some("entry"));
+        assert_eq!(role_name_from_id(130), Some("switch"));
+        assert_eq!(role_name_from_id(131), None);
     }
 }

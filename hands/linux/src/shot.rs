@@ -207,13 +207,26 @@ pub fn decode(bytes: &[u8]) -> Result<Image, String> {
 }
 
 pub fn encode(img: &Image) -> Result<Vec<u8>, String> {
+    let opaque = img.rgba.chunks_exact(4).all(|p| p[3] == 255);
     let mut out = vec![];
     {
         let mut enc = png::Encoder::new(&mut out, img.w, img.h);
-        enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-        wr.write_image_data(&img.rgba).map_err(|e| e.to_string())?;
+        enc.set_compression(png::Compression::Fast);
+        enc.set_filter(png::FilterType::Sub);
+        if opaque {
+            enc.set_color(png::ColorType::Rgb);
+            let mut rgb = Vec::with_capacity((img.w * img.h * 3) as usize);
+            for p in img.rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&p[..3]);
+            }
+            let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+            wr.write_image_data(&rgb).map_err(|e| e.to_string())?;
+        } else {
+            enc.set_color(png::ColorType::Rgba);
+            let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+            wr.write_image_data(&img.rgba).map_err(|e| e.to_string())?;
+        }
     }
     Ok(out)
 }
@@ -321,5 +334,29 @@ mod tests {
         assert_eq!((back.w, back.h), (1280, 50));
         let c = crop(&img, 10, 10, 20, 5);
         assert_eq!((c.w, c.h, c.rgba.len()), (20, 5, 400));
+    }
+
+    #[test]
+    fn encode_uses_rgb_for_opaque_and_preserves_alpha_for_translucent() {
+        let opaque = Image {
+            w: 4,
+            h: 2,
+            rgba: [10, 20, 30, 255].repeat(8),
+        };
+        let bytes = encode(&opaque).unwrap();
+        let info = png::Decoder::new(std::io::Cursor::new(&bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(info.info().color_type, png::ColorType::Rgb);
+        assert_eq!(decode(&bytes).unwrap().rgba, opaque.rgba);
+
+        let mut translucent = opaque;
+        translucent.rgba[3] = 128;
+        let bytes = encode(&translucent).unwrap();
+        let info = png::Decoder::new(std::io::Cursor::new(&bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!(info.info().color_type, png::ColorType::Rgba);
+        assert_eq!(decode(&bytes).unwrap().rgba, translucent.rgba);
     }
 }
