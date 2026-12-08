@@ -129,9 +129,10 @@ extension HandsRouter {
             let others = BackgroundAX.windows(pid: w.pid)
             let panels = others.mapped.contains { $0.id != w.id && !$0.minimized } ? MenuAX.panelWindows(w.pid) : []
             let count = MenuPath.otherWindows(others.mapped.map { ($0.id, $0.minimized) }, unmapped: others.unmapped, window: w.id, panels: panels)
+            let frontMatch = (NSWorkspace.shared.frontmostApplication?.processIdentifier).map { $0 == w.pid } ?? true
             return MenuPath.refusal(app: w.app, window: w.id, agentOwned: owned.contains(w.pid), sessionOwns: mine, otherWindows: count,
                                     focusedWindow: BackgroundAX.focus(pid: w.pid).window, panels: panels,
-                                    front: front && NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid)
+                                    front: front && frontMatch)
         }
     }
 
@@ -253,13 +254,28 @@ enum MenuAX {
         let code = AXUIElementCopyAttributeValue(e, attribute as CFString, &out)
         return MenuPath.read(code: code.rawValue, value: code == .success ? out.flatMap(cast) : nil)
     }
-    /// A window's tree for the panel check, through the same short-timeout reads.
+    /// A window's tree for the panel check, batched into 1 IPC per node with short timeout.
     static func node(_ e: AXUIElement) -> AXNodeInfo {
-        AXTreeRead.node(e, depth: 5, string: { copy($0, $1) as? String }, children: { el in
-            var out: CFTypeRef?
-            AXUIElementSetMessagingTimeout(el, timeout)
-            let ok = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &out)
-            return ((out as? [AXUIElement]) ?? [], ok == .success || ok == .noValue)
+        AXTreeRead.nodeBatched(e, depth: 5, roleSubrole: HandsAXTree.roleAndSubrole, readNode: { el, needChildren in
+            let attrs = needChildren
+                ? [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXChildrenAttribute]
+                : [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute]
+            let batch = AXBatch.read(el, attributes: attrs, timeout: timeout)
+            let role = batch.string(kAXRoleAttribute)
+            let kids: [AXUIElement]
+            let readable: Bool
+            if needChildren {
+                let entry = batch.entry(kAXChildrenAttribute)
+                kids = (entry.value as? [AXUIElement]) ?? []
+                readable = entry.code == .success || entry.code == .noValue
+            } else {
+                kids = []
+                readable = true
+            }
+            return AXTreeRead.BatchedNode(role: role, subrole: batch.string(kAXSubroleAttribute),
+                                          identifier: batch.string(kAXIdentifierAttribute), title: batch.string(kAXTitleAttribute),
+                                          value: role == (kAXStaticTextRole as String) ? (copy(el, kAXValueAttribute) as? String) : nil,
+                                          children: kids, childrenReadable: readable)
         })
     }
     /// A new window's process: its bundle id and parent pid, for tying it to the press.
@@ -322,16 +338,33 @@ enum MenuAX {
         }
         return out
     }
+    /// Batched menu item read: 1 IPC call for children, identifier, cmdChar, modifiers, and title instead of 5.
     static func item(_ e: AXUIElement) -> MenuPath.MenuItem? {
-        let kids = read(e, kAXChildrenAttribute) { ($0 as? [AXUIElement])?.count }
+        let batch = AXBatch.read(e, attributes: [
+            kAXChildrenAttribute, kAXIdentifierAttribute, kAXMenuItemCmdCharAttribute,
+            kAXMenuItemCmdModifiersAttribute, kAXTitleAttribute,
+        ], timeout: timeout)
+        return decodeItem(from: batch)
+    }
+
+    static func decodeItem(from batch: AXBatch.Result) -> MenuPath.MenuItem? {
+        func readFromBatch<T: Sendable>(_ attribute: String, _ cast: (CFTypeRef) -> T?) -> MenuPath.Read<T> {
+            let entry = batch.entry(attribute)
+            return MenuPath.read(code: entry.code.rawValue, value: entry.code == .success ? entry.value.flatMap(cast) : nil)
+        }
+        let kids = readFromBatch(kAXChildrenAttribute) { ($0 as? [AXUIElement])?.count }
         let submenu: Bool? = switch kids { case .value(let n): n > 0; case .absent: false; case .failed: nil }
-        return MenuPath.item(identifier: read(e, kAXIdentifierAttribute) { $0 as? String }, cmdChar: read(e, kAXMenuItemCmdCharAttribute) { $0 as? String },
-                             modifiers: read(e, kAXMenuItemCmdModifiersAttribute) { ($0 as? NSNumber)?.intValue }, title: read(e, kAXTitleAttribute) { $0 as? String },
-                             submenu: submenu)
+        return MenuPath.item(
+            identifier: readFromBatch(kAXIdentifierAttribute) { $0 as? String },
+            cmdChar: readFromBatch(kAXMenuItemCmdCharAttribute) { $0 as? String },
+            modifiers: readFromBatch(kAXMenuItemCmdModifiersAttribute) { ($0 as? NSNumber)?.intValue },
+            title: readFromBatch(kAXTitleAttribute) { $0 as? String },
+            submenu: submenu
+        )
     }
     /// Every window the window server lists, with whether a person could see it now. Workspaces are filled in by the caller.
     static func listed() -> [MenuPath.Listed] {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = BackgroundAX.allServerWindows()
         var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetActiveDisplayList(16, &ids, &count)
         let displays = ids.prefix(Int(count)).map(CGDisplayBounds)
@@ -346,8 +379,8 @@ enum MenuAX {
     }
     static func ids() -> Set<UInt32> { Set(listed().map(\.id)) }
     /// The app's windows as the window server lists them, on screen or not, with level and title.
-    static func serverWindows(pid: Int32) -> [HiddenPanel.ServerWindow] {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+    static func serverWindows(pid: Int32, fresh: Bool = false) -> [HiddenPanel.ServerWindow] {
+        let info = BackgroundAX.allServerWindows(fresh: fresh)
         return info.compactMap { w in
             guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
             return .init(id: id, layer: (w[kCGWindowLayer as String] as? Int) ?? 0, onScreen: (w[kCGWindowIsOnscreen as String] as? Bool) ?? false,

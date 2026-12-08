@@ -929,10 +929,14 @@ final class HandsRouter {
             }
         }
         var looked = false
+        var openPoll = AdaptivePoll(initial: 0.03, max: 0.15)
         while start != .overlap, window == nil, !looked || Date() < deadline() {
             looked = true
             window = lookOnce()
-            if window == nil { Thread.sleep(forTimeInterval: 0.15) }
+            if window == nil {
+                let delay = openPoll.nextDelay(remaining: deadline().timeIntervalSinceNow)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            }
         }
         // The launch's own process, when it started one: the only one a miss below may quit.
         let launched = runningPid == nil ? AgentLaunches.shared.pid(token) : nil
@@ -988,7 +992,15 @@ final class HandsRouter {
             }
         }
         var data: [String: JSONValue] = (reply.info ?? [:]).mapValues(JSONValue.string)
-        let (frontAfter, returnsAfter) = onMain { (NSWorkspace.shared.frontmostApplication?.processIdentifier, AgentLaunchFocus.shared.returns) }
+        // If the newly launched app still holds foreground focus right after open, restore the user's previous app now.
+        let openedPid = launched ?? window?.pid
+        let (frontAfter, returnsAfter) = onMain { () -> (pid_t?, Int) in
+            let frontNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let openedPid, let back = RunningOpen.giveBack(front: frontNow, opened: openedPid, before: frontBefore) {
+                _ = AgentLaunchFocus.shared.giveBack(to: back)
+            }
+            return (NSWorkspace.shared.frontmostApplication?.processIdentifier, AgentLaunchFocus.shared.returns)
+        }
         data["focus"] = .object(["changed": .bool(frontAfter != frontBefore), "returned": .bool(returnsAfter > returnsBefore)])
         if frontAfter != frontBefore { data["focus_note"] = "the app in front changed while it opened; Local Studio did not switch workspaces, and gives the keyboard back when an agent's launch takes it" }
         if let window {
@@ -1025,8 +1037,10 @@ final class HandsRouter {
         onMain { host.rescan() }
         var window: HandsWindow?
         let until = Date().addingTimeInterval(1)
+        var missPoll = AdaptivePoll(initial: 0.03, max: 0.12)
         repeat {
-            Thread.sleep(forTimeInterval: 0.15)
+            let delay = missPoll.nextDelay(remaining: until.timeIntervalSinceNow)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             window = look()
         } while window == nil && Date() < until
         if let window { return (window, nil) }
@@ -1061,7 +1075,7 @@ final class HandsRouter {
     /// The ordinary windows of `pid` the window server lists that a person could see (layer 0, not clear, over 50 x 50:
     /// `OpenMiss.visible`), drawn or not: a hidden app's and parked ones included. For the miss check's trace line.
     static func listedWindows(of pid: pid_t) -> Set<UInt32> {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = BackgroundAX.allServerWindows()
         return Set(info.compactMap { w -> UInt32? in
             guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, (w[kCGWindowLayer as String] as? Int) == 0,
                   let b = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
@@ -1072,7 +1086,7 @@ final class HandsRouter {
 
     /// Whether the window server still lists window `id` at all (parked and hidden ones included): `close`'s read-back.
     static func serverLists(_ id: UInt32) -> Bool {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = BackgroundAX.allServerWindows(fresh: true)
         return info.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }
     }
 
@@ -1081,7 +1095,11 @@ final class HandsRouter {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         app.terminate()
         let end = Date().addingTimeInterval(2)
-        while !app.isTerminated, Date() < end { Thread.sleep(forTimeInterval: 0.1) }
+        var poll = AdaptivePoll(initial: 0.02, max: 0.1)
+        while !app.isTerminated, Date() < end {
+            let delay = poll.nextDelay(remaining: end.timeIntervalSinceNow)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        }
         if !app.isTerminated { app.forceTerminate() }
     }
 

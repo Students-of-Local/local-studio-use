@@ -82,7 +82,7 @@ final class HandsEngine {
     private var inlineUntil: [Int32: Date] = [:]
     private func inlineCancelled(_ pid: Int32) -> () -> Bool {
         initLock.lock(); let until = inlineUntil[pid]; initLock.unlock()
-        return { until.map { Date() >= $0 } ?? false }
+        return { until.map { Date().timeIntervalSinceReferenceDate >= $0.timeIntervalSinceReferenceDate } ?? false }
     }
 
     private static let queueKey = DispatchSpecificKey<Int32>()
@@ -339,7 +339,9 @@ final class HandsEngine {
             }
             // The engine would wait up to 5 s inside one call for the target to become actionable, with no way to
             // look at the scope meanwhile. It is told not to (0 = single shot); the wait is here, and the scope is
-            // checked again before every attempt.
+            // checked again before every attempt, using adaptive backoff (25 ms -> 100 ms) so responsive apps settle fast.
+            var retryPoll = AdaptivePoll(initial: 0.025, max: 0.1)
+            let giveUp = Date().addingTimeInterval(Self.actionableWait)
             let result: Result<JSONValue, HandsError> = EngineRetry.run(
                 attempt: {
                     out = nil
@@ -350,8 +352,11 @@ final class HandsEngine {
                     }
                 },
                 stop: check, cancelled: cancelled,
-                giveUp: Date().addingTimeInterval(Self.actionableWait),
-                pause: { Thread.sleep(forTimeInterval: 0.1) })
+                giveUp: giveUp,
+                pause: {
+                    let delay = retryPoll.nextDelay(remaining: giveUp.timeIntervalSinceNow)
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                })
             switch result {
             case .success(let d): return EngineVerdict.posted(d).map { .failed($0) } ?? .ok(d)
             case .failure(let e): return .failed(e)

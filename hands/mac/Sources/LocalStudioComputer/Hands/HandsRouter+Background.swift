@@ -183,9 +183,9 @@ extension HandsRouter {
             BackgroundAX.windows(pid: w.pid).mapped.first { $0.id == w.id }.map { BackgroundAX.windowReading($0.element) }
         }
         var curRef = refReading(), curFocus = focusReading(), curWindow = windowReading()
-        // Reading the tree takes about 100 ms by itself, so this spans what it needs to.
+        // Reading the tree takes about 100 ms by itself, so a short 25 ms separation is enough to spot self-changing noise.
         let tree1 = inlineTree(w)
-        Thread.sleep(forTimeInterval: 0.05)
+        Thread.sleep(forTimeInterval: 0.025)
         let tree2 = inlineTree(w)
         var noise: Set<String> = (tree1 != nil && tree2 != nil) ? ContentChange.noise(base1: tree1!, base2: tree2!) : []
         var base = tree1
@@ -252,9 +252,11 @@ extension HandsRouter {
                 posted += report.posted.count; released += report.released; lastPostAt = Date()
                 if let stopped = report.stopped { return BackgroundRefusal.stopped(frontFailure() ?? stopped, landed: done, of: stepCount) }
                 let deadline = Date().addingTimeInterval(1.2)
+                var proofPoll = AdaptivePoll(initial: 0.015, max: 0.05)
                 var after: (ref: ElementReading?, focus: ElementReading?, window: WindowReading?, tree: JSONValue?) = (nil, nil, nil, nil)
                 repeat {
-                    Thread.sleep(forTimeInterval: 0.05)
+                    let delay = proofPoll.nextDelay(remaining: deadline.timeIntervalSinceNow)
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                     if spanFront() != .same { break }
                     let t = treeAfter()
                     after = (refReading(), focusReading(), windowReading(), t.tree)
@@ -293,8 +295,8 @@ extension HandsRouter {
             aimed += hover.screenPoints
             posted += hover.report.posted.count
             if let stopped = hover.report.stopped { return .failed(frontFailure() ?? stopped) }
-            // A hover's tint can animate, and pixels compare what's there. With no pixels in the proof it doesn't matter.
-            Thread.sleep(forTimeInterval: verifier.hasPixels ? 0.2 : 0.05)
+            // A hover's tint can animate, and pixels compare what's there. With no pixels in the proof a brief settle suffices.
+            Thread.sleep(forTimeInterval: verifier.hasPixels ? 0.12 : 0.025)
             // The baseline is the window once it holds still after the hover, so a change pending before the press is noise.
             if let t = base {
                 let settled = ContentChange.settle(first: inlineTree(w) ?? t, reads: 5) { inlineTree(w) }
@@ -314,8 +316,10 @@ extension HandsRouter {
             if let stopped = press.report.stopped { return .failed(frontFailure() ?? stopped) }
             let minStroke = shotBefore.map { PointerPath.strokeMinimum(path: path, scale: $0.scale) } ?? DeliveryProof.minStrokePixels
             let deadline = Date().addingTimeInterval(1.2)
+            var proofPoll = AdaptivePoll(initial: 0.015, max: 0.05)
             repeat {
-                Thread.sleep(forTimeInterval: 0.05)
+                let delay = proofPoll.nextDelay(remaining: deadline.timeIntervalSinceNow)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
                 if spanFront() != .same { break }
                 let refAfter = refReading(), focusAfter = focusReading()
                 let t = treeAfter()
@@ -401,15 +405,16 @@ extension HandsRouter {
         let titleBar = me.map { BackgroundAX.titleBarHeight($0.element, windowTop: server.frame.minY) } ?? 0
         // Windows that cannot be mapped count against the keys: one of them could take the key.
         let siblings = axWindows.mapped.filter { $0.id != w.id && !$0.minimized }.count + axWindows.unmapped
+        let front = frontPid()
         let facts = BackgroundFacts(
             kind: kind, app: w.app, pid: w.pid, window: w.id, scope: scope, pidIsAgentOwned: owned.contains(w.pid),
             windowOwnerPid: server.pid, axWindowResolved: me != nil, siblingWindows: siblings,
             condition: condition, hasSheetOrPanel: seen.panel || !seen.readable, focusedWindow: focus.window, focusedElementWindow: focus.elementWindow,
-            targetIsFront: frontPid() == w.pid, transports: BackgroundPoster.support,
+            targetIsFront: front.map { $0 == w.pid } ?? true, transports: BackgroundPoster.support,
             block: BackgroundBreaker.shared.block(bundle: w.bundle, pid: w.pid, kind: kind), verifier: verifier,
             pointInsideWindow: path.allSatisfy { PointerPath.inside($0, size: size) },
             pointInTitleBar: path.contains { $0.y < titleBar }, focusedElementUnplaced: focus.unplaced,
-            onAgentWorkspace: agent != nil && live.workspace == agent)
+            onAgentWorkspace: agent != nil && live.workspace == agent, frontAppKnown: front != nil)
         return (facts, server.frame)
     }
 }
