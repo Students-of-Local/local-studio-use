@@ -46,6 +46,9 @@
   Versions up to 1.4.1 stay at baney75/local-studio, and a downloaded one is still checked against that repository's attestations. A checkout may
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
+### Fixed
+- Agent tab groups stay unified without tab-strip jumping, and your New Tabs never get trapped in an agent group. Grouping operations serialize per session under `touchTab` with fast backoff (`40` to `500 ms`), batch ungrouped tabs in `reconcile`, insert new agent tabs at the group end while preserving collapsed state, ungroup user New Tabs (`chrome://newtab`, `chrome://new-tab-page`, and sibling browser new-tab pages), and move cross-window or popup-window agent opens back into the session's normal window while restoring focus. Tests: `test/tab-grouping.test.mjs`, `test/browser-session.test.mjs`.
+
 ## [1.4.1] - 2026-11-25
 
 ### Added
