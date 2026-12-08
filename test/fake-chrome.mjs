@@ -42,14 +42,19 @@ if (!globalThis.navigator?.locks) {
 	else Object.defineProperty(globalThis, "navigator", { value: { locks }, configurable: true });
 }
 
-export function installFakeChrome() {
+export function installFakeChrome(opts = {}) {
 	const tick = () => new Promise((r) => setTimeout(r, Math.random() * 3));
 	const store = { local: {}, session: {} };
 	const tabs = new Map();
 	const groups = new Map();
-	let nextTab = 100;
+	const windows = new Map([[1, { id: 1, type: "normal", focused: true }]]);
+	let nextTab = opts.firstTabId ?? 100;
 	let nextGroup = 1;
-	const win = { id: 1, type: "normal", focused: true };
+	let nextWin = 2;
+	const createCalls = [];
+	const groupCalls = [];
+	const moveCalls = [];
+	const nextIndexFor = (windowId) => [...tabs.values()].filter((t) => t.windowId === windowId).length;
 	const err = (m) => {
 		throw new Error(m);
 	};
@@ -146,9 +151,18 @@ export function installFakeChrome() {
 					)
 					.map((t) => ({ ...t }));
 			},
-			async create({ url, windowId, active }) {
+			async create({ url, windowId, active, index }) {
 				await tick();
-				const t = { id: nextTab++, url, windowId: windowId ?? 1, active: !!active, pinned: false, groupId: -1 };
+				createCalls.push({ url, windowId, active, index });
+				const winId = windowId ?? 1;
+				const pos = typeof index === "number" && index >= 0 ? index : nextIndexFor(winId);
+				for (const other of tabs.values()) {
+					if (other.windowId === winId) {
+						if (typeof other.index === "number" && other.index >= pos) other.index++;
+						if (active) other.active = false;
+					}
+				}
+				const t = { id: nextTab++, url, windowId: winId, active: !!active, pinned: false, groupId: -1, index: pos };
 				tabs.set(t.id, t);
 				return { ...t };
 			},
@@ -164,11 +178,29 @@ export function installFakeChrome() {
 			},
 			async group({ tabIds, groupId, createProperties }) {
 				await tick();
+				const list = Array.isArray(tabIds) ? tabIds : [tabIds];
+				groupCalls.push({ tabIds: [...list], groupId, createProperties });
 				if (groupId !== undefined && !groups.has(groupId)) err(`No group with id: ${groupId}`);
 				const g = groupId ?? nextGroup++;
-				if (!groups.has(g))
-					groups.set(g, { id: g, windowId: createProperties?.windowId ?? 1, title: "", collapsed: false, color: "grey" });
-				for (const id of Array.isArray(tabIds) ? tabIds : [tabIds]) setGroup(id, g);
+				if (!groups.has(g)) {
+					const first = tabs.get(list[0]);
+					groups.set(g, {
+						id: g,
+						windowId: createProperties?.windowId ?? first?.windowId ?? 1,
+						title: "",
+						collapsed: false,
+						color: "grey",
+					});
+				} else {
+					const existing = groups.get(g);
+					for (const id of list) {
+						const t = tabs.get(id);
+						if (t && t.windowId !== existing.windowId) err("Tabs cannot be grouped across windows");
+					}
+					// Chrome expands a collapsed group when a tab is grouped into it.
+					existing.collapsed = false;
+				}
+				for (const id of list) setGroup(id, g);
 				return g;
 			},
 			async ungroup(ids) {
@@ -178,11 +210,31 @@ export function installFakeChrome() {
 			},
 			async update(id, p) {
 				await tick();
-				Object.assign(tabs.get(id), p);
-				return { ...tabs.get(id) };
+				const t = tabs.get(id);
+				if (!t) err(`No tab with id: ${id}`);
+				const becameActive = p?.active === true && !t.active;
+				if (p?.active === true) {
+					for (const other of tabs.values()) if (other.windowId === t.windowId && other.id !== id) other.active = false;
+				}
+				Object.assign(t, p);
+				if (becameActive) fire(tabEvents.onActivated, { tabId: id, windowId: t.windowId });
+				return { ...t };
 			},
-			async move() {
+			async move(ids, props = {}) {
 				await tick();
+				const list = Array.isArray(ids) ? ids : [ids];
+				moveCalls.push({ tabIds: [...list], ...props });
+				for (const id of list) {
+					const t = tabs.get(id);
+					if (!t) continue;
+					const targetWin = props.windowId ?? t.windowId;
+					if (targetWin !== t.windowId) {
+						setGroup(id, -1);
+						t.windowId = targetWin;
+					}
+					t.index = typeof props.index === "number" && props.index >= 0 ? props.index : nextIndexFor(targetWin);
+				}
+				return list.length === 1 ? { ...tabs.get(list[0]) } : list.map((id) => ({ ...tabs.get(id) }));
 			},
 			...tabEvents,
 		},
@@ -197,30 +249,47 @@ export function installFakeChrome() {
 			},
 			async update(id, p) {
 				await tick();
+				if (!groups.has(id)) err(`No group with id: ${id}`);
 				Object.assign(groups.get(id), p);
 				return { ...groups.get(id) };
 			},
 		},
 		windows: {
+			WINDOW_ID_NONE: -1,
 			onFocusChanged: event(),
 			async get(id) {
 				await tick();
-				return id === 1 ? { ...win } : err("No window");
+				return windows.has(id) ? { ...windows.get(id) } : err("No window");
 			},
-			async getLastFocused() {
+			async getLastFocused(opts) {
 				await tick();
-				return { ...win };
+				const types = opts?.windowTypes;
+				const all = [...windows.values()].filter((w) => !types || types.includes(w.type));
+				const focused = all.find((w) => w.focused) ?? all[0];
+				return focused ? { ...focused } : err("No window");
 			},
 			async getAll() {
-				return [{ ...win }];
+				return [...windows.values()].map((w) => ({ ...w }));
 			},
-			async create() {
+			async create(opts = {}) {
 				await tick();
-				return { ...win };
+				const w = { id: nextWin++, type: opts.type ?? "normal", focused: opts.focused !== false };
+				if (w.focused) for (const other of windows.values()) other.focused = false;
+				windows.set(w.id, w);
+				return { ...w };
 			},
-			async update() {
+			async update(id, p = {}) {
 				await tick();
-				return { ...win };
+				const w = windows.get(id);
+				if (!w) err("No window");
+				if (p.focused === true) {
+					for (const other of windows.values()) other.focused = other.id === id;
+					fire(globalThis.chrome.windows.onFocusChanged, id);
+				} else if (p.focused === false) {
+					w.focused = false;
+				}
+				Object.assign(w, p);
+				return { ...w };
 			},
 		},
 		debugger: {
@@ -283,10 +352,43 @@ export function installFakeChrome() {
 	};
 	return {
 		table: () => structuredClone(store.local.browser_sessions ?? {}),
-		addTab: (t) => {
-			const tab = { id: nextTab++, windowId: 1, active: false, pinned: false, groupId: -1, url: "https://example.com/", ...t };
+		addTab: (t = {}) => {
+			const winId = t.windowId ?? 1;
+			const pos = typeof t.index === "number" ? t.index : nextIndexFor(winId);
+			const tab = {
+				id: nextTab++,
+				windowId: winId,
+				active: false,
+				pinned: false,
+				groupId: -1,
+				url: "https://example.com/",
+				index: pos,
+				...t,
+			};
 			tabs.set(tab.id, tab);
 			return tab.id;
+		},
+		addWindow: (w = {}) => {
+			const winObj = { id: nextWin++, type: "normal", focused: false, ...w };
+			if (winObj.focused) for (const other of windows.values()) other.focused = false;
+			windows.set(winObj.id, winObj);
+			return winObj.id;
+		},
+		focusWindow: (id) => {
+			const w = windows.get(id);
+			if (!w) return;
+			for (const other of windows.values()) other.focused = other.id === id;
+			fire(globalThis.chrome.windows.onFocusChanged, id);
+		},
+		window: (id) => (windows.has(id) ? { ...windows.get(id) } : undefined),
+		tab: (id) => (tabs.has(id) ? { ...tabs.get(id) } : undefined),
+		createCalls,
+		groupCalls,
+		moveCalls,
+		allGroups: () => [...groups.values()].map((g) => ({ ...g })),
+		deleteGroup: (g) => {
+			for (const t of tabs.values()) if (t.groupId === g) t.groupId = -1;
+			groups.delete(g);
 		},
 		removeTab: (id) => tabs.delete(id),
 		/** A navigation commits in a tab's top frame (a redirect that finished late, say). */

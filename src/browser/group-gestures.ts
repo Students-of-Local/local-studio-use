@@ -17,6 +17,7 @@ import {
 	BrowserSession,
 	isAgentSession,
 	isAgentTouching,
+	isBrowserNewTabUrl,
 	listSessions,
 	sessionOwningTab,
 } from "./session.js";
@@ -34,6 +35,8 @@ async function onGroupChanged(tabId: number, groupId: number, tab: chrome.tabs.T
 		await (await BrowserSession.existing(owner.id))?.userTook(tabId, tab);
 	} else if (owner) return;
 	if (groupId === -1) return;
+	// Chrome drops Cmd+T New Tabs into the active tab's group; foreground-guard ungroups them.
+	if (isBrowserNewTabUrl(tab.pendingUrl ?? tab.url)) return;
 	// Into an agent's group, from the user's tabs or another agent's group.
 	const target = (await listSessions()).find((s) => isAgentSession(s.id) && s.groupId === groupId);
 	if (!target || target.id === owner?.id) return;
