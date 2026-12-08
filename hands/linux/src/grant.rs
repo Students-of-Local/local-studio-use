@@ -7,7 +7,7 @@ use crate::engine::Engine;
 use serde_json::Value;
 use std::process::{Command, Stdio};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GnomeA11y {
     Enabled,
     Disabled,
