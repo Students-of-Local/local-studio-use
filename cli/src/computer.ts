@@ -82,8 +82,9 @@ export const LOCAL_COMPUTER_INSTRUCTION = `Use browser tools for web pages. ${ON
 
 /**
  * What a connector's helper gets from the service's environment besides HOME and PATH: the way to the person's desktop
- * on Linux (display, compositor, session and accessibility buses) and where the person's Local Studio settings live, so it
- * reads the same hands.json. Nothing else of the service's reaches it, and in particular no remote-host setting.
+ * on Linux (display, compositor, session and accessibility buses), essential Windows runtime/profile folders, and where
+ * the person's Local Studio settings live, so it reads the same hands.json. Nothing else of the service's reaches it,
+ * and in particular no remote-host setting.
  */
 export const CONNECTOR_HELPER_ENV: readonly string[] = [
 	"DISPLAY",
@@ -97,12 +98,22 @@ export const CONNECTOR_HELPER_ENV: readonly string[] = [
 	"AT_SPI_BUS_ADDRESS",
 	"LOCAL_STUDIO_DATA_DIR",
 	"LOCAL_STUDIO_BROWSER_DIR",
+	"SYSTEMROOT",
+	"WINDIR",
+	"LOCALAPPDATA",
+	"APPDATA",
+	"USERPROFILE",
+	"TEMP",
+	"TMP",
 ];
 
 /** The connector helper's whole environment, built from `from` (the service's). */
 export function connectorHelperEnv(from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { HOME: homedir(), PATH: from.PATH ?? "" };
-	for (const name of CONNECTOR_HELPER_ENV) if (from[name]) env[name] = from[name];
+	for (const name of CONNECTOR_HELPER_ENV) {
+		const value = from[name] ?? (name === "SYSTEMROOT" ? from.SystemRoot : undefined);
+		if (value) env[name] = value;
+	}
 	return env;
 }
 
@@ -144,27 +155,72 @@ export function helperName(found: HelperFound): string {
 
 /**
  * How a person gets the helper on a computer running `platform` (process.platform, or a linked device's), as a sentence for
- * messages that say it is missing. The install story is docs/hands-protocol.md's: Linux builds it from hands/linux.
+ * messages that say it is missing. The install story is docs/hands-protocol.md's: Linux builds from hands/linux, Windows from hands/windows.
  */
 export function handsHowTo(platform: string | undefined = process.platform): string {
 	if (platform === "linux") return `To get it, build ${HANDS_COMMAND} from hands/linux in the Local Studio source (cargo build --release) and put it in ~/.local/bin.`;
+	if (platform === "win32") return `To get it, build ${HANDS_COMMAND}.exe from hands/windows in the Local Studio source (cargo build --release) and put it on PATH or in %LOCALAPPDATA%\\local-studio\\bin.`;
 	if (platform === "darwin") return `To get it, put a ${HANDS_COMMAND} build on PATH or in ~/.local/bin (docs/hands-protocol.md in the Local Studio source).`;
 	if (platform) return `${HANDS_COMMAND} has no build for this OS yet.`;
 	return `How to get it: docs/hands-protocol.md in the Local Studio source.`;
 }
 
+export interface HelperSearchOptions {
+	platform?: NodeJS.Platform;
+	compiled?: boolean;
+	execPath?: string;
+	home?: string;
+	env?: NodeJS.ProcessEnv;
+	onPath?: string;
+}
+
+/** Ordered candidate paths where `findHelper` looks for `local-studio-computer` (or `.exe` on Windows). */
+export function helperSearchPaths(opts: HelperSearchOptions = {}): string[] {
+	const platform = opts.platform ?? process.platform;
+	const compiled = opts.compiled ?? COMPILED;
+	const beside = dirname(opts.execPath ?? selfExec());
+	const env = opts.env ?? process.env;
+	const home = opts.home ?? (platform === "win32" ? env.USERPROFILE || homedir() : homedir());
+	const isWin = platform === "win32";
+	const bins = isWin ? [`${HANDS_COMMAND}.exe`, HANDS_COMMAND] : [HANDS_COMMAND];
+
+	if (compiled) {
+		return bins.flatMap((bin) => [join(beside, bin), join(beside, "bin", bin)]);
+	}
+
+	const places: string[] = [];
+	const onPath = opts.onPath !== undefined ? opts.onPath : which(HANDS_COMMAND);
+	if (onPath) places.push(onPath);
+	if (isWin) {
+		for (const bin of bins) {
+			places.push(join(beside, bin), join(beside, "bin", bin));
+		}
+		if (env.LOCALAPPDATA) {
+			for (const bin of bins) {
+				places.push(join(env.LOCALAPPDATA, "local-studio", "bin", bin));
+				places.push(join(env.LOCALAPPDATA, "local-studio-browser", "bin", bin));
+			}
+		}
+		const profile = env.USERPROFILE || home;
+		for (const bin of bins) {
+			places.push(join(profile, ".local", "bin", bin));
+		}
+	} else {
+		places.push(join(home, ".local", "bin", HANDS_COMMAND));
+	}
+	return places;
+}
+
 /**
  * The helper (docs/hands-protocol.md, "Helpers"). LOCAL_STUDIO_COMPUTER_BIN names one outright (tests, a dev build), and a named
  * path that doesn't exist means none. A compiled program takes the helper it came with, in its own folder or bin/ there, and
- * no other. A copy run by Node takes `local-studio-computer` on PATH, then in ~/.local/bin (a service's PATH usually lacks it).
+ * no other. A copy run by Node takes `local-studio-computer` on PATH, then platform install folders (`~/.local/bin` on Unix,
+ * `%LOCALAPPDATA%\\local-studio\\bin`, `%USERPROFILE%\\.local\\bin` and sibling compiled folders on Windows).
  */
 export function findHelper(): HelperFound | undefined {
 	const named = process.env.LOCAL_STUDIO_COMPUTER_BIN;
 	if (named) return existsSync(named) ? { path: named } : undefined;
-	const beside = dirname(selfExec());
-	const onPath = COMPILED ? undefined : which(HANDS_COMMAND);
-	const places = COMPILED ? [join(beside, HANDS_COMMAND), join(beside, "bin", HANDS_COMMAND)] : [...(onPath ? [onPath] : []), join(homedir(), ".local", "bin", HANDS_COMMAND)];
-	const path = places.find((p) => existsSync(p));
+	const path = helperSearchPaths().find((p) => existsSync(p));
 	return path ? { path } : undefined;
 }
 
@@ -395,8 +451,11 @@ export class LocalComputer {
 	tools: ComputerTool[] = [];
 	/** Called when tools arrive, so the server can register them (and tell the client its list changed). */
 	onTools?: () => void;
+	private readonly find: () => HelperFound | undefined;
 
-	constructor(private readonly find: () => HelperFound | undefined = findHelper) {}
+	constructor(find: () => HelperFound | undefined = findHelper) {
+		this.find = find;
+	}
 
 	/** Whether this machine has a helper to start; decided again on each start, so one installed later is found. */
 	get present(): boolean {

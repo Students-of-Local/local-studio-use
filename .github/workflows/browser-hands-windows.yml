@@ -1,0 +1,93 @@
+# The Windows computer-use helper (hands/windows): fmt, clippy, unit tests, release LTO+strip build,
+# and the hands conformance suite (cli/test/hands-conformance.test.mjs) against the real Windows binary
+# across Full, Default and Read Only access modes. No secrets, no write token.
+name: Hands (Windows)
+
+on:
+  pull_request:
+    paths:
+      - "hands/windows/**"
+      - "cli/src/computer.ts"
+      - "cli/test/hands-*.mjs"
+      - "cli/test/helpers/hands-conformance.mjs"
+      - "docs/hands-protocol.md"
+      - ".github/workflows/browser-hands-windows.yml"
+  push:
+    branches: [main]
+    paths:
+      - "hands/windows/**"
+      - "cli/src/computer.ts"
+      - "cli/test/hands-*.mjs"
+      - "cli/test/helpers/hands-conformance.mjs"
+      - "docs/hands-protocol.md"
+      - ".github/workflows/browser-hands-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hands-windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hands-windows:
+    name: hands-windows (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Format, lint, test, and build release helper
+        working-directory: hands/windows
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
+          $bin = (Resolve-Path "target/release/local-studio-computer.exe").Path
+          $size = (Get-Item $bin).Length
+          Write-Host ("Built {0} ({1:N0} bytes, {2:N2} MB)" -f $bin, $size, ($size / 1MB))
+          & $bin --version
+          & $bin grants --json
+          "HANDS_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install and build the CLI without install scripts
+        working-directory: cli
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node node_modules/esbuild/install.js
+          npm run build
+
+      - name: Conformance against the helper, at each access mode
+        working-directory: cli
+        shell: pwsh
+        run: |
+          foreach ($mode in @("full", "default", "read_only")) {
+            $conf = Join-Path $env:RUNNER_TEMP "conf-$mode"
+            New-Item -ItemType Directory -Force -Path $conf | Out-Null
+            "{`"access`":`"$mode`"}" | Out-File -FilePath (Join-Path $conf "hands.json") -Encoding utf8
+            Write-Host "::group::conformance, $mode"
+            $env:LOCAL_STUDIO_BROWSER_DIR = $conf
+            $env:LOCAL_STUDIO_COMPUTER_CONFORMANCE_BIN = $env:HANDS_BIN
+            node --test test/hands-conformance.test.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host "::endgroup::"
+          }
+
+      - name: Keep the Windows binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: local-studio-computer-windows-x86_64
+          path: hands/windows/target/release/local-studio-computer.exe
+          if-no-files-found: error

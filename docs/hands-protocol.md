@@ -12,12 +12,13 @@ The conformance suite is what the wire is: where this page and the suite disagre
 | --- | --- | --- | --- |
 | Local Studio, macOS | `local-studio-computer mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
 | Local Studio, Linux (`hands/linux`) | `local-studio-computer mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
+| Local Studio, Windows (`hands/windows`) | `local-studio-computer.exe mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
 
 `computerHelper()` in `cli/src/computer.ts` looks in this order and takes the first that exists:
 
 1. `LOCAL_STUDIO_COMPUTER_BIN` (tests and dev builds; a named path that doesn't exist means none).
 2. Beside the running `local-studio-browser` program, then in `bin/` beside it (a release archive).
-3. `local-studio-computer` on `PATH`, then `~/.local/bin/local-studio-computer`: only for a copy run by Node (a checkout or npm link).
+3. `local-studio-computer` on `PATH`, then `~/.local/bin/local-studio-computer` (on Windows: sibling compiled paths, `%LOCALAPPDATA%\local-studio\bin\local-studio-computer.exe`, `%LOCALAPPDATA%\local-studio-browser\bin\local-studio-computer.exe`, and `%USERPROFILE%\.local\bin\local-studio-computer.exe`): only for a copy run by Node (a checkout or npm link).
 
 `computer_status` and `local-studio-browser doctor` name the helper that was found and whether it answered, or say there is none
 and how to get it on this OS (`handsHowTo`).
