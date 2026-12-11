@@ -29,6 +29,7 @@
   with prices; details are one click away. Decision D76.
 - Every settings section has the same look: grouped rows, the explanation one click away. The first screen and the settings have about a quarter
   fewer words. Decision D76.
+- When the computer helper restarts, agents see its current tools and arguments.
 - The side panel opens 141 KB lighter: viewers for slides and documents load when one is opened.
 - Local Studio's service is found where Eukhe 0.10.74 and later listens.
 - The side panel and Settings show less, and connecting a model is on the home screen. ChatGPT and GitHub Copilot plans, an API key and a model on this

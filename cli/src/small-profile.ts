@@ -132,6 +132,11 @@ export function hideOutsideCore(server: McpServer): () => void {
 		if (tool && !SMALL_CORE.has(String(name))) {
 			tool.disable();
 			hidden.set(String(name), tool);
+			const remove = tool.remove.bind(tool);
+			tool.remove = () => {
+				hidden.delete(String(name));
+				remove();
+			};
 		}
 		return tool;
 	};
