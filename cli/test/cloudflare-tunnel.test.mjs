@@ -339,5 +339,11 @@ test("the panel gives each metadata check only the time left and keeps the pendi
 		const done = await run(11_000);
 		assert.deepEqual(budgets, [10_000, 1500]);
 		assert.equal(done.checks[0].detail, "DNS pending");
+		h.check = async () => {
+			now += 1000;
+			return { ok: true, detail: "ok" };
+		};
+		const late = await run(1000);
+		assert.equal(late.checks?.[0]?.pending, true);
 	});
 });

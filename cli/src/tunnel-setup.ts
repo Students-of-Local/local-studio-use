@@ -56,6 +56,7 @@ async function checkWithRetry(publicUrl: string, total: number, every: number, o
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) return last;
 		last = await once(publicUrl, Math.min(10_000, remaining));
+		if (last.ok && Date.now() >= deadline) return { ok: false, detail: "verification timed out" };
 		if (last.ok || Date.now() + every >= deadline) return last;
 		await sleep(every);
 	}
