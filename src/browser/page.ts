@@ -862,8 +862,8 @@ export function pageSnapshot(
 			: 1_000_000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900_000_000);
 	// Where this document's numbering began, so a ref it never gave out is told apart from one whose element left.
 	if (typeof w.__localStudioRefStart !== "number") w.__localStudioRefStart = seq;
-	const interactiveSel =
-		"a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=switch],[role=textbox],[role=searchbox],[role=combobox],[role=slider],[role=spinbutton],[role=treeitem],[contenteditable=true],[onclick],[tabindex]:not([tabindex='-1']),[draggable=true]";
+	const editableSel = "[contenteditable=''],[contenteditable=true i],[contenteditable=plaintext-only i]";
+	const interactiveSel = `a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=switch],[role=textbox],[role=searchbox],[role=combobox],[role=slider],[role=spinbutton],[role=treeitem],${editableSel},[onclick],[tabindex]:not([tabindex='-1']),[draggable=true]`;
 	// Table cells too, under "all": a cell is where a person double-clicks to edit or reads a figure, and with no
 	// ref there is no point to act on. Not under "interactive", so a large table never crowds out the controls.
 	const headingSel =
@@ -906,10 +906,10 @@ export function pageSnapshot(
 		if (tag === "textarea") return "textbox";
 		if (tag === "select") return "combobox";
 		if (tag === "button" || tag === "summary") return "button";
+		if (el.matches(editableSel)) return "textbox";
 		if (/^h[1-6]$/.test(tag)) return "heading";
 		if (tag === "label") return "label";
 		if (tag === "iframe" || tag === "frame") return "iframe";
-		if (el.getAttribute("contenteditable") === "true") return "textbox";
 		if (tag === "li") return "listitem";
 		if (tag === "td") return "cell";
 		if (tag === "th") return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
