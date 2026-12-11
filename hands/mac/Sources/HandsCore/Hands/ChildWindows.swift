@@ -271,7 +271,7 @@ public struct ChildAttribution: Equatable, Sendable {
     /// The one session whose action, within 10 s before `at`, may have raised something not there before it; nil when none
     /// did or when several sessions did (whose it is can't be told).
     private func owner(pid: Int32, at: Date, wasThere: (Action) -> Bool) -> String? {
-        let who = Set((actions[pid] ?? []).filter { !wasThere($0) && at >= $0.at && at.timeIntervalSince($0.at) <= ChildWindowRule.attributionWindow }.map(\.session))
+        let who = Set((actions[pid] ?? []).filter { !wasThere($0) && at.timeIntervalSinceReferenceDate >= $0.at.timeIntervalSinceReferenceDate && at.timeIntervalSince($0.at) <= ChildWindowRule.attributionWindow }.map(\.session))
         return who.count == 1 ? who.first : nil
     }
 

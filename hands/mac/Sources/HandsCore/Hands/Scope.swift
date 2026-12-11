@@ -86,8 +86,8 @@ public struct LendBook: Equatable, Sendable {
     /// announces the change, so it is announced once whichever path noticed first.
     @discardableResult
     public mutating func expire(now: Date) -> [Lend] {
-        let gone = entries.filter { $0.until <= now }
-        entries.removeAll { $0.until <= now }
+        let gone = entries.filter { $0.until.timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate }
+        entries.removeAll { $0.until.timeIntervalSinceReferenceDate <= now.timeIntervalSinceReferenceDate }
         return gone
     }
 

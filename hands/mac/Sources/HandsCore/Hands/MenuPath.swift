@@ -615,7 +615,7 @@ public final class MenuWatch<Found: Sendable>: @unchecked Sendable {
             defer { done.signal() }
             while true {
                 lock.lock(); let end = ended; lock.unlock()
-                let settled = end.map { Date() >= $0.addingTimeInterval(watch) } ?? false
+                let settled = end.map { Date().timeIntervalSinceReferenceDate >= $0.timeIntervalSinceReferenceDate + watch } ?? false
                 // Every look runs to the end of the watch: a later one may see a panel or window an earlier one didn't (197 r1 first-F2).
                 if let e = step(settled) { lock.lock(); found.append(e); lock.unlock() }
                 if settled { return }

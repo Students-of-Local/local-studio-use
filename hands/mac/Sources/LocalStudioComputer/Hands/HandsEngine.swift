@@ -82,7 +82,7 @@ final class HandsEngine {
     private var inlineUntil: [Int32: Date] = [:]
     private func inlineCancelled(_ pid: Int32) -> () -> Bool {
         initLock.lock(); let until = inlineUntil[pid]; initLock.unlock()
-        return { until.map { Date() >= $0 } ?? false }
+        return { until.map { Date().timeIntervalSinceReferenceDate >= $0.timeIntervalSinceReferenceDate } ?? false }
     }
 
     private static let queueKey = DispatchSpecificKey<Int32>()
