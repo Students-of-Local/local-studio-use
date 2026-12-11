@@ -46,6 +46,9 @@
   Versions up to 1.4.1 stay at baney75/local-studio, and a downloaded one is still checked against that repository's attestations. A checkout may
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
+### Fixed
+- Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
+
 ## [1.4.1] - 2026-11-25
 
 ### Added

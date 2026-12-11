@@ -57,3 +57,102 @@ test("it keeps trying through a name that doesn't resolve yet and a connector th
 	assert.equal(never.code, "relay_connector");
 	assert.match(never.message, /ENOTFOUND/);
 });
+
+test("verification shares one deadline between connector and serve, even across a slow response", async (t) => {
+	let now = 1000;
+	t.mock.method(Date, "now", () => now);
+	const timeout = t.mock.method(AbortSignal, "timeout");
+	const probes = [];
+	const fetch = async (url) => {
+		probes.push(url);
+		now += 9500;
+		return Response.json({ connected: true, ok: true });
+	};
+	const verify = (deadline) => mod.verify("https://relay.test", deadline, 5000, { fetch });
+	assert.equal((await verify(now)).code, "relay_connector");
+	assert.equal(probes.length, 0);
+	assert.equal((await verify(now + 9500)).code, "relay_health");
+	assert.equal(probes.length, 1);
+	assert.equal((await verify(now + 11_000)).code, "relay_health");
+	assert.deepEqual(timeout.mock.calls.map((call) => call.arguments[0]), [9500, 10_000, 1500]);
+});
+
+test("a stalled health body is aborted and reported as a serve timeout", { timeout: 5000 }, async () => {
+	const srv = createServer((req, res) => {
+		if (req.url === "/_relay/health") return res.end('{"connected":true}');
+		res.write('{"ok":');
+	});
+	await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+	try {
+		const result = await mod.verify(`http://127.0.0.1:${srv.address().port}`, Date.now() + 1000, 5000);
+		assert.equal(result.code, "relay_health");
+		assert.match(result.message, /timed out/i);
+	} finally {
+		srv.closeAllConnections();
+		srv.close();
+	}
+});
+
+test("a DNS failure at the last retry boundary returns immediately with its cause", async (t) => {
+	t.mock.method(Date, "now", () => 5000);
+	const wait = t.mock.method(globalThis, "setTimeout", () => {
+		throw new Error("no time left for a retry");
+	});
+	const fetch = async () => {
+		throw new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } });
+	};
+	const failure = await mod.verify("https://relay.test", 5010, 10, { fetch });
+	assert.equal(failure.code, "relay_connector");
+	assert.match(failure.message, /ENOTFOUND/);
+	assert.equal(wait.mock.callCount(), 0);
+});
+
+test("an unfinished last retry preserves the most recent health diagnosis", async (t) => {
+	let now = 1000;
+	t.mock.method(Date, "now", () => now);
+	let asks = 0;
+	const fetch = async () => {
+		if (++asks === 1) return Response.json({ connected: true });
+		if (asks === 2) return new Response("", { status: 502 });
+		now = 2000;
+		throw new Error("verification timed out");
+	};
+	const result = await mod.verify("https://relay.test", 2000, 1, { fetch });
+	assert.equal(asks, 3);
+	assert.equal(result.code, "relay_health");
+	assert.match(result.message, /answered 502/);
+});
+
+test("a recovered connector leaves a stalled health check as the failure", async (t) => {
+	let now = 1000;
+	t.mock.method(Date, "now", () => now);
+	let asks = 0;
+	const fetch = async () => {
+		if (++asks < 3) return Response.json({ connected: asks === 2 });
+		now = 2000;
+		throw new Error("verification timed out");
+	};
+	const result = await mod.verify("https://relay.test", 2000, 1, { fetch });
+	assert.equal(result.code, "relay_health");
+	assert.match(result.message, /timed out/);
+});
+
+test("a connector probe hitting its cap before the deadline keeps the last health response", async (t) => {
+	let now = 1000;
+	t.mock.method(Date, "now", () => now);
+	t.mock.method(AbortSignal, "timeout", () => now > 1000 ? AbortSignal.abort() : new AbortController().signal);
+	let asks = 0;
+	const fetch = async (_url, { signal }) => {
+		if (++asks === 1) return Response.json({ connected: true });
+		if (asks === 2) {
+			now++;
+			return new Response("", { status: 502 });
+		}
+		now += 10_000;
+		signal.throwIfAborted();
+	};
+	const result = await mod.verify("https://relay.test", 11_002, 2, { fetch });
+	assert.equal(asks, 3);
+	assert.equal(result.code, "relay_health");
+	assert.match(result.message, /answered 502/);
+});

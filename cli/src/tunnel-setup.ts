@@ -42,18 +42,21 @@ export interface TunnelHooks {
 	login(bin: string, onUrl: (url: string) => void): Promise<{ ok: true } | { ok: false; message: string }>;
 	/** Runs `remote setup` for the tunnel; the report it answers with carries the outside checks. */
 	setup(options: SetupOptions): Promise<SetupReport | undefined | void>;
-	check(publicUrl: string): Promise<{ ok: boolean; detail: string }>;
+	check(publicUrl: string, timeoutMs: number): Promise<{ ok: boolean; detail: string }>;
 }
 
 const CHECK_TOTAL_MS = 60_000;
 const CHECK_EVERY_MS = 3_000;
 
 /** Retries while DNS for a new name settles. */
-async function checkWithRetry(publicUrl: string, total: number, every: number, once: (url: string) => Promise<{ ok: boolean; detail: string }>): Promise<{ ok: boolean; detail: string }> {
+async function checkWithRetry(publicUrl: string, total: number, every: number, once: TunnelHooks["check"]): Promise<{ ok: boolean; detail: string }> {
 	const deadline = Date.now() + total;
 	let last = { ok: false, detail: "no answer yet" };
 	while (true) {
-		last = await once(publicUrl);
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return last;
+		last = await once(publicUrl, Math.min(10_000, remaining));
+		if (last.ok && Date.now() >= deadline) return { ok: false, detail: "verification timed out" };
 		if (last.ok || Date.now() + every >= deadline) return last;
 		await sleep(every);
 	}
@@ -69,7 +72,7 @@ export const realTunnelHooks: TunnelHooks = {
 	signedIn: cloudflareSignedIn,
 	login: (bin, onUrl) => cloudflareLoginForPanel(bin, onUrl),
 	setup: (options) => setupReport(options),
-	check: (publicUrl) => metadata(`${publicUrl}${METADATA_PATH}`, 10_000, publicUrl),
+	check: (publicUrl, timeoutMs) => metadata(`${publicUrl}${METADATA_PATH}`, timeoutMs, publicUrl),
 };
 
 /** `remote setup` for the tunnel, as its report: refused or not, the report is the answer. Only no report at all throws. */

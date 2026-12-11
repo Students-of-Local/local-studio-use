@@ -321,3 +321,29 @@ test("the check retries while DNS settles, then leaves it waiting with the reaso
 		assert.deepEqual(seen.at(-1), { step: "check", state: "waiting", detail: "no answer" });
 	});
 });
+
+test("the panel gives each metadata check only the time left and keeps the pending route", async (t) => {
+	await inConfig("budget", async () => {
+		let now = 1000;
+		t.mock.method(Date, "now", () => now);
+		const budgets = [];
+		const h = hooks({
+			check: async (_url, timeout) => {
+				budgets.push(timeout);
+				now += 9500;
+				return { ok: false, detail: "DNS pending" };
+			},
+		});
+		const run = (checkTotalMs) => setupTunnel("local-studio.example.com", () => {}, h, { checkTotalMs, checkEveryMs: 1 });
+		assert.equal((await run(0)).checks[0].pending, true);
+		const done = await run(11_000);
+		assert.deepEqual(budgets, [10_000, 1500]);
+		assert.equal(done.checks[0].detail, "DNS pending");
+		h.check = async () => {
+			now += 1000;
+			return { ok: true, detail: "ok" };
+		};
+		const late = await run(1000);
+		assert.equal(late.checks?.[0]?.pending, true);
+	});
+});

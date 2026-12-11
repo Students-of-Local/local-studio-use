@@ -14,31 +14,48 @@ export interface VerifySeam {
 export async function verify(url: string, deadline: number, every: number, seam: VerifySeam = {}): Promise<{ ok: true } | { ok: false; code: "relay_connector" | "relay_health"; message: string }> {
 	const get = seam.fetch ?? fetch;
 	const headers = { "user-agent": USER_AGENT };
-	let last = "";
-	let connected = false;
-	for (;;) {
+	const timedOut = new Error("verification timed out");
+	const probe = async (path: string) => {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) throw timedOut;
+		const signal = AbortSignal.timeout(Math.min(10_000, remaining));
+		try {
+			const res = await get(`${url}${path}`, { headers, signal });
+			const body = (await res.json().catch(() => undefined)) as { connected?: unknown; ok?: unknown } | undefined;
+			signal.throwIfAborted();
+			return { res, body };
+		} catch (err) {
+			if (signal.aborted) throw timedOut;
+			throw err;
+		}
+	};
+	let last: { connected: boolean; detail: string } | undefined;
+	while (Date.now() < deadline) {
+		let connected = false;
 		try {
 			// Asked every time: a connector that dropped after the first answer isn't serve's fault.
-			connected = false;
-			const relay = await get(`${url}/_relay/health`, { headers, signal: AbortSignal.timeout(10_000) });
-			const said = (await relay.json().catch(() => undefined)) as { connected?: unknown } | undefined;
+			const { res: relay, body: said } = await probe("/_relay/health");
 			connected = relay.ok && said?.connected === true;
-			last = connected ? "" : relay.ok ? "the relay answers but no connector is connected" : `the relay answered ${relay.status}`;
-			if (connected) {
-				const res = await get(`${url}${HEALTH_PATH}`, { headers, signal: AbortSignal.timeout(10_000) });
-				const body = (await res.json().catch(() => undefined)) as { ok?: unknown } | undefined;
+			if (!connected) {
+				last = { connected, detail: relay.ok ? "the relay answers but no connector is connected" : `the relay answered ${relay.status}` };
+			} else {
+				if (!last?.connected) last = undefined;
+				const { res, body } = await probe(HEALTH_PATH);
+				if (Date.now() >= deadline) throw timedOut;
 				if (res.status === 200 && body?.ok === true) return { ok: true };
-				last = `${HEALTH_PATH} through the relay answered ${res.status}${res.status === 200 ? ' without {"ok":true}' : ""}`;
+				last = { connected, detail: `${HEALTH_PATH} through the relay answered ${res.status}${res.status === 200 ? ' without {"ok":true}' : ""}` };
 			}
 		} catch (err) {
 			// fetch says only "fetch failed"; a name that doesn't resolve yet or a refused connection is in its cause.
 			const { code, message } = (err instanceof Error ? (err.cause ?? err) : { message: String(err) }) as { code?: unknown; message?: unknown };
-			last = String(code || message);
+			// An unfinished retry has no new diagnosis. A successful connector already cleared any stale connector error.
+			if (!last || (err !== timedOut && Date.now() < deadline)) last = { connected, detail: String(code || message) };
 		}
-		if (Date.now() + every > deadline) break;
+		if (Date.now() + every >= deadline) break;
 		await sleep(every);
 	}
-	return connected
-		? { ok: false, code: "relay_health", message: `The relay reaches this computer, but serve didn't answer ${HEALTH_PATH} through it (${last}).` }
-		: { ok: false, code: "relay_connector", message: `The relay at ${url} didn't report this computer's connector (${last}).` };
+	const detail = last?.detail ?? timedOut.message;
+	return last?.connected
+		? { ok: false, code: "relay_health", message: `The relay reaches this computer, but serve didn't answer ${HEALTH_PATH} through it (${detail}).` }
+		: { ok: false, code: "relay_connector", message: `The relay at ${url} didn't report this computer's connector (${detail}).` };
 }
