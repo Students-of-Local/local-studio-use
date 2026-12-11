@@ -29,11 +29,20 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 const tag = `${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
 
+const profile = process.platform === "darwin" ? ["Library", "Application Support", "Chromium"] : [".config", "chromium"];
+const chromiumDir = (home) => join(home, ...profile);
+
+function assertFreshHome(home) {
+	const expected = ["sock", ...profile.map((_, i) => join(...profile.slice(0, i + 1)))];
+	assert.deepEqual(readdirSync(home, { recursive: true }).sort(), expected.sort(), "the home should contain only the original empty folders");
+	for (const path of expected) assert.ok(lstatSync(join(home, path)).isDirectory(), path);
+}
+
 let n = 0;
 /** A fresh HOME with a Chromium profile folder, as on a machine where Chromium was opened once. */
 function freshHome() {
 	const home = join(scratch, `home-${++n}`);
-	mkdirSync(join(home, ".config", "chromium"), { recursive: true });
+	mkdirSync(chromiumDir(home), { recursive: true });
 	mkdirSync(join(home, "sock"), { mode: 0o700 });
 	return home;
 }
@@ -250,7 +259,7 @@ for (const [name, tamper, why] of [
 		assert.notEqual(r.status, 0, r.out);
 		assert.match(r.out, why);
 		assert.equal(existsSync(join(home, ".local", "share", "local-studio-browser")), false, "something was unpacked");
-		assert.equal(existsSync(join(home, ".config", "chromium", "NativeMessagingHosts")), false, "a host manifest was written");
+		assert.equal(existsSync(join(chromiumDir(home), "NativeMessagingHosts")), false, "a host manifest was written");
 	});
 }
 
@@ -312,17 +321,15 @@ test("--dry-run checks the release and lists what it would write, writing nothin
 	const r = run(home, ["install", "--release", dir, "--dry-run", "--local-studio"]);
 	assert.equal(r.status, 0, r.out);
 	assert.ok(r.out.includes(releaseRoot(home)), r.out);
-	assert.ok(r.out.includes(join(home, ".config", "chromium", "NativeMessagingHosts", `${HOST}.json`)), r.out);
+	assert.ok(r.out.includes(join(chromiumDir(home), "NativeMessagingHosts", `${HOST}.json`)), r.out);
 	assert.ok(r.out.includes(join(home, ".local-studio", "plugins", "browser-use")), r.out);
 	assert.ok(r.out.includes(join(home, ".eukhe", "settings.json")), r.out);
-	assert.deepEqual(readdirSync(home).sort(), [".config", "sock"]);
-	assert.deepEqual(readdirSync(join(home, ".config")), ["chromium"]);
-	assert.deepEqual(readdirSync(join(home, ".config", "chromium")), []);
+	assertFreshHome(home);
 });
 
 test("install writes only its own host, pinned to the one extension id, and leaves another program's manifest alone", () => {
 	const home = freshHome();
-	const hosts = join(home, ".config", "chromium", "NativeMessagingHosts");
+	const hosts = join(chromiumDir(home), "NativeMessagingHosts");
 	mkdirSync(hosts, { recursive: true });
 	const other = `${JSON.stringify({ name: "com.example.other", path: "/opt/other/host", type: "stdio", allowed_origins: ["chrome-extension://kenehmggpggpiolepbjojeenmeapgfoc/"] })}\n`;
 	writeFileSync(join(hosts, "com.example.other.json"), other);
@@ -338,7 +345,7 @@ test("install writes only its own host, pinned to the one extension id, and leav
 test("install is idempotent: a second run writes no file", () => {
 	const home = freshHome();
 	assert.equal(run(home, ["install"]).status, 0);
-	const file = join(home, ".config", "chromium", "NativeMessagingHosts", `${HOST}.json`);
+	const file = join(chromiumDir(home), "NativeMessagingHosts", `${HOST}.json`);
 	const before = statSync(file).mtimeMs;
 	const again = run(home, ["install"]);
 	assert.equal(again.status, 0, again.out);
@@ -353,7 +360,7 @@ test("install --release with --restart-services installs the release and its ser
 	const dry = run(home, ["install", "--release", dir, "--restart-services", "--dry-run"]);
 	assert.equal(dry.status, 0, dry.out);
 	assert.match(dry.out, /Would unpack/);
-	assert.deepEqual(readdirSync(home).sort(), [".config", "sock"], "the dry run wrote nothing");
+	assertFreshHome(home);
 	const r = run(home, ["install", "--release", dir, "--restart-services"]);
 	assert.equal(r.status, 0, r.out);
 	assert.ok(existsSync(join(releaseRoot(home), "extension", "manifest.json")), "--release was installed, not ignored");
@@ -374,16 +381,15 @@ test("install --restart-services refuses --no-restart, and alone refuses the fla
 	const { dir } = makeRelease();
 	const both = run(home, ["install", "--release", dir, "--restart-services", "--no-restart"]);
 	assert.equal(both.status, 2, both.out);
-	assert.deepEqual(readdirSync(home).sort(), [".config", "sock"], "nothing was written");
+	assertFreshHome(home);
 });
 
 test("install --dry-run on a clean HOME writes nothing and names each manifest", () => {
 	const home = freshHome();
 	const r = run(home, ["install", "--dry-run"]);
 	assert.equal(r.status, 0, r.out);
-	assert.ok(r.out.includes(join(home, ".config", "chromium", "NativeMessagingHosts", `${HOST}.json`)), r.out);
-	assert.deepEqual(readdirSync(join(home, ".config")), ["chromium"]);
-	assert.deepEqual(readdirSync(join(home, ".config", "chromium")), []);
+	assert.ok(r.out.includes(join(chromiumDir(home), "NativeMessagingHosts", `${HOST}.json`)), r.out);
+	assertFreshHome(home);
 });
 
 test("--local-studio copies both plugins and adds the Eukhe entry, keeping other servers and settings, with a backup", () => {
