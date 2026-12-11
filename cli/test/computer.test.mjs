@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -233,6 +234,13 @@ const tools = [
 	tool("lend", false, { app: { type: "string", description: "App" } }),
 	tool("brand_new_verb", true),
 ];
+const restart = process.env.FAKE_RESTART;
+const replaced = restart && require("node:fs").existsSync(restart);
+if (replaced) {
+	tools.splice(0, tools.length, tool("windows", true), tool("type", false), tool("get", true), tool("shot", false), {
+		...tool("shot", true, { region: { type: "string" } }, ["region"]), description: "Capture a region."
+	});
+}
 const delay = Number(process.env.FAKE_LIST_DELAY_MS ?? 0);
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
 	const m = JSON.parse(line);
@@ -244,6 +252,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 		return setTimeout(() => reply({ tools }), delay);
 	}
 	log(m.params);
+	if (restart && !replaced && m.params.name === "windows") {
+		appendFileSync(restart, "restart");
+		process.exit(3);
+	}
 	if (m.params.name === "shot") return reply({ content: [{ type: "text", text: '{"ok":true,"data":{"path":"/tmp/x.png"}}' }, { type: "image", data: ${JSON.stringify(PNG)}, mimeType: "image/png" }], isError: false });
 	if (m.params.name === "click") return reply({ content: [{ type: "text", text: ${JSON.stringify(REFUSAL)} }], isError: true });
 	reply({ content: [{ type: "text", text: "did " + m.params.name }], isError: false });
@@ -306,6 +318,58 @@ test("with no helper the local server keeps its browser tools, and computer_stat
 	assert.match(status, process.platform === "linux" ? /build local-studio-computer from hands\/linux/ : /local-studio-computer/);
 	await client.close();
 });
+
+for (const profile of ["full", "small"]) {
+	test(`a restarted helper rejects the first shot with obsolete arguments in the ${profile} profile`, async () => {
+		rmSync(localLog, { force: true });
+		const client = await local({ LOCAL_STUDIO_COMPUTER_BIN: localHelper, FAKE_RESTART: join(root, `shot-${profile}`) }, ["--tools", "computer", "--profile", profile]);
+		await client.listTools();
+		assert.match((await client.callTool({ name: "computer_windows", arguments: {} })).content[0].text, /stopped/);
+		const shot = { name: "computer_shot", arguments: { window: 7 } };
+		const result = await client.callTool(profile === "small" ? { name: "more_tools", arguments: shot } : shot);
+		assert.equal(result.isError, true);
+		assert.doesNotMatch(readFileSync(localLog, "utf8"), /"name":"shot"/);
+		await client.close();
+	});
+
+	test(`a restarted helper replaces computer tools and refuses stale calls in the ${profile} profile`, async () => {
+		rmSync(localLog, { force: true });
+		const client = await local({ LOCAL_STUDIO_COMPUTER_BIN: localHelper, FAKE_RESTART: join(root, `restart-${profile}`) }, ["--tools", "computer", "--profile", profile]);
+		let changes = 0;
+		client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes++; });
+		const small = profile === "small";
+		const call = (name, args = {}) => client.callTool({ name, arguments: args });
+		const shot = (args) => small ? call("more_tools", { name: "computer_shot", arguments: args }) : call("computer_shot", args);
+		const before = await computerTools(client);
+		assert.ok(before.includes("computer_snapshot"));
+		if (small) assert.match((await call("more_tools")).content[0].text, /computer_brand_new_verb/);
+		assert.match((await call("computer_windows")).content[0].text, /stopped/);
+		const stale = small ? await call("more_tools", { name: "computer_brand_new_verb", arguments: {} }) : await call("computer_snapshot");
+		assert.equal(stale.isError, true);
+		assert.doesNotMatch(readFileSync(localLog, "utf8"), /"name":"(snapshot|brand_new_verb)"/);
+		const { tools } = await client.listTools();
+		const names = tools.map((t) => t.name).sort();
+		assert.deepEqual(names, small ? ["computer_status", "computer_type", "computer_windows", "more_tools"] : ["computer_get", "computer_shot", "computer_status", "computer_type", "computer_windows"]);
+		assert.match((await call("computer_status")).content[0].text, /available: 4 computer_/);
+		if (small) {
+			const list = (await call("more_tools")).content[0].text;
+			assert.doesNotMatch(list, /computer_brand_new_verb/);
+			assert.match(list, /computer_get/);
+			assert.match((await call("more_tools", { name: "computer_shot" })).content[0].text, /Capture a region.*region \(required\)/s);
+		} else {
+			const updated = tools.find((t) => t.name === "computer_shot");
+			assert.equal(updated.description, "Capture a region.");
+			assert.deepEqual(updated.inputSchema.required, ["region"]);
+			assert.equal(updated.annotations.readOnlyHint, true);
+		}
+		assert.equal((await shot({ window: 7 })).isError, true);
+		const settled = changes;
+		for (let i = 0; i < 2; i++) assert.equal((await shot({ region: "top" })).content[1].data, PNG);
+		assert.equal(changes, settled);
+		assert.deepEqual((await toolNames(client)).sort(), names);
+		await client.close();
+	});
+}
 
 test("a hung helper doesn't hold tools/list past its budget, and computer_status says it's starting", async () => {
 	const client = await local({ LOCAL_STUDIO_COMPUTER_BIN: localHelper, FAKE_HANG: "1" });

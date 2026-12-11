@@ -434,8 +434,7 @@ export class LocalComputer {
 					this.client = client;
 					this.failedAt = 0;
 					this.reason = undefined;
-					const known = new Set(this.tools.map((tool) => tool.name));
-					this.tools = [...this.tools, ...client.tools.filter((tool) => !known.has(tool.name))];
+					this.tools = [...new Map(client.tools.map((tool) => [tool.name, tool])).values()];
 					this.onTools?.();
 				},
 				(err: unknown) => {
@@ -473,13 +472,18 @@ export class LocalComputer {
 		return `${this.reason ?? `The computer-use helper, ${helperName(helper)}, isn't running.`} Tell the user if it keeps failing; running ${COMMAND_NAME} doctor shows what is wrong. Browser tools work as usual.`;
 	}
 
-	async call(name: string, args: unknown): Promise<CallResult> {
+	async call(registered: ComputerTool, args: unknown): Promise<CallResult> {
 		if (!this.client || this.client.isStopped) {
 			// It stopped since the tools were listed: start it again, once, for this call.
 			this.failedAt = 0;
 			await this.ready(LOCAL_LOAD_TIMEOUT_MS);
 		}
 		if (!this.client) return { content: [{ type: "text", text: await this.status() }], isError: true };
+		const { name } = registered;
+		const current = this.tools.find((tool) => tool.name === name);
+		if (!current || (current !== registered && !z.object(current.shape).strict().safeParse(args).success)) {
+			return { content: [{ type: "text", text: `${name} changed or is no longer available. List the tools again. Nothing ran.` }], isError: true };
+		}
 		return this.client.call(name, args);
 	}
 

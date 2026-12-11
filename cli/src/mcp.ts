@@ -4,7 +4,7 @@
  * prompts written for it carry over.
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { ASK_USER_INSTRUCTION, registerAskUser } from "./ask.ts";
@@ -1471,15 +1471,16 @@ function registerLocalComputer(server: McpServer, local: LocalComputer, noBrowse
 		},
 		async () => ({ content: text(noBrowser ? (await local.status()).replace(" Browser tools work as usual.", "") : await local.status()) }),
 	);
-	const registered = new Set<string>();
+	const registered: RegisteredTool[] = [];
 	local.onTools = () => {
+		for (const previous of registered) previous.remove();
+		registered.length = 0;
 		for (const tool of local.tools) {
-			if (registered.has(tool.name)) continue;
-			registered.add(tool.name);
 			// The helper's answer goes back as it is: text, a shot's image, and its structured errors.
-			server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape, annotations: { readOnlyHint: tool.readOnly, openWorldHint: false } }, (args: unknown) =>
-				local.call(tool.name, args),
+			const current = server.registerTool(tool.name, { description: tool.description, inputSchema: tool.shape, annotations: { readOnlyHint: tool.readOnly, openWorldHint: false } }, (args: unknown) =>
+				local.call(tool, args),
 			);
+			if (current) registered.push(current);
 		}
 	};
 }
