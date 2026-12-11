@@ -53,7 +53,8 @@
 		"name-past-read-cap",
 		"stale-ref-search-cut",
 		"frame-late-reaction",
-		"alias-ref-acted"
+		"alias-ref-acted",
+		"editable-hosts"
 	],
 	"failing": {},
 	"calls": {
@@ -110,7 +111,8 @@
 		"name-past-read-cap": 2,
 		"stale-ref-search-cut": 5,
 		"frame-late-reaction": 3,
-		"alias-ref-acted": 6
+		"alias-ref-acted": 6,
+		"editable-hosts": 3
 	},
 	"ms": {
 		"react-input": 2000,
@@ -166,6 +168,7 @@
 		"name-past-read-cap": 2000,
 		"stale-ref-search-cut": 2004,
 		"frame-late-reaction": 3432,
-		"alias-ref-acted": 4074
+		"alias-ref-acted": 4074,
+		"editable-hosts": 2000
 	}
 }
