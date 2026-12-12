@@ -71,10 +71,10 @@ function verificationHint(snap: Snapshot, id: number | undefined, has: (name: st
 		n.visible && (n.role === "checkbox" || n.role === "button") && prompt.test(n.name.trim())
 	)) return "";
 	const stop = "Possible human verification. Stop. Only the user can complete it. ";
-	if (!has("tabs_show")) return stop + "Ask them to finish in their browser.\n";
 	if (id === undefined || !Number.isSafeInteger(id) || id <= 0)
 		return stop + (has("tabs_context") ? "Use tabs_context to confirm the right tab, then read_page with its tabId.\n" : "Ask them to confirm the right tab.\n");
-	return stop + `If needed, ask with tabs_show {"tabId":${id},"wait":true,"reason":"Complete human verification"}. Only after Continue, read_page {"tabId":${id}} to verify the result. Stop if still blocked and do not repeat the action.\n`;
+	if (!has("tabs_show")) return stop + "Ask them to finish in their browser.\n";
+	return stop + `If needed, ask with tabs_show {"tabId":${id},"wait":true,"reason":"Complete human verification"}. Only after Continue, read_page {"tabId":${id}} to verify the intended site, page and result. Stop on a mismatch or remaining challenge and do not repeat the action.\n`;
 }
 
 interface ContextResult {

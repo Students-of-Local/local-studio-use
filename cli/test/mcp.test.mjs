@@ -1543,7 +1543,9 @@ test("read_page suggests a human verification wait only for the right tab and vi
 				if (restricted) return assert.doesNotMatch(text, /tabs_show|tabs_context/);
 				assert.ok(text.includes('tabs_show {"tabId":41,"wait":true,"reason":"Complete human verification"}'));
 				assert.ok(text.includes('read_page {"tabId":41}'));
-				assert.match(text, /Continue.*verify.*do not repeat/i);
+				assert.match(text, /Only the user can complete it/);
+				assert.match(text, /Continue.*verify the intended site, page and result/);
+				assert.match(text, /Stop on a mismatch or remaining challenge.*do not repeat/i);
 			};
 			check(await read({ tabId: 41 }));
 			check(await read({ tabId: 41, since: "last" }));
@@ -1551,7 +1553,7 @@ test("read_page suggests a human verification wait only for the right tab and vi
 			for (const args of [{}, { tabId: -1 }]) {
 				const missing = await read(args);
 				assert.doesNotMatch(missing, /tabs_show/);
-				if (!restricted) assert.match(missing, /confirm.*tab/i);
+				assert.match(missing, /confirm.*tab/i);
 			}
 			for (const node of [{ ...prompt, visible: false }, { ...prompt, role: "link" }, { ...prompt, name: prompt.name + " on tab 75" }]) {
 				page.nodes = [node];
@@ -1562,6 +1564,39 @@ test("read_page suggests a human verification wait only for the right tab and vi
 			check(await read({ tabId: 41 }));
 			page.title += " on tab 75";
 			assert.match(await read({ tabId: 41 }), /^Page: Human verification on tab 75/);
+
+			if (restricted) continue;
+			Object.defineProperties(bridge, { connected: { value: true }, extensionConnected: { value: true } });
+			const snapshot = bridge.call;
+			for (const outcome of ["clear", "wrong site", "remains", "declined", "failed"]) {
+				page.title = "Human verification";
+				page.url = "https://example.org/lesson";
+				const hint = await read({ tabId: 41 });
+				const args = JSON.parse(hint.match(/tabs_show (\{[^}]+\})/)[1]);
+				const calls = [];
+				bridge.call = async (method, params, _timeout, options) => {
+					calls.push([method, params.tabId]);
+					if (method === "snapshot") return snapshot(method, params);
+					assert.equal(method, "handback");
+					assert.equal(options.retry, false);
+					assert.equal(params.reason, "Complete human verification");
+					if (outcome === "failed") throw new Error("Fixture interrupted");
+					if (outcome === "declined") return { status: "declined", text: "Declined" };
+					if (outcome !== "remains") page.title = "Lesson ready";
+					if (outcome === "wrong site") page.url = "https://other.example/lesson";
+					return { status: "continued", text: "The user pressed Continue on tab 41" };
+				};
+				const wait = await client.callTool({ name: "tabs_show", arguments: args });
+				const continued = wait.content[0].text.includes("pressed Continue");
+				assert.equal(continued, !["failed", "declined"].includes(outcome));
+				if (continued) {
+					const fresh = await read(JSON.parse(hint.match(/read_page (\{[^}]+\})/)[1]));
+					assert.equal(fresh.startsWith("Possible human verification"), outcome === "remains");
+					assert.equal(fresh.includes("Page: Lesson ready | https://example.org/lesson"), outcome === "clear");
+				}
+				assert.deepEqual(calls, continued ? [["handback", 41], ["snapshot", 41]] : [["handback", 41]]);
+				bridge.call = snapshot;
+			}
 		} finally {
 			await client.close();
 			bridge.close();
