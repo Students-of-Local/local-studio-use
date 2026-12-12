@@ -2009,3 +2009,42 @@ test("a nested ARIA name cannot mask a changed visible caption", async (t) => {
 	assert.throws(() => resolve(old.ref), /now shows something else/);
 	assert.notEqual((await read()).ref, old.ref);
 });
+
+for (const source of ["fixed ARIA", "referenced CSS", "SVG title", "editable role", "referenced select"]) {
+	test(`an action has a stable name and caption with ${source}`, async (t) => {
+		const { button, labels, read, resolve } = labelledPage(t);
+		delete button["aria-labelledby"];
+		let caption = "Archive";
+		const text = { nodeType: 1, localName: "span", ownerDocument: button.ownerDocument, textContent: "Draft" };
+		button.childNodes = [text];
+		button.ownerDocument.defaultView.getComputedStyle = (node, pseudo) => ({
+			display: node.localName === "title" ? "none" : "inline",
+			content: pseudo === "::before" && ((source === "fixed ARIA" && node === button) || (source === "referenced CSS" && node === text)) ? JSON.stringify(caption) : "none"
+		});
+		if (source === "fixed ARIA") button["aria-label"] = "Row action";
+		if (source === "referenced CSS") {
+			labels.set("action", text);
+			button["aria-labelledby"] = "action";
+			button.childNodes = [];
+			text.textContent = " message";
+		}
+		if (source === "SVG title") {
+			const svg = { nodeType: 1, localName: "svg", childNodes: [text] };
+			Object.assign(text, { localName: "title", parentElement: svg, textContent: caption });
+			button.childNodes = [svg];
+		}
+		if (source === "editable role") text.getAttribute = (n) => n === "role" ? " textbox " : null;
+		if (source === "referenced select") {
+			text.getRootNode = button.getRootNode;
+			text.getAttribute = (n) => n === "aria-labelledby" ? "choice" : null;
+			text.textContent = "";
+			labels.set("choice", { localName: "select", get selectedOptions() { throw new Error("unexpected selection read"); } });
+		}
+		const old = await read();
+		assert.equal(old.name, ({ "fixed ARIA": "Row action", "referenced CSS": "Archive message", "SVG title": "Archive" })[source] ?? "");
+		caption = "Delete";
+		if (source === "SVG title" || source === "editable role") text.textContent = caption;
+		if (source === "editable role" || source === "referenced select") assert.equal(resolve(old.ref), button);
+		else assert.throws(() => resolve(old.ref), /now shows something else/);
+	});
+}

@@ -356,7 +356,8 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 	const ids = a("aria-labelledby");
 	const aria = a("aria-label").trim();
 	const tag = el.tagName.toLowerCase();
-	const role = a("role").trim().split(/\s+/)[0];
+	const roleOf = (node: Element) => (node.getAttribute?.("role") ?? "").trim().split(/\s+/)[0];
+	const role = roleOf(el);
 	const editable =
 		tag === "input" ||
 		tag === "textarea" ||
@@ -388,7 +389,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 	let label = "";
 	let fromContents = false;
 	const nestedCaptions: string[] = [];
-	if (ids || native?.length || (action && !aria)) {
+	if (ids || native?.length || action) {
 		// Simple quoted CSS content only. Ignore images, counters and other expressions.
 		const generated = (node: Element, pseudo: string) => {
 			const style = node.ownerDocument?.defaultView?.getComputedStyle(node, pseudo);
@@ -399,7 +400,11 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 		};
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		const alternative = (target: Element, wrappedField?: Element, mode?: "contents" | "caption"): string => {
+		const alternative = (
+			target: Element,
+			wrappedField?: Element,
+			mode?: "contents" | "caption" | "nested",
+		): string => {
 			// An explicitly referenced hidden label still names a control. Within a visible
 			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
 			let includeHidden = false;
@@ -426,14 +431,15 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 					child !== el &&
 					((child as HTMLElement).isContentEditable ||
 						tag === "textarea" ||
-						child.getAttribute?.("role") === "textbox")
+						(mode && tag === "select") ||
+						/^(textbox|searchbox|combobox)$/.test(roleOf(child)))
 				)
 					continue;
 				const style = child.ownerDocument?.defaultView?.getComputedStyle(child);
 				const hidden =
 					child.getAttribute?.("aria-hidden")?.toLowerCase() === "true" ||
 					child.hasAttribute?.("hidden") ||
-					style?.display === "none" ||
+					(style?.display === "none" && !(tag === "title" && child.parentElement?.localName === "svg")) ||
 					style?.visibility === "hidden" ||
 					style?.visibility === "collapse";
 				if (child === target && !wrappedField) includeHidden = hidden;
@@ -449,7 +455,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 				const refs = mode === "contents" && child !== el && child.getAttribute?.("aria-labelledby");
 				const named =
 					mode !== "caption" && ((refs && referenced(child, refs)) || child.getAttribute?.("aria-label")?.trim());
-				if (mode && child !== el && !named && tag !== "img") {
+				if (action && child !== el && !named && tag !== "img") {
 					parts.push(generated(child, "::before"));
 					const after = generated(child, "::after");
 					if (after) pending.push(after);
@@ -478,7 +484,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 			return Array.from(new Set(ids.match(/[^\t\n\f\r ]+/g)))
 				.map((id) => {
 					const target = root.getElementById?.(id);
-					return target ? alternative(target) : "";
+					return target ? alternative(target, undefined, control === el ? undefined : "nested") : "";
 				})
 				.join(" ")
 				.replace(/\s+/g, " ")
@@ -491,9 +497,12 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 				.replace(/\s+/g, " ")
 				.trim();
 		}
-		if (action && !aria && !label) {
-			const body = el.childElementCount === 0 ? (el.textContent ?? "") : alternative(el, undefined, "contents");
-			label = (generated(el, "::before") + body + generated(el, "::after")).replace(/\s+/g, " ").trim();
+		if (action && (!labelOnly || (!aria && !label))) {
+			const mode = label || aria ? "caption" : "contents";
+			const body = el.childElementCount === 0 ? (el.textContent ?? "") : alternative(el, undefined, mode);
+			const rendered = (generated(el, "::before") + body + generated(el, "::after")).replace(/\s+/g, " ").trim();
+			if (mode === "caption") nestedCaptions.push(rendered);
+			else label = rendered;
 			fromContents = true;
 		}
 	}
@@ -531,7 +540,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 	if (row) {
 		const typed = (n: Node | null) => {
 			for (let p = n?.parentElement; p && p !== row; p = p.parentElement)
-				if ((p as HTMLElement).isContentEditable || p.getAttribute("role") === "textbox") return true;
+				if ((p as HTMLElement).isContentEditable || roleOf(p) === "textbox") return true;
 			return false;
 		};
 		const walk = el.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT);
