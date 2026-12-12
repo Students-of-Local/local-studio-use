@@ -110,7 +110,7 @@ function printOne(s: Described): void {
 	console.log(`${c.dim("Resume   ")} ${COMMAND_NAME} mcp --session ${s.name}`);
 	console.log();
 	if (!s.tabs?.length) console.log(`${sym.dot} No tabs.`);
-	for (const t of s.tabs ?? []) console.log(`${t.current ? c.amber("*") : " "} ${String(t.tabId).padEnd(10)} ${t.title.slice(0, 50).padEnd(50)} ${c.dim(t.url)}`);
+	for (const t of s.tabs ?? []) console.log(`${t.current ? c.cobalt("*") : " "} ${String(t.tabId).padEnd(10)} ${t.title.slice(0, 50).padEnd(50)} ${c.dim(t.url)}`);
 }
 
 async function listAll(client: BridgeClient, all: boolean, tabs: boolean): Promise<Described[]> {
@@ -211,7 +211,7 @@ export async function runTabs(args: string[], flags: { json: boolean }): Promise
 		for (const s of list) {
 			if (!s.tabs?.length) continue;
 			console.log(`\n${c.bold(s.name)} ${c.dim(s.group?.title ?? "")}`);
-			for (const t of s.tabs) console.log(`${t.current ? c.amber("*") : " "} ${String(t.tabId).padEnd(10)} ${t.title.slice(0, 50).padEnd(50)} ${c.dim(t.url)}`);
+			for (const t of s.tabs) console.log(`${t.current ? c.cobalt("*") : " "} ${String(t.tabId).padEnd(10)} ${t.title.slice(0, 50).padEnd(50)} ${c.dim(t.url)}`);
 		}
 		return 0;
 	});

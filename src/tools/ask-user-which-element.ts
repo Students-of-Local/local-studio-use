@@ -96,10 +96,10 @@ async function createElementPickerOverlay(message?: string) {
 		highlight.style.cssText = `
 		position: absolute;
 		pointer-events: none;
-		border: 2px solid #dc6f42;
-		background: rgba(220, 111, 66, 0.12);
+		border: 2px solid #346bf1;
+		background: rgba(52, 107, 241, 0.12);
 		transition: all 0.1s ease;
-		box-shadow: 0 0 0 1px rgba(220, 111, 66, 0.5);
+		box-shadow: 0 0 0 1px rgba(52, 107, 241, 0.5);
 	`;
 		overlay.appendChild(highlight);
 
@@ -108,8 +108,8 @@ async function createElementPickerOverlay(message?: string) {
 		tooltip.style.cssText = `
 		position: absolute;
 		pointer-events: none;
-		background: #1f151a;
-		color: #f3ebdd;
+		background: #111111;
+		color: #ececec;
 		padding: 8px 12px;
 		border-radius: 6px;
 		font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -130,8 +130,8 @@ async function createElementPickerOverlay(message?: string) {
 		top: 20px;
 		left: 50%;
 		transform: translateX(-50%);
-		background: #1f151a;
-		color: #f3ebdd;
+		background: #111111;
+		color: #ececec;
 		padding: 12px 24px;
 		border-radius: 8px;
 		font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -155,9 +155,9 @@ async function createElementPickerOverlay(message?: string) {
 		cancelButton.textContent = "Cancel (ESC)";
 		cancelButton.style.cssText = `
 		pointer-events: auto;
-		background: #2e2127;
+		background: #1c1c1e;
 		border: none;
-		color: #f3ebdd;
+		color: #ececec;
 		padding: 4px 12px;
 		border-radius: 4px;
 		font-size: 12px;
@@ -165,10 +165,10 @@ async function createElementPickerOverlay(message?: string) {
 		transition: background 0.2s;
 	`;
 		cancelButton.addEventListener("mouseenter", () => {
-			cancelButton.style.background = "#3b2a32";
+			cancelButton.style.background = "#2a2d33";
 		});
 		cancelButton.addEventListener("mouseleave", () => {
-			cancelButton.style.background = "#2e2127";
+			cancelButton.style.background = "#1c1c1e";
 		});
 		banner.appendChild(cancelButton);
 

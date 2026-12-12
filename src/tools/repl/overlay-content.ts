@@ -6,25 +6,25 @@ import { LOCAL_STUDIO_MARK_MONO } from "../../components/local-studio-svg.js";
  */
 const BAR_CSS = `
 .bar {
-	--bg: #fffdf9;
-	--fg: #1f1418;
-	--muted: #76655f;
-	--border: #eadfd0;
-	--mark: #b8512a;
-	--ring: #b8512a;
-	--danger: #b3261e;
+	--bg: #ffffff;
+	--fg: #1f2328;
+	--muted: #59636e;
+	--border: #d8dee4;
+	--mark: #1b4ed8;
+	--ring: #1b4ed8;
+	--danger: #cf222e;
 	--on-danger: #ffffff;
 	--shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 8px 24px -4px rgb(0 0 0 / 0.18);
 }
 @media (prefers-color-scheme: dark) {
 	.bar {
-		--bg: #1f151a;
-		--fg: #f3ebdd;
-		--muted: #9e8d89;
-		--border: #2a1d23;
-		--mark: #dc6f42;
-		--ring: #dc6f42;
-		--danger: #f26b6b;
+		--bg: #111111;
+		--fg: #ececec;
+		--muted: #8b949e;
+		--border: #22262c;
+		--mark: #346bf1;
+		--ring: #346bf1;
+		--danger: #f85149;
 		--on-danger: #000000;
 		--shadow: 0 8px 24px -4px rgb(0 0 0 / 0.45);
 	}
@@ -45,8 +45,8 @@ button { all: unset; box-sizing: border-box; flex: none; display: inline-flex; a
 	background: var(--danger); color: var(--on-danger); cursor: pointer; }
 button:hover { background: color-mix(in srgb, var(--danger) 90%, transparent); }
 button:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent); }
-/* A faint amber edge while the script runs, still, as the app's own window glow is. */
-.glow { position: absolute; inset: 0; box-shadow: inset 0 0 120px 20px rgb(220 111 66 / 0.14); }
+/* A faint cobalt edge while the script runs, still, matching the app's own window glow. */
+.glow { position: absolute; inset: 0; box-shadow: inset 0 0 120px 20px rgb(52 107 241 / 0.14); }
 `;
 
 /**

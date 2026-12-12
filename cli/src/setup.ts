@@ -34,7 +34,7 @@ export const UNATTENDED_TIMEOUT_S = 300;
 
 function step(n: number, title: string): void {
 	console.log();
-	console.log(`${c.amber(`${n}.`)} ${c.bold(title)}`);
+	console.log(`${c.cobalt(`${n}.`)} ${c.bold(title)}`);
 }
 
 function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -291,11 +291,11 @@ async function loadExtension(options: SetupOptions): Promise<Loaded> {
 		console.log(
 			box(
 				[
-					`${c.amber("1")}  Open ${c.bold("chrome://extensions")}, turn on ${c.bold("Developer mode")},`,
+					`${c.cobalt("1")}  Open ${c.bold("chrome://extensions")}, turn on ${c.bold("Developer mode")},`,
 					`   and click ${c.bold("Load unpacked")}.`,
-					`${c.amber("2")}  Pick this folder:`,
+					`${c.cobalt("2")}  Pick this folder:`,
 					`   ${c.cyan(dir)}`,
-					`${c.amber("3")}  Optional: click ${c.bold("Details")} on Local Studio and turn on`,
+					`${c.cobalt("3")}  Optional: click ${c.bold("Details")} on Local Studio and turn on`,
 					`   ${c.bold("Allow user scripts")} (faster page scripts).`,
 				],
 				"One step in your browser",
@@ -339,7 +339,7 @@ async function loadExtension(options: SetupOptions): Promise<Loaded> {
 			console.log(`  ${sym.ok} ${c.bold("Connected.")} Local Studio can reach your browser ${c.dim(`(${p.version ?? "unknown version"})`)}.`);
 			return "connected";
 		}
-		if (live) process.stdout.write(`\r  ${c.amber(frames[frame++ % frames.length])} Waiting for the extension to connect ${c.dim("(Ctrl+C to stop)")}`);
+		if (live) process.stdout.write(`\r  ${c.cobalt(frames[frame++ % frames.length])} Waiting for the extension to connect ${c.dim("(Ctrl+C to stop)")}`);
 		await new Promise((r) => setTimeout(r, 1000));
 	}
 	if (live) process.stdout.write("\r\x1b[2K");
