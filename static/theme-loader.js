@@ -1,8 +1,8 @@
 // Apply theme immediately to prevent white flash
 // This runs before any other scripts or CSS
 (function() {
-	// Dark unless the person chose light or "Match system" (src/appearance/mode.ts).
-	const theme = localStorage.getItem('theme') || 'dark';
+	// The person's mode, else the one the panel last drew (a host theme's or the pages', src/appearance/mode.ts), else dark.
+	const theme = localStorage.getItem('theme') || localStorage.getItem('theme-drawn') || 'dark';
 	if (theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
 		document.documentElement.classList.add('dark');
 	}
