@@ -2048,3 +2048,67 @@ for (const source of ["fixed ARIA", "referenced CSS", "SVG title", "editable rol
 		else assert.throws(() => resolve(old.ref), /now shows something else/);
 	});
 }
+
+test("a ranked slice measures only its surviving controls, at their current positions", async (t) => {
+	const { page, button } = labelledPage(t);
+	delete button["aria-labelledby"];
+	const opts = { filter: "interactive", rank: true, maxNodes: 10 };
+	for (const size of [30, 500]) {
+		let reads = 0, scans = 0;
+		const buttons = Array.from({ length: size }, (_, i) => ({
+			...button, top: 2000 + 30 * i, textContent: "Slot " + i,
+			getBoundingClientRect() {
+				reads++;
+				return { left: 10, top: this.top, width: 80, height: 30 };
+			},
+		}));
+		page.document.querySelectorAll = (selector) => {
+			if (selector !== "*") scans++;
+			return buttons;
+		};
+		const first = await snapshot(83, opts);
+		assert.equal(first.ranked.total, size);
+		const initial = reads;
+		reads = scans = 0;
+		buttons[10].top = 37;
+		buttons[10].textContent = "Moved";
+		buttons[11].isConnected = false;
+		const rest = await snapshot(83, { ...opts, offset: 10, snapshot: first.ranked.snapshot });
+		assert.equal(rest.nodes[0].name, "Moved");
+		assert.equal(rest.nodes[0].y, 52);
+		assert.equal(rest.nodes[0].visible, true);
+		assert.equal(rest.nodes[1].name, "Slot 12");
+		assert.equal(rest.ranked.next, 20);
+		assert.deepEqual(Array.from(rest.ranked.positions), [10, 12, 13, 14, 15, 16, 17, 18, 19]);
+		assert.deepEqual({ initial, scans, reads }, { initial: size, scans: 0, reads: 9 });
+	}
+});
+
+test("controls share a row hash only during a read, and an action checks the row again", async (t) => {
+	const { page, button, resolve } = labelledPage(t);
+	let walks = 0;
+	page.NodeFilter = { SHOW_TEXT: 4 };
+	page.document.createTreeWalker = (row) => {
+		walks++;
+		let text = { parentElement: row, nodeValue: row.textContent };
+		return { nextNode() { const n = text; text = null; return n; } };
+	};
+	const rows = ["Alpha", "Beta"].map((textContent) => ({
+		textContent, getAttribute: () => null, closest() { return this; },
+	}));
+	const buttons = rows.flatMap((parentElement) => Array.from({ length: 20 }, () => ({ ...button, parentElement })));
+	page.document.querySelectorAll = () => buttons;
+	const read = () => snapshot(83, { filter: "interactive" });
+	const first = await read();
+	assert.equal(first.nodes.length, 40);
+	const initial = walks;
+	for (const i of [0, 1, 20, 21]) assert.equal(resolve(first.nodes[i].ref), buttons[i]);
+	rows[0].textContent = "Gamma";
+	for (const i of [0, 1]) assert.throws(() => resolve(first.nodes[i].ref), /now shows something else/);
+	for (const i of [20, 21]) assert.equal(resolve(first.nodes[i].ref), buttons[i]);
+	walks = 0;
+	const second = await read();
+	for (const i of [0, 1]) assert.notEqual(first.nodes[i].ref, second.nodes[i].ref);
+	for (const i of [20, 21]) assert.equal(first.nodes[i].ref, second.nodes[i].ref);
+	assert.deepEqual([initial, walks], [2, 2]);
+});

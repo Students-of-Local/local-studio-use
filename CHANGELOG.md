@@ -24,6 +24,7 @@
   `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
+- Browser reads long tables faster and measures only the requested controls on later ranked pages.
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
 - Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe runs through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.
