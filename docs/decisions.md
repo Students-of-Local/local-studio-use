@@ -2514,3 +2514,20 @@ or open things".
   Words over nineteen screens went from 3433 to 2604 and font sizes from seven to six.
 
 **Proof.** `test/model-pick.test.mjs`, `test/panel-ui.test.mjs`, `cli/test/e2e-panel.test.mjs`.
+
+## D77. A rebuilt control must still match the original target
+
+**Problem.** A list can replace one receipt link with another labeled "Open receipt". Matching only the role,
+name and nearby text in D51 lets the new destination take the first link's ref.
+
+**Decision.** Check the same fingerprint used for a live control before accepting a match by role, name and row.
+Keep that fingerprint with the existing recovery metadata when the original node disappears. If it differs,
+ask for a fresh read. An HTML id change alone still allows recovery.
+
+**Proof.** The rebuilt link and row key cases in `test/frames.test.mjs`.
+
+## D78. Temporary local sessions get two minutes to reconnect
+
+Start the timer after the final disconnect and outstanding calls. Reconnect to reset it. Creation records
+and deadlines survive worker restarts in session storage. Browser restarts and extension updates clear both.
+Recheck ownership and activity before each close. See `test/bridge-clients.test.mjs` and `cli/test/sessions.test.mjs`.

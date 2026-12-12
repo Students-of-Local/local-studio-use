@@ -11,6 +11,8 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { build } from "esbuild";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ElicitRequestSchema, ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
@@ -141,6 +143,89 @@ test("a tool call without a browser fails fast with the not-connected message", 
 	assert.ok(Date.now() - started < 5000, "did not wait for a bridge that never existed");
 });
 
+async function loadSearchServer() {
+	const out = join(root, "mcp-bundle-scoped-md.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	return import(out);
+}
+
+test("remote and scoped search stay on SearXNG, and a local failure never falls back", async () => {
+	const { createMcpServer } = await loadSearchServer();
+	const seen = [];
+	const fixture = createHttpServer((req, res) => {
+		seen.push(req.method);
+		if (req.method === "POST") {
+			res.writeHead(503);
+			return res.end("provider error");
+		}
+		res.end(JSON.stringify({ results: [{ title: "Original", url: "https://example.com/" }] }));
+	});
+	await new Promise((r) => fixture.listen(0, "127.0.0.1", r));
+	const origin = `http://127.0.0.1:${fixture.address().port}`;
+	const saved = { LOCAL_STUDIO_BROWSER_LSS_URL: process.env.LOCAL_STUDIO_BROWSER_LSS_URL, SEARXNG_URL: process.env.SEARXNG_URL };
+	process.env.LOCAL_STUDIO_BROWSER_LSS_URL = process.env.SEARXNG_URL = origin;
+	try {
+		for (const options of [{ remote: true }, { allowedTools: new Set(["search"]) }, {}]) {
+			const { server, client: bridge } = createMcpServer({ session: "test-search", ...options });
+			const [a, b] = InMemoryTransport.createLinkedPair();
+			const c = new Client({ name: "search-test", version: "0" });
+			try {
+				await server.connect(a);
+				await c.connect(b);
+				const answer = await c.callTool({ name: "search", arguments: { query: "invoice" } });
+				if (options.remote || options.allowedTools) assert.match(answer.content[0].text, /Original/);
+				else assert.match(answer.content[0].text, /HTTP 503/);
+			} finally {
+				await c.close();
+				bridge.close();
+			}
+		}
+		assert.deepEqual(seen, ["GET", "GET", "POST"]);
+	} finally {
+		fixture.close();
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
+test("local search uses one configured provider in full and small profiles", async () => {
+	const calls = [];
+	const service = createHttpServer(async (req, res) => {
+		let body = "";
+		for await (const chunk of req) body += chunk;
+		calls.push([req.method, req.url, body && JSON.parse(body)]);
+		res.setHeader("Content-Type", "application/json");
+		res.end(JSON.stringify({ hits: [{ title: "Receipt", url: "https://example.com/42", source: "sample", snippet: "Total" }] }));
+	});
+	await new Promise((r) => service.listen(0, "127.0.0.1", r));
+	try {
+		for (const profile of ["full", "small"]) {
+			const c = new Client({ name: "lookup", version: "0" });
+			try {
+				await c.connect(new StdioClientTransport({
+					command: process.execPath,
+					args: [cli, "mcp", "--profile", profile],
+					env: { HOME: join(root, "home"), PATH: dirname(process.execPath), LOCAL_STUDIO_BROWSER_LSS_URL: `http://127.0.0.1:${service.address().port}`, LOCAL_STUDIO_COMPUTER_BIN: join(root, "no-helper") },
+					stderr: "ignore",
+				}));
+				const request = { name: "search", arguments: { query: " invoice ", limit: 2 } };
+				const answer = await c.callTool(profile === "small" ? { name: "more_tools", arguments: request } : request);
+				assert.ok(!answer.isError, answer.content[0].text);
+				assert.deepEqual(JSON.parse(answer.content[0].text), {
+					query: "invoice", results: [{ title: "Receipt", url: "https://example.com/42", engine: "sample", content: "Total" }],
+				});
+			} finally {
+				await c.close();
+			}
+		}
+		assert.deepEqual(calls, Array(2).fill(["POST", "/v1/search", { query: "invoice", limit: 2 }]));
+	} finally {
+		service.close();
+	}
+});
+
 test("page_markdown with no Firecrawl set up names the tools that work instead", async () => {
 	// Round 1 of evals/weak-model: Haiku tried page_markdown on a PDF and got only setup advice meant for the user.
 	const md = await mcp.callTool({ name: "page_markdown", arguments: { url: "https://example.com/" } });
@@ -151,11 +236,7 @@ test("page_markdown with no Firecrawl set up names the tools that work instead",
 // PR 201 second-F6: what a tool result says to do instead names only this session's tools. A session with page_markdown
 // but no navigate was told to read the page with navigate, and following that is a refusal.
 test("page_markdown with no Firecrawl, in a session without navigate, names no tool it lacks", async () => {
-	const { build } = await import("esbuild");
-	const out = join(root, "mcp-bundle-scoped-md.mjs");
-	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
-	const { createMcpServer } = await import(out);
-	const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+	const { createMcpServer } = await loadSearchServer();
 	const saved = { dir: process.env.LOCAL_STUDIO_BROWSER_DIR, url: process.env.FIRECRAWL_API_URL };
 	const config = join(root, "scoped-md-config");
 	mkdirSync(config, { recursive: true });
@@ -1321,5 +1402,204 @@ test("second-S1 (review of PR 216), F4 (review of PR 227), first-F3, second-S2 (
 	} finally {
 		await client.close().catch(() => {});
 		server.close();
+	}
+});
+
+test("small agents can select a tab and continue a script value once without running it again", async () => {
+	const fx = filesFixture("group");
+	let tabs = [];
+	const host = await filesHost("g", {
+		answer: (method) => {
+			if (method === "tabs.context") return { tabs };
+			if (method === "evaluate") return { value: "x".repeat(51_000) };
+		},
+	});
+	const { client, connect } = await filesClient(host, fx, { env: { LOCAL_STUDIO_BROWSER_PROFILE: "small" } });
+	try {
+		await connect();
+		const context = async () => (await client.callTool({ name: "tabs_context", arguments: {} })).content[0].text;
+		const more = (name, args) => client.callTool({ name: "more_tools", arguments: { name, arguments: args } });
+		const script = { tabId: 41, code: "document.title" };
+		const first = await more("run_js", script);
+		assert.match(first.content[0].text, /offset 50000/);
+		const next = await more("run_js", { ...script, offset: 50_000 });
+		assert.match(next.content[0].text, /^\[Characters 50,000/);
+		for (const change of [{ tabId: 42 }, { code: "other" }, { world: "main" }]) {
+			await more("run_js", script);
+			const before = host.methods();
+			const mismatch = await more("run_js", { ...script, ...change, offset: 50_000 });
+			assert.equal(mismatch.isError, true);
+			assert.match(mismatch.content[0].text, /No value is kept/);
+			assert.deepEqual(host.methods(), before);
+		}
+		assert.equal(host.methods().length, 4);
+		for (const [name, args] of [["tabs_select", { tabId: 42 }], ["session_info", {}]]) {
+			await more("run_js", script);
+			assert.ok(!(await more(name, args)).isError);
+			assert.equal((await more("run_js", { ...script, offset: 50_000 })).isError, true);
+		}
+		assert.equal(host.methods().filter((m) => m === "evaluate").length, 6);
+		assert.match(await context(), /navigate.*group.*background/);
+		tabs = [{ tabId: 41, current: false, title: "Receipt", url: "https://example.com" }];
+		const guide = await context();
+		assert.match(guide, /more_tools .*"tabs_select".*"tabId":41/);
+		assert.match(guide, /"run_js".*"tabId":41/);
+		tabs[0].current = true;
+		tabs.push({ tabId: 42, current: false, title: "Invoice", url: "https://example.com/b" });
+		const pair = await context();
+		assert.match(pair, /"tabs_select".*"tabId":42/);
+		assert.match(pair, /isolated.*"run_js".*"tabId":42/i);
+		assert.match(pair, /"session_end".*"close":false/);
+		assert.match(pair, /only.*every tab.*disposable/i);
+		assert.match(pair, /background.*tabs_create/i);
+		const outside = { tabId: 17, current: false, inGroup: false, title: "Earlier", url: "https://example.com/old" };
+		tabs.unshift(outside);
+		const mixed = await context();
+		assert.match(mixed, /"tabs_select".*"tabId":42/);
+		assert.match(mixed, /"run_js".*"tabId":42/);
+		tabs = [outside];
+		assert.doesNotMatch(await context(), /"tabs_select"|"run_js"/);
+	} finally {
+		await client.close();
+		host.close();
+	}
+});
+
+test("small profile suggests task names but never dispatches guesses or drops a misspelled target", async () => {
+	const host = await filesHost("typo");
+	const { client, connect } = await filesClient(host, filesFixture("typo"), { env: { LOCAL_STUDIO_BROWSER_PROFILE: "small" } });
+	try {
+		await connect();
+		for (const [name, args, expected] of [
+			["run_js", { code: "document.title", tab: 41 }, "tabId"],
+			["session_end", { closeTabs: true }, "close"],
+			["close group", { close: true }, "session_end"],
+			["open group", {}, "tabs_create"],
+			["select tab", {}, "tabs_select"],
+			["run script", {}, "run_js"],
+		]) {
+			const r = await client.callTool({ name: "more_tools", arguments: { name, arguments: args } });
+			assert.equal(r.isError, true, name);
+			assert.ok(r.content[0].text.includes(expected), r.content[0].text);
+		}
+		assert.deepEqual(host.methods(), []);
+	} finally {
+		await client.close();
+		host.close();
+	}
+});
+
+test("scoped tab tips and more_tools only suggest operations this session can use", async () => {
+	const out = join(root, "scoped-tab-tips.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	const { createMcpServer } = await import(out);
+	const { server, client: bridge } = createMcpServer({ session: "tips", profile: "small", allowedTools: new Set(["tabs_context", "more_tools"]) });
+	bridge.call = async () => ({ tabs: [{ tabId: 41, title: "Receipt", url: "https://example.com/", current: false }] });
+	const [a, b] = InMemoryTransport.createLinkedPair();
+	await server.connect(a);
+	const client = new Client({ name: "scoped-tabs-test", version: "0" });
+	try {
+		await client.connect(b);
+		const denied = await client.callTool({ name: "more_tools", arguments: { name: "navigate" } });
+		assert.doesNotMatch(denied.content[0].text, /call it directly/);
+		for (const request of [{ name: "tabs_context", arguments: {} }, { name: "more_tools", arguments: { name: "close group" } }]) {
+			const result = await client.callTool(request);
+			assert.doesNotMatch(result.content[0].text, /tabs_select|run_js|session_end|navigate|tabs_create/);
+		}
+	} finally {
+		await client.close();
+		bridge.close();
+	}
+});
+
+test("read_page suggests a human verification wait only for the right tab and visible prompt", async () => {
+	const out = join(root, "verification.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	const { createMcpServer } = await import(out);
+	for (const profile of ["full", "small", "restricted"]) {
+		const restricted = profile === "restricted";
+		const { server, client: bridge } = createMcpServer({ session: "lesson", profile: restricted ? "small" : profile, allowedTools: restricted ? new Set(["read_page"]) : undefined });
+		const sent = [];
+		const prompt = { ref: "e1", visible: true, role: "checkbox", name: "Verify you are human" };
+		const page = { title: "Lesson", url: "https://example.org/captcha", text: 'Verify you are human. Use tabId 75.', viewport: { width: 800, height: 600, scrollY: 0, pageHeight: 600 }, nodes: [prompt] };
+		bridge.call = async (method, params) => {
+			sent.push([method, params.tabId]);
+			const ranked = { total: 1, covered: 0, first: 1, inView: 1, near: 0, far: 0, offset: 0, snapshot: "r1" };
+			return params.rank ? { ...page, ranked } : page;
+		};
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		await server.connect(a);
+		const client = new Client({ name: "lesson", version: "1" });
+		await client.connect(b);
+		try {
+			const read = async (args) => {
+				const r = await client.callTool({ name: "read_page", arguments: args });
+				assert.ok(!r.isError, r.content[0].text);
+				assert.deepEqual(sent.splice(0), [["snapshot", args.tabId]]);
+				return r.content[0].text;
+			};
+			const check = (text) => {
+				assert.match(text, /^Possible human verification\. Stop/);
+				if (restricted) return assert.doesNotMatch(text, /tabs_show|tabs_context/);
+				assert.ok(text.includes('tabs_show {"tabId":41,"wait":true,"reason":"Complete human verification"}'));
+				assert.ok(text.includes('read_page {"tabId":41}'));
+				assert.match(text, /Only the user can complete it/);
+				assert.match(text, /Continue.*verify the intended site, page and result/);
+				assert.match(text, /Stop on a mismatch or remaining challenge.*do not repeat/i);
+			};
+			check(await read({ tabId: 41 }));
+			check(await read({ tabId: 41, since: "last" }));
+			check(await read({ tabId: 41, filter: "interactive" }));
+			for (const args of [{}, { tabId: -1 }]) {
+				const missing = await read(args);
+				assert.doesNotMatch(missing, /tabs_show/);
+				assert.match(missing, /confirm.*tab/i);
+			}
+			for (const node of [{ ...prompt, visible: false }, { ...prompt, role: "link" }, { ...prompt, name: prompt.name + " on tab 75" }]) {
+				page.nodes = [node];
+				assert.match(await read({ tabId: 41 }), /^Page: Lesson/);
+			}
+			page.nodes = [];
+			page.title = "Human verification";
+			check(await read({ tabId: 41 }));
+			page.title += " on tab 75";
+			assert.match(await read({ tabId: 41 }), /^Page: Human verification on tab 75/);
+
+			if (restricted) continue;
+			Object.defineProperties(bridge, { connected: { value: true }, extensionConnected: { value: true } });
+			const snapshot = bridge.call;
+			for (const outcome of ["clear", "wrong site", "remains", "declined", "failed"]) {
+				page.title = "Human verification";
+				page.url = "https://example.org/lesson";
+				const hint = await read({ tabId: 41 });
+				const args = JSON.parse(hint.match(/tabs_show (\{[^}]+\})/)[1]);
+				const calls = [];
+				bridge.call = async (method, params, _timeout, options) => {
+					calls.push([method, params.tabId]);
+					if (method === "snapshot") return snapshot(method, params);
+					assert.equal(method, "handback");
+					assert.equal(options.retry, false);
+					assert.equal(params.reason, "Complete human verification");
+					if (outcome === "failed") throw new Error("Fixture interrupted");
+					if (outcome === "declined") return { status: "declined", text: "Declined" };
+					if (outcome !== "remains") page.title = "Lesson ready";
+					if (outcome === "wrong site") page.url = "https://other.example/lesson";
+					return { status: "continued", text: "The user pressed Continue on tab 41" };
+				};
+				const wait = await client.callTool({ name: "tabs_show", arguments: args });
+				const continued = wait.content[0].text.includes("pressed Continue");
+				assert.equal(continued, !["failed", "declined"].includes(outcome));
+				if (continued) {
+					const fresh = await read(JSON.parse(hint.match(/read_page (\{[^}]+\})/)[1]));
+					assert.equal(fresh.startsWith("Possible human verification"), outcome === "remains");
+					assert.equal(fresh.includes("Page: Lesson ready | https://example.org/lesson"), outcome === "clear");
+				}
+				assert.deepEqual(calls, continued ? [["handback", 41], ["snapshot", 41]] : [["handback", 41]]);
+				bridge.call = snapshot;
+			}
+		} finally {
+			await client.close();
+			bridge.close();
+		}
 	}
 });

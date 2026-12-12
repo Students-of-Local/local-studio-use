@@ -45,7 +45,7 @@ export interface TabInfo {
 	inGroup: boolean;
 }
 
-interface PersistedSession {
+interface PersistedSession extends SessionMeta {
 	id: string;
 	label: string;
 	color: `${chrome.tabGroups.Color}`;
@@ -57,6 +57,8 @@ interface PersistedSession {
 	homeTabId?: number;
 	/** Last time a tool touched the session (ms since epoch); drives cleanup of abandoned sessions. */
 	lastUsedAt?: number;
+	/** Veto only: an old deadline we could not erase from session storage on reconnect. */
+	cancelledDeparture?: number;
 	/**
 	 * Tabs handed back to the user (tab id -> ms since epoch). Reconcile's group scan must not
 	 * re-adopt one that is still in the group while release ungroups it.
@@ -64,10 +66,6 @@ interface PersistedSession {
 	released?: Record<number, number>;
 	/** When the session was first stored (ms since epoch). Absent on records from before 1.2. */
 	createdAt?: number;
-	/** Bridge sessions: the harness ("claude", "codex"), the project it works in, and its name. */
-	agent?: string;
-	project?: string;
-	name?: string;
 	/** A label the agent chose for its group (session_info), shown after the agent's name. */
 	agentLabel?: string;
 	/**
@@ -86,6 +84,8 @@ interface PersistedSession {
 
 /** Who and what a bridge session serves, for its group title and `local-studio-browser sessions`. */
 export interface SessionMeta {
+	/** Explicitly named, remote or otherwise outside automatic cleanup. Only ever set. */
+	keepOnDisconnect?: true;
 	agent?: string;
 	project?: string;
 	name?: string;
@@ -352,9 +352,133 @@ function isBlankUrl(url: string | undefined): boolean {
 	);
 }
 
+// A tab number is unique only until the browser restarts. A local session record alone
+// must never authorize closing a tab, even a blank one left over from an older release.
+const createdKey = (id: number) => `agent-created:${id}`;
+const departureKey = (id: string) => `agent-left:${id}`;
+type LiveSessions = { has(id: string, tabId?: number): boolean };
+type CreatedTab = { owner: string; group: number; window: number; accessed: number };
+
+// A gesture may arrive during an asynchronous read, before storage has caught up.
+const tabOrigin = new Map<number, "joining" | "claimed" | number>();
+
+// The first group event can precede the group() reply. Later moves, even directly
+// to another group or before this worker has seen a proof, revoke ownership at once.
+function observeGroup(id: number, group: number): void {
+	const first = tabOrigin.get(id);
+	if (first === "joining" && group >= 0) tabOrigin.set(id, group);
+	else if (first !== group) protectTab(id);
+}
+
+function protectTab(id: number): void {
+	if (tabOrigin.get(id) === "claimed") return;
+	tabOrigin.set(id, "claimed");
+	void chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
+}
+
+export function watchAgentTabs(): void {
+	tabOrigin.clear();
+	chrome.tabs.onActivated.addListener(({ tabId }) => protectTab(tabId));
+	// Moving a whole group between windows can leave every tab's group id unchanged.
+	chrome.tabs.onDetached.addListener(protectTab);
+	chrome.tabs.onAttached.addListener(protectTab);
+	chrome.tabs.onRemoved.addListener((id) => {
+		tabOrigin.delete(id);
+		void chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
+	});
+	chrome.tabs.onUpdated.addListener((id, change) => {
+		if (change.pinned || change.audible) protectTab(id);
+		else if (change.groupId !== undefined) observeGroup(id, change.groupId);
+	});
+}
+
+// A host can drop while cancellation is still queued or storage is unavailable.
+// Never treat that loss of the live client as permission to use the old deadline.
+const cancelling = new Set<string>();
+
+/** Serialize reconnect with departure, including a reconnect that never calls a tool. */
+export function clientLifetime(id: string, mode: "resume" | "keep" | number, live: LiveSessions): Promise<boolean> {
+	if (mode === "keep")
+		return mutateTable(({ table }) => {
+			if (table[id]) table[id].keepOnDisconnect = true;
+			return false;
+		});
+	if (mode === "resume") cancelling.add(id);
+	return withTableLock(async () => {
+		const key = departureKey(id);
+		if (mode === "resume") {
+			try {
+				await chrome.storage.session.remove(key);
+			} catch {
+				// Retry once, then overwrite the stale deadline if removing it still fails.
+				await chrome.storage.session.remove(key).catch(() => chrome.storage.session.set({ [key]: null }));
+			}
+			cancelling.delete(id);
+			return false;
+		}
+		const s = (await readTable())[id];
+		if (!s?.tabIds.length || s.keepOnDisconnect || live.has(id)) return false;
+		try {
+			await chrome.storage.session.set({ [key]: mode });
+		} catch {
+			// Retry once under the same ownership lock, with the original deadline.
+			if (live.has(id)) return false;
+			await chrome.storage.session.set({ [key]: mode });
+		}
+		cancelling.delete(id);
+		return true;
+	}).catch(async (error) => {
+		if (mode === "resume") {
+			// If all session writes failed, protect a cold worker too. A local record
+			// can veto a specific timer, never authorize a close.
+			await mutateTable(async ({ table }) => {
+				const s = table[id];
+				if (!s) return;
+				const key = departureKey(id);
+				const data = await chrome.storage.session.get(key).catch(() => undefined);
+				if (!data) s.keepOnDisconnect = true;
+				else if (typeof data[key] === "number") s.cancelledDeparture = data[key];
+			});
+		}
+		throw error;
+	});
+}
+
+async function closeDeparted(owner: string, id: number, live: LiveSessions): Promise<boolean> {
+	return withTableLock(async () => {
+		const table = await readTable();
+		const s = table[owner];
+		if (!s?.tabIds.includes(id) || s.keepOnDisconnect || !s.grouped?.includes(id)) return false;
+		if (s.loose?.includes(id) || s.released?.[id] !== undefined || s.groupId === undefined) return false;
+		if (ownedElsewhere(table, owner, id)) return false;
+		for (const other of Object.values(table))
+			if (other.homeTabId === id || (other.id !== owner && other.groupId === s.groupId)) return false;
+		const data = await chrome.storage.session.get([createdKey(id), departureKey(owner)]);
+		const proof = data[createdKey(id)] as CreatedTab | undefined;
+		const due = data[departureKey(owner)];
+		if (s.cancelledDeparture !== undefined && s.cancelledDeparture === due) return false;
+		if (proof?.owner !== owner || proof.group !== s.groupId || proof.window !== s.windowId) return false;
+		const tab = await chrome.tabs.get(id);
+		if (tab.id !== id || tab.groupId !== proof.group || tab.windowId !== proof.window) return false;
+		if (tab.active !== false || tab.pinned !== false || tab.audible) return false;
+		if (!Number.isFinite(proof.accessed) || tab.lastAccessed !== proof.accessed) return false;
+		if (tabOrigin.get(id) === "claimed" || cancelling.has(owner) || live.has(owner, id)) return false;
+		// A direct session with no bridge client retains the old blank-only sweep.
+		if (s.agent ? !(typeof due === "number" && due <= Date.now()) : !isBlankUrl(tab.url ?? tab.pendingUrl))
+			return false;
+		const done = touch(id);
+		try {
+			await chrome.tabs.remove(id);
+			return true;
+		} finally {
+			done();
+		}
+	}).catch(() => false);
+}
+
 /**
  * Tidy the session table. Dead tab ids are dropped everywhere. Bridge sessions whose
- * client is gone (`liveIds` lacks them) lose their blank tabs, are forgotten once they
+ * last client left lose eligible tabs after a grace period, are forgotten once they
  * own nothing, and have their group collapsed after `idleMs` so finished agent work
  * stops cluttering the tab strip (one click on the group closes it). Side-panel sessions
  * are left alone apart from dead ids: their tabs are the user's.
@@ -363,7 +487,7 @@ function isBlankUrl(url: string | undefined): boolean {
  * it saw dead: a tab another context adds while this runs is kept.
  */
 export async function pruneSessions(
-	liveIds: Set<string>,
+	liveIds: LiveSessions,
 	idleMs = 30 * 60 * 1000,
 ): Promise<{
 	dropped: number;
@@ -385,17 +509,17 @@ export async function pruneSessions(
 		for (const id of s.tabIds) if (!liveTabs.has(id)) dead.add(id);
 		if (s.homeTabId !== undefined && !liveTabs.has(s.homeTabId)) dead.add(s.homeTabId);
 	}
-	// Blank tabs of abandoned bridge sessions get closed (outside the lock: tab calls are slow).
+	// Only enter the ownership lock for a candidate. Re-read its proof and live client
+	// status inside the lock, immediately before dispatching the removal.
 	let closedTabs = 0;
+	const keys = Object.values(snapshot).flatMap((s) => [departureKey(s.id), ...s.tabIds.map(createdKey)]);
+	const markers: Record<string, unknown> = await chrome.storage.session.get(keys).catch(() => ({}));
 	for (const s of Object.values(snapshot)) {
-		if (!s.id.startsWith("bridge-") || liveIds.has(s.id)) continue;
+		if (!isAgentSession(s.id) || s.keepOnDisconnect || liveIds.has(s.id)) continue;
+		const due = markers[departureKey(s.id)];
+		if (s.agent && !(typeof due === "number" && due <= Date.now())) continue;
 		for (const id of s.tabIds) {
-			const tab = liveTabs.get(id);
-			if (!tab || !isBlankUrl(tab.url ?? tab.pendingUrl) || tab.active) continue;
-			// Local Studio's own cleanup, not the user closing the group.
-			const done = touch(id);
-			await chrome.tabs.remove(id).catch(() => undefined);
-			done();
+			if (dead.has(id) || !markers[createdKey(id)] || !(await closeDeparted(s.id, id, liveIds))) continue;
 			dead.add(id);
 			closedTabs++;
 		}
@@ -403,7 +527,7 @@ export async function pruneSessions(
 	const now = Date.now();
 	const toCollapse: number[] = [];
 	const droppedIds: string[] = [];
-	await mutateTable(({ table }) => {
+	await mutateTable(async ({ table }) => {
 		for (const s of Object.values(table)) {
 			s.tabIds = s.tabIds.filter((id) => !dead.has(id));
 			fixCurrent(s);
@@ -423,6 +547,7 @@ export async function pruneSessions(
 				droppedIds.push(s.id);
 			}
 		}
+		if (droppedIds.length) await chrome.storage.session.remove(droppedIds.map(departureKey)).catch(() => undefined);
 	});
 	// Instances stay: a client may hold one, and its next write recreates the entry.
 	for (const groupId of toCollapse) {
@@ -713,6 +838,7 @@ export class BrowserSession {
 			if (!state) return;
 			delete table[oldId];
 			state.id = newId;
+			if (isAgentSession(newId)) state.keepOnDisconnect = true;
 			table[newId] = state;
 			renames[oldId] = { to: newId, at: now };
 			const inst = instances.get(oldId);
@@ -796,6 +922,7 @@ export class BrowserSession {
 
 	/** The user moved one of this agent's tabs out of its group: hand it over and tell the agent. */
 	async userTook(tabId: number, tab?: chrome.tabs.Tab): Promise<void> {
+		protectTab(tabId);
 		await this.refresh();
 		if (!this.state.tabIds.includes(tabId)) return;
 		await this.update((s) => {
@@ -997,7 +1124,18 @@ export class BrowserSession {
 		const windowId = await this.targetWindowId();
 		const tab = await chrome.tabs.create({ url: url ?? "about:blank", windowId, active: false });
 		if (tab.id === undefined) throw new Error("Failed to create tab");
-		await this.adopt(tab.id);
+		const { id, lastAccessed: accessed } = tab;
+		const track = isAgentSession(this.id) && !this.state.keepOnDisconnect && !tab.active;
+		if (track && !tabOrigin.has(id)) tabOrigin.set(id, "joining");
+		await this.adopt(id);
+		const { id: owner, groupId: group, keepOnDisconnect } = this.state;
+		if (!track || keepOnDisconnect || group === undefined || !this.state.grouped?.includes(id)) return tab;
+		if (typeof accessed !== "number" || !Number.isFinite(accessed)) return tab;
+		observeGroup(id, group);
+		if (tabOrigin.get(id) !== group) return tab;
+		const proof: CreatedTab = { owner, group, window: tab.windowId, accessed };
+		await chrome.storage.session.set({ [createdKey(id)]: proof }).catch(() => undefined);
+		if (tabOrigin.get(id) !== group) await chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
 		return tab;
 	}
 
@@ -1056,6 +1194,7 @@ export class BrowserSession {
 
 	/** Release a tab without closing it. */
 	async release(tabId: number, options: { clearCurrent?: boolean } = {}): Promise<void> {
+		protectTab(tabId);
 		const done = touch(tabId);
 		let loose = false;
 		await this.update((s) => {
@@ -1289,6 +1428,7 @@ export class BrowserSession {
 		if (!this.state.tabIds.includes(id)) throw new Error(`Tab ${id} is not owned by this session`);
 		const tab = await tabExists(id);
 		if (!tab) return;
+		protectTab(id);
 		await releaseAgentViewport(id);
 		await chrome.tabs.update(id, { active: true });
 		await chrome.windows.update(tab.windowId, { focused: true });

@@ -62,7 +62,25 @@ public enum RunSteps {
         return out
     }
 
-    public enum Stop: String, Sendable { case failed, unverified, opened, time, gone, landing }
+    public enum Stop: String, Sendable { case failed, blocked, unverified, opened, time, gone, landing }
+
+    /// Check the whole group before taking the app's queue. Keep the first unstarted step in the sequence,
+    /// but name the action that blocked it, which can be a later step with a different delivery method.
+    public static func preflight(group: Range<Int>, steps: [HandsRequest], window: Int,
+                                 check: (HandsRequest) -> HandsError?) -> (line: JSONValue?, stop: Stop)? {
+        for i in group {
+            guard var error = check(steps[i]) else { continue }
+            guard error.code == .inUse else { return refused(error, group: group, steps: steps, window: window) }
+            let tool = HandsTools.tool(verb: steps[i].verb)?.mcpName ?? steps[i].verb
+            error.message = "Step \(i + 1) (\(tool)) blocked this group. \(error.message)"
+            let first = group.lowerBound
+            var blocked = line(first + 1, steps[first], .failure(error), full: true, window: window).object ?? [:]
+            blocked["blocked_step"] = .int(i + 1)
+            blocked["blocked_tool"] = .string(tool)
+            return (.object(blocked), .blocked)
+        }
+        return nil
+    }
 
     /// The step as it runs `left` seconds before the deadline: its in-use wait never goes past the deadline, so a step that
     /// starts inside it can't outlive the transaction by waiting.
@@ -162,7 +180,8 @@ public enum RunSteps {
         let done = lines.filter { $0["ok"]?.bool == true }.count
         var o: [String: JSONValue] = ["steps": .array(lines), "done": .int(done), "of": .int(total), "complete": .bool(stop == nil && done == total)]
         if let stop {
-            o["stopped"] = .string(stop.rawValue)
+            // A busy preflight is still a failed run on the wire. Only its recovery differs.
+            o["stopped"] = .string(stop == .blocked ? Stop.failed.rawValue : stop.rawValue)
             let hasRead = read != nil && read != .null && readError == nil
             o["note"] = .string(note(stop, lines: lines, total: total, hasRead: hasRead))
         }
@@ -181,6 +200,10 @@ public enum RunSteps {
         }
         let inspect = hasRead ? "Check the closing snapshot." : "Take a fresh snapshot of the window."
         switch stop {
+        case .blocked:
+            let pending = n == total ? "Step \(n)" : "Steps \(n) through \(total)"
+            let prior = n > 1 ? " Do not repeat earlier steps." : ""
+            return "\(pending) did not run. \(inspect)\(prior)"
         case .failed:
             return "Step \(n) failed.\(remaining) Its error says what to do."
         case .unverified:

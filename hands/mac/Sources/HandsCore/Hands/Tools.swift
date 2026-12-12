@@ -40,7 +40,7 @@ public enum HandsTools {
     public static let userOnly: Set<String> = ["lend", "return"]
 
     /// Every action takes it: how long to wait while Donovan is using the app (`InUseRule`, `InUseWait`).
-    public static let waitParam = HandsParam("wait", .integer, "Seconds to wait, 0 to \(InUseRule.maxWait) (default \(Int(InUseRule.defaultWait))), when the person is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.")
+    public static let waitParam = HandsParam("wait", .integer, "Seconds to wait for a busy app, 0 to \(InUseRule.maxWait) (default \(Int(InUseRule.defaultWait))). With wait:0, eligible actions run and blocked actions return in_use immediately.")
 
     /// Every agent verb, for the help lines: made from `all`, so a verb is never left out of them.
     public static var verbLine: String { all.map(\.verb).joined(separator: "|") }
@@ -52,7 +52,7 @@ public enum HandsTools {
     }
 
     static let base: [HandsTool] = [
-        HandsTool(verb: "windows", summary: "List the windows an agent may use now: those on the agent workspace and those of lent apps, with their ids, plus the dialogs, alerts, sheets and palettes those apps raised (kind, parent, waiting: true when the app is blocked until it is answered). A dialog you may not use is listed with usable: false and the rule that refused it. A window of an app the person is using carries in_use: true and in_use_note; reads on it work now, and an action on it waits.", params: [], acts: false),
+        HandsTool(verb: "windows", summary: "List the windows an agent may use now: those on the agent workspace and those of lent apps, with their ids, plus the dialogs, alerts, sheets and palettes those apps raised (kind, parent, waiting: true when the app is blocked until it is answered). A dialog you may not use is listed with usable: false and the rule that refused it. For in_use windows, reads work now. See in_use_note for background actions with wait:0.", params: [], acts: false),
         HandsTool(verb: "snapshot", summary: "Read one window, one row per element: [N] role \"name\" =value (states), indented under its parent. Act on row N with ref \"N\" (this snapshot) or the full ref the header shows. After acting, read again with since: \"latest\" to see only what changed. Example: {\"window\":4211,\"query\":\"Save\"}", params: [
             HandsParam("app", .string, "App name or bundle id. With several windows on the agent workspace the newest is read; pass window to choose."),
             HandsParam("window", .integer, "Window id from `windows`, `open` or a previous snapshot."),
@@ -130,8 +130,8 @@ public enum HandsTools {
             HandsParam("window", .integer, "Window id from `windows`.", required: true),
             HandsParam("path", .string, "Menu titles from the menu bar down, separated by >.", required: true, positional: true, rest: true),
         ], acts: true),
-        HandsTool(verb: "run-steps", summary: "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu (at most \(RunSteps.maxSteps)). Row numbers mean your latest snapshot. Example: {\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: [
-            HandsParam("steps", .objectList, "The actions in order, each {tool, args} with the tool's own arguments.", required: true),
+        HandsTool(verb: "run-steps", summary: "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu (at most \(RunSteps.maxSteps)). Row numbers use your latest snapshot. To skip waiting for busy apps, use {\"wait\":0,\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: [
+            HandsParam("steps", .objectList, "Actions in order, each {tool, args}. A step's wait overrides the batch wait.", required: true),
         ], acts: true),
         HandsTool(verb: "toggle", summary: "Flip a checkbox, switch or disclosure by ref. Prints the state it read back.", params: [refParam], acts: true),
         HandsTool(verb: "shot", summary: "Capture one window as a PNG, even while it is parked out of view. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Needs Screen Recording for Local Studio. Example: {\"window\":4211,\"zoom\":\"0,0,400,300\"}", params: [

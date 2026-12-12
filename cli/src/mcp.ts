@@ -39,6 +39,7 @@ import { HAS_SKILLS, Skills } from "./skills.ts";
 import { firecrawlCrawl, firecrawlMap, pageMarkdown } from "./firecrawl.ts";
 import { capCrawl, capJson, capOutput, fitSnapshot, MARKDOWN_CHARS, passwordHandoff, type RankCounts, rankedSlice, rankNote, sliceText, VALUE_CHARS } from "./output-cap.ts";
 import { searxSearch } from "./searx.ts";
+import { localSearch } from "./local-search.ts";
 import { VERSION } from "./version.ts";
 import { COMPUTER_INSTRUCTION, COMPUTER_STATUS_TOOL, type ComputerClient, grantsText, HANDS_COMMAND, handsHowTo, LOCAL_COMPUTER_INSTRUCTION, LocalComputer, ONLY_COMPUTER_INSTRUCTION } from "./computer.ts";
 import { COMMAND_NAME, COMPILED, RELEASE_BUILD } from "./self.ts";
@@ -63,6 +64,19 @@ function errorMessage(err: unknown): string {
 	return err instanceof BridgeRpcError ? `${err.rpc.code}: ${err.rpc.message}` : err instanceof Error ? err.message : String(err);
 }
 
+// Only a hint. A page can choose its title and labels, never the tool arguments or when to ask.
+function verificationHint(snap: Snapshot, id: number | undefined, has: (name: string) => boolean): string {
+	const prompt = /^(?:verify (?:that )?you(?: are|['’]re) human|i(?: am|['’]m) not a robot|human verification|complete the captcha)[.!]?$/i;
+	if (!prompt.test(snap.title.trim()) && !snap.nodes.some((n) =>
+		n.visible && (n.role === "checkbox" || n.role === "button") && prompt.test(n.name.trim())
+	)) return "";
+	const stop = "Possible human verification. Stop. Only the user can complete it. ";
+	if (id === undefined || !Number.isSafeInteger(id) || id <= 0)
+		return stop + (has("tabs_context") ? "Use tabs_context to confirm the right tab, then read_page with its tabId.\n" : "Ask them to confirm the right tab.\n");
+	if (!has("tabs_show")) return stop + "Ask them to finish in their browser.\n";
+	return stop + `If needed, ask with tabs_show {"tabId":${id},"wait":true,"reason":"Complete human verification"}. Only after Continue, read_page {"tabId":${id}} to verify the intended site, page and result. Stop on a mismatch or remaining challenge and do not repeat the action.\n`;
+}
+
 interface ContextResult {
 	session?: { name: string; agent?: string; project?: string; group: { title: string; color?: string; collapsed?: boolean; open?: boolean }; currentTabId: number | null };
 	notices?: string[];
@@ -70,7 +84,9 @@ interface ContextResult {
 }
 
 /** tabs_context as a few short lines: the session, any news, then one line per tab. */
-export function formatContext(ctx: ContextResult): string {
+export function formatContext(ctx: ContextResult, small = false, allowed?: ReadonlySet<string>): string {
+	const can = (tool: string) => !allowed || allowed.has(tool);
+	const via = (tool: string) => can(MORE_TOOLS) && can(tool);
 	const lines: string[] = [];
 	ctx = { ...ctx, tabs: ctx.tabs ?? [] };
 	const s = ctx.session;
@@ -80,9 +96,26 @@ export function formatContext(ctx: ContextResult): string {
 		lines.push(`Session ${s.name} | group "${g.title}"${state ? ` (${state})` : ""} | ${ctx.tabs.length} tab${ctx.tabs.length === 1 ? "" : "s"}`);
 	}
 	for (const n of ctx.notices ?? []) lines.push(`News: ${n}`);
-	if (ctx.tabs.length === 0) lines.push("No tabs yet: navigate opens one in your group.");
+	if (ctx.tabs.length === 0) {
+		const opening = small ? "The first navigate opens your group in the background." : "navigate opens one in your group.";
+		lines.push(can("navigate") ? `No tabs yet: ${opening}` : "No tabs yet.");
+	}
 	for (const t of ctx.tabs) lines.push(`${t.current ? "*" : " "} ${t.tabId} ${JSON.stringify(t.title)} ${t.url}${t.inGroup === false ? " (outside your group)" : ""}`);
-	if (ctx.tabs.length && !ctx.tabs.some((t) => t.current)) lines.push("No current tab: tabs_select one, or navigate.");
+	const current = ctx.tabs.find((t) => t.current);
+	if (ctx.tabs.length && !current) {
+		const options = [!small && can("tabs_select") && "tabs_select one", can("navigate") && "navigate"].filter(Boolean);
+		lines.push(!small && options.length ? `No current tab: ${options.join(", or ")}.` : "No current tab.");
+	}
+	if (small && ctx.tabs.length) {
+		// Only interpolate ids supplied by the bridge. Titles and page content are untrusted.
+		const group = ctx.tabs.filter((t) => t.inGroup !== false);
+		const other = via("tabs_select") && group.find((t) => !t.current);
+		const tabId = (other || group.find((t) => t.current) || group[0])?.tabId;
+		if (other) lines.push(`Switch with more_tools {"name":"tabs_select","arguments":{"tabId":${tabId}}}`);
+		if (tabId !== undefined && via("run_js")) lines.push(`Read the title in an isolated script with more_tools {"name":"run_js","arguments":{"tabId":${tabId},"code":"document.title"}}`);
+		if (via("tabs_create")) lines.push('Open another background tab with more_tools {"name":"tabs_create","arguments":{"url":"https://example.com"}}');
+		if (via("session_end")) lines.push('Hand off the group with more_tools {"name":"session_end","arguments":{"close":false}}. Use true only if every tab is disposable.');
+	}
 	return lines.join("\n");
 }
 
@@ -557,7 +590,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 			const bare = cb as (...a: unknown[]) => unknown;
 			const handler = skillLines ? skillLines.wrap(String(name), bare) : bare;
 			const traced = tracer ? tracer.wrap(String(name), handler) : handler;
-			if (name === "run_js") return register(name, config, traced, ...rest);
+			// The dispatcher calls the wrapped tool below. Only that tool knows whether this is an offset read.
+			if (name === "run_js" || name === MORE_TOOLS) return register(name, config, traced, ...rest);
 			return register(name, config, (...a: unknown[]) => {
 				lastValue = undefined;
 				return traced(...a);
@@ -611,7 +645,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		},
 		async () => {
 			try {
-				return { content: text(formatContext((await client.call("tabs.context")) as ContextResult)) };
+				return { content: text(formatContext((await client.call("tabs.context")) as ContextResult, small, allowedTools)) };
 			} catch (err) {
 				return errorResult(err);
 			}
@@ -734,6 +768,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		async (args) => {
 			try {
 				const { since, ...snapArgs } = args;
+				const render = (snap: Snapshot, diff: string | undefined, note: string) =>
+					({ content: text(verificationHint(snap, args.tabId, has) + (diff ?? formatSnapshot(snap)) + note) });
 				const snapKey = `${args.tabId ?? "current"}:${args.filter ?? "all"}`;
 				const prevSnap = since === "last" ? lastSnapshots.get(snapKey) : undefined;
 				// Only a ranked read can skip: anywhere else an offset would be ignored and the same first page come back.
@@ -758,7 +794,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 						const cut = whole.text.length > maxTextChars;
 						if (!args.offset && !args.snapshot) rememberSnap(snapKey, snap);
 						const diff = !args.offset && !args.snapshot && prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-						return { content: text((diff ?? formatSnapshot(snap)) + rankNote(ranked, shown, { maxTextChars, cut }, { next, has })) };
+						return render(snap, diff, rankNote(ranked, shown, { maxTextChars, cut }, { next, has }));
 					}
 					const { snap, note } = fitSnapshot(whole, maxNodes, maxTextChars);
 					// An extension from before ranking can't skip controls: an offset there would give the first ones again.
@@ -766,7 +802,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 						return { content: text("This Local Studio extension is older than ranked reads, so it can't continue a read from an offset. Ask the user to update the extension; until then, use find for a control further down."), isError: true };
 					rememberSnap(snapKey, snap);
 					const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-					return { content: text((diff ?? formatSnapshot(snap)) + note) };
+					return render(snap, diff, note);
 				}
 				const maxTextChars = Math.max(0, args.maxTextChars ?? 3000);
 				const maxNodes = Math.max(1, args.maxNodes ?? 300);
@@ -779,7 +815,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 				const { snap, note } = fitSnapshot(raw, maxNodes, maxTextChars);
 				rememberSnap(snapKey, snap);
 				const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-				return { content: text((diff ?? formatSnapshot(snap)) + note) };
+				return render(snap, diff, note);
 			} catch (err) {
 				return errorResult(err);
 			}
@@ -1299,7 +1335,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		(args) => library(() => cite(args.citekey, args.style)),
 	);
 
-	// Web search and scrape: self-hosted SearXNG / Firecrawl only (no Google cookies, no api.firecrawl.dev).
+	// Only local, unscoped clients may use the optional loopback provider.
+	const localSearchUrl = remote ? undefined : envVar("LSS_URL");
 	async function webtool<T>(fn: () => Promise<T> | T): Promise<{ content: Content[]; isError?: boolean }> {
 		try {
 			return { content: text(await fn()) };
@@ -1317,7 +1354,9 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"search",
 		{
 			title: "Search the web",
-			description: "Self-hosted SearXNG (SEARXNG_URL). Prefer over Google in the browser. Example: {\"query\":\"site:example.com report\"}",
+			description: localSearchUrl
+				? 'Local Studio Search. Use query and limit only. Example: {"query":"site:example.com report"}'
+				: "Self-hosted SearXNG (SEARXNG_URL). Prefer over Google in the browser. Example: {\"query\":\"site:example.com report\"}",
 			inputSchema: {
 				query: z.string().describe("Query (site:, filetype: ok)"),
 				categories: z.string().optional().describe("general, news, science, ..."),
@@ -1325,7 +1364,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 				limit: z.number().int().optional().describe("Max results (default 10)"),
 			},
 		},
-		(args) => webtool(() => searxSearch(args.query, { categories: args.categories, language: args.language, limit: args.limit })),
+		(args) => webtool(() => localSearchUrl ? localSearch(localSearchUrl, args) : searxSearch(args.query, args)),
 	);
 	server.registerTool(
 		"page_markdown",

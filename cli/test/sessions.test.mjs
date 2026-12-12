@@ -2,6 +2,7 @@
 // `local-studio-browser sessions` / `local-studio-browser tabs` without a browser. The live behavior is in e2e-bridge.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,6 +15,7 @@ const root = mkdtempSync(join(tmpdir(), "local-studio-sessions-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 let chooseSession;
+let BridgeClient, encodeFrame;
 let formatContext;
 let agentsWorking;
 let RELOAD_BUSY;
@@ -23,7 +25,7 @@ before(async () => {
 	const { build } = await import("esbuild");
 	const out = join(root, "bundle.mjs");
 	await build({
-		stdin: { contents: 'export { chooseSession } from "./src/session-name.ts"; export { agentsWorking, RELOAD_BUSY, statusQueryMs } from "./src/sessions.ts"; export { formatContext } from "./src/mcp.ts";', resolveDir: join(here, ".."), loader: "ts" },
+		stdin: { contents: 'export { BridgeClient } from "./src/client.ts"; export { encodeFrame } from "./src/framing.ts"; export { chooseSession } from "./src/session-name.ts"; export { agentsWorking, RELOAD_BUSY, statusQueryMs } from "./src/sessions.ts"; export { formatContext } from "./src/mcp.ts";', resolveDir: join(here, ".."), loader: "ts" },
 		bundle: true,
 		platform: "node",
 		format: "esm",
@@ -31,7 +33,31 @@ before(async () => {
 		loader: { ".md": "text", ".pub": "text" },
 		logLevel: "silent",
 	});
-	({ chooseSession, formatContext, agentsWorking, RELOAD_BUSY, statusQueryMs } = await import(out));
+	({ chooseSession, BridgeClient, encodeFrame, formatContext, agentsWorking, RELOAD_BUSY, statusQueryMs } = await import(out));
+});
+
+test("the socket hello preserves explicit intent, assignment and rename across reconnects", async () => {
+	async function hello(client, event) {
+		const socket = new EventEmitter();
+		let wire;
+		socket.write = (bytes) => {
+			assert.equal(bytes.readUInt32LE(), bytes.length - 4);
+			wire = JSON.parse(bytes.subarray(4).toString());
+			socket.emit("data", encodeFrame({ type: "welcome", clientId: "a", extensionConnected: true }));
+			if (event) socket.emit("data", encodeFrame({ type: "event", event, data: { session: "saved" } }));
+		};
+		await client.handshake(socket, "fixture", 1000);
+		assert.equal(wire.type, "hello");
+		return wire.client;
+	}
+	for (const named of [false, true, undefined])
+		assert.equal((await hello(new BridgeClient({ name: "agent", named }))).named, named);
+	const client = new BridgeClient({ name: "agent", session: "project", auto: true, named: false });
+	await hello(client, "session_assigned");
+	const assigned = await hello(client, "session_renamed");
+	assert.deepEqual([assigned.session, assigned.named, assigned.auto], ["saved", false, true]);
+	const renamed = await hello(client);
+	assert.deepEqual([renamed.session, renamed.named, renamed.auto], ["saved", true, undefined]);
 });
 
 function repo(...parts) {

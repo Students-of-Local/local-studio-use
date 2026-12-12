@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Browser agents can search with Local Studio Search on this computer.
 - Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).
 - `read_console` captures cross-origin iframe logs and exceptions, respecting host and ancestor guard rules.
 - Annotated screenshots (`screenshot` with `annotate: true`) draw ref boxes off-page with a clickable ref legend.
@@ -24,10 +25,16 @@
   `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
+- The browser skills show how to switch tabs, read page data and close only the tabs from a task.
+- The extension icons, side panel and script bar now use Local Studio’s blue cloud.
 - Browser reads long tables faster and measures only the requested controls on later ranked pages.
+- Small agents get tab shortcuts and can read long script results without running the script again.
+- A page read can suggest a no-focus handoff when it sees a human verification prompt.
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
 - Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe runs through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.
+- Unused background tabs close two minutes after the last local agent leaves.
+  Reconnecting resets the timer. Name the session to keep its group, or open a tab yourself to keep that tab. Decision D78.
 - Remote OAuth dynamic client registration accepts Gemini connectors (up to 10 redirect URIs, `vertexaisearch.cloud.google.com/oauth-redirect`, `gemini.google.com`, and `oauth-redirect*.googleusercontent.com`).
 - Creating an artifact in the side panel no longer opens the artifacts overlay automatically; both tool-created and REPL-created artifacts show a clickable inline button to open the artifact.
 - Choosing a model and finding a past chat are full pages with a back arrow. The model page lists your recent models, then each connected provider
@@ -35,6 +42,7 @@
 - Every settings section has the same look: grouped rows, the explanation one click away. The first screen and the settings have about a quarter
   fewer words. Decision D76.
 - When the computer helper restarts, agents see its current tools and arguments.
+- The Computer guide shows how to handle a busy Mac app and check an existing Linux guest.
 - The side panel opens 141 KB lighter: viewers for slides and documents load when one is opened.
 - Local Studio's service is found where Eukhe 0.10.74 and later listens.
 - The side panel and Settings show less, and connecting a model is on the home screen. ChatGPT and GitHub Copilot plans, an API key and a model on this
@@ -56,11 +64,15 @@
 - Browser checks the tab you chose and tells you when a tab or group could not close.
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
+- When a Mac app is busy, Computer identifies the action that blocked a batch and which steps never ran.
+- Mac Computer checks row numbers against the snapshot you took after a refusal.
 - Browser tools reject old button references when an image label or submit caption changes.
+- Browser stops before following a rebuilt link to a different destination.
 - Browser tools read all labels on a form field and stop if a reused field changes its name.
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
 - Failed Mac computer steps now say whether to retry and which window to read first.
+- `vm list` checks guests in parallel and marks unresponsive guests as `unknown` instead of `down`.
 
 ## [1.4.1] - 2026-11-25
 
