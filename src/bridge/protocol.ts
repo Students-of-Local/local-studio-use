@@ -585,6 +585,7 @@ export const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set([
 	"text",
 	"html",
 	"inspect",
+	"site.extract",
 	"find",
 	"screenshot",
 	"wait",
@@ -613,6 +614,7 @@ export const PAGE_METHODS: ReadonlySet<string> = new Set([
 	"text",
 	"html",
 	"inspect",
+	"site.extract",
 	"wait",
 ]);
 
@@ -640,6 +642,7 @@ export const BRIDGE_METHODS = [
 	"text",
 	"html",
 	"inspect",
+	"site.extract",
 	"find",
 	"click",
 	"hover",
