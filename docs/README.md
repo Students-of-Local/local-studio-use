@@ -21,6 +21,7 @@ panel's internals correctly, but they call the product Sitegeist.
 - [benchmarks.md](benchmarks.md): bridge benchmarks from four real tasks with independently fetched ground truth (2026-09-16).
 - [fork-changes.md](fork-changes.md): what 0xSero's fork added on top of badlogic's Sitegeist, kept for credit and reference.
 - [decisions.md](decisions.md): design defaults and the owner's answers, numbered D1 onward.
+- [host-contract.md](host-contract.md): what the Local Studio app, the plugin and any other host can rely on: installs, the `contract` command, host themes and host panel sections.
 
 ## Side panel internals (from Sitegeist)
 
