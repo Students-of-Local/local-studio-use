@@ -53,6 +53,7 @@
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
 ### Fixed
+- When a Mac app is busy, Computer identifies the action that blocked a batch and which steps never ran.
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
