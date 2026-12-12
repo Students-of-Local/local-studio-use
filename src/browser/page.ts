@@ -346,26 +346,47 @@ export function refLive(el: Element): boolean {
 
 /**
  * What an element is, for telling whether a ref still names the same control: tag, role,
- * label attributes, link target and, for anything but a text field, its first 80 characters
- * of text. A list that reuses a row's node for another row changes it. Self-contained.
+ * label attributes, link target, action caption and a text sample for other non-editable
+ * nodes. A list reusing a row's node for another row changes it. Self-contained.
  */
-function refPrint(el: Element, part?: "label"): string {
+function refPrint(el: Element, info?: { label?: string }, labelOnly = false): string {
 	const a = (n: string) => el.getAttribute(n) ?? "";
 	// Snapshots and later actions inject this function separately. Read the same name in both,
 	// even when only the text of a label outside a reused button has changed.
 	const ids = a("aria-labelledby");
 	const aria = a("aria-label").trim();
 	const tag = el.tagName.toLowerCase();
+	const role = a("role");
+	const editable =
+		tag === "input" ||
+		tag === "textarea" ||
+		tag === "select" ||
+		(el as HTMLElement).isContentEditable ||
+		role === "textbox" ||
+		role === "searchbox" ||
+		role === "combobox";
+	const action =
+		!editable &&
+		(/^(a|button|summary)$/.test(tag) ||
+			/^(button|link|checkbox|radio|tab|menuitem|menuitemcheckbox|menuitemradio|option|switch|treeitem)$/.test(
+				role,
+			));
+	// Only button inputs use the value as a caption. Leave editable values out of the print.
+	const input = tag === "input" ? (el as HTMLInputElement) : null;
+	const caption = input && /^(submit|button|reset)$/.test(input.type) ? input.value : "";
+	const alt = input?.type === "image" ? a("alt").trim() : "";
 	// The browser resolves both wrapping and explicit labels in tree order, including
 	// duplicate IDs where only one field actually belongs to a label.
 	const native =
-		!aria && (tag === "input" || tag === "textarea" || tag === "select") ? (el as HTMLInputElement).labels : null;
+		!aria && !caption && (input || tag === "textarea" || tag === "select" || tag === "button")
+			? (el as HTMLInputElement).labels
+			: null;
 	let label = "";
-	if (ids || native?.length) {
-		const root = el.getRootNode() as Document | ShadowRoot;
+	let fromContents = false;
+	if (ids || native?.length || (action && !aria)) {
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		const alternative = (target: Element, wrappedField?: Element) => {
+		const alternative = (target: Element, wrappedField?: Element, contents = false): string => {
 			// An explicitly referenced hidden label still names a control. Within a visible
 			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
 			let includeHidden = false;
@@ -387,6 +408,14 @@ function refPrint(el: Element, part?: "label"): string {
 				const child = node as Element;
 				const tag = child.localName;
 				if (tag === "script" || tag === "style") continue;
+				if (
+					contents &&
+					child !== el &&
+					((child as HTMLElement).isContentEditable ||
+						tag === "textarea" ||
+						child.getAttribute?.("role") === "textbox")
+				)
+					continue;
 				const style = child.ownerDocument?.defaultView?.getComputedStyle(child);
 				const hidden =
 					child.getAttribute?.("aria-hidden")?.toLowerCase() === "true" ||
@@ -402,7 +431,10 @@ function refPrint(el: Element, part?: "label"): string {
 					parts.push(" ");
 					pending.push(" ");
 				}
-				const named = child.getAttribute?.("aria-label")?.trim();
+				// Follow ID references inside an action once. An ID target is already
+				// being used as a name and cannot start another chain.
+				const refs = contents && child !== el && child.getAttribute?.("aria-labelledby");
+				const named = (refs && referenced(child, refs)) || child.getAttribute?.("aria-label")?.trim();
 				if (tag === "select") {
 					for (const option of (child as HTMLSelectElement).selectedOptions ?? [])
 						parts.push(" ", option.getAttribute?.("aria-label")?.trim() || option.label, " ");
@@ -419,37 +451,54 @@ function refPrint(el: Element, part?: "label"): string {
 			return parts.join("");
 		};
 		// HTML ID references use ASCII whitespace. A nonbreaking space is part of the ID.
-		label = Array.from(new Set(ids.match(/[^\t\n\f\r ]+/g)))
-			.map((id) => {
-				const target = root.getElementById?.(id);
-				return target ? alternative(target) : "";
-			})
-			.join(" ")
-			.replace(/\s+/g, " ")
-			.trim();
+		const referenced = (control: Element, ids: string): string => {
+			const root = control.getRootNode() as Document | ShadowRoot;
+			return Array.from(new Set(ids.match(/[^\t\n\f\r ]+/g)))
+				.map((id) => {
+					const target = root.getElementById?.(id);
+					return target ? alternative(target) : "";
+				})
+				.join(" ")
+				.replace(/\s+/g, " ")
+				.trim();
+		};
+		if (ids) label = referenced(el, ids);
 		if (!label && native?.length) {
 			label = Array.from(native, (target) => alternative(target, el))
 				.join(" ")
 				.replace(/\s+/g, " ")
 				.trim();
 		}
+		if (action && !aria && !label) {
+			// Chromium serializes plain generated text as a quoted string. Ignore counters,
+			// images and other CSS expressions rather than exposing their source as a name.
+			const generated = (pseudo: string) => {
+				const style = el.ownerDocument.defaultView?.getComputedStyle(el, pseudo);
+				const text = style?.content;
+				return style?.display !== "none" && text?.match(/^"[^"]*"$/) ? text.slice(1, -1) : "";
+			};
+			const body = el.childElementCount === 0 ? (el.textContent ?? "") : alternative(el, undefined, true);
+			label = (generated("::before") + body + generated("::after")).replace(/\s+/g, " ").trim();
+			fromContents = true;
+		}
 	}
-	if (part === "label") return label || aria;
-	const role = a("role");
-	const editable =
-		tag === "input" ||
-		tag === "textarea" ||
-		tag === "select" ||
-		(el as HTMLElement).isContentEditable ||
-		role === "textbox" ||
-		role === "searchbox" ||
-		role === "combobox";
+	// Use the action as a fallback when the browser supplies a localized caption.
+	if (info) {
+		const fallback =
+			input && /^(submit|reset)$/.test(input.type) && el.getAttribute("value") === null
+				? input.type === "submit"
+					? "Submit"
+					: "Reset"
+				: undefined;
+		info.label = label || aria || caption || alt || fallback || (action ? a("title") : undefined);
+	}
+	if (labelOnly) return "";
 	const squash = (t: string | null) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
 	// A pane that scrolls (a list, a feed, a virtual grid) changes its text every time it scrolls or
 	// re-renders its rows; it is the same pane, so its text is left out. Keyed on its overflow style,
 	// not its size, so the print stays the same as content grows.
 	let pane = false;
-	if (!editable) {
+	if (!editable && !fromContents) {
 		try {
 			const s = el.ownerDocument.defaultView?.getComputedStyle(el);
 			pane = !!s && /(auto|scroll|overlay)/.test(`${s.overflowY} ${s.overflowX}`);
@@ -457,7 +506,7 @@ function refPrint(el: Element, part?: "label"): string {
 			/* no style here: treat it as an ordinary element */
 		}
 	}
-	const text = editable || pane ? "" : squash(el.textContent);
+	const text = editable || fromContents || pane ? "" : squash(el.textContent);
 	// The row a control sits in: a virtualized list reuses a row's "Delete" button for another
 	// row, and only the row's text or key tells them apart. A grid cell is not the row; with no
 	// row element, the nearest ancestor that carries a row key stands in.
@@ -488,16 +537,19 @@ function refPrint(el: Element, part?: "label"): string {
 		}
 		rowHash = h.toString(36);
 	}
+	const compact = (name: string) =>
+		name.length > 120 ? name.slice(0, 120) + hashText(0x811c9dc5, name).toString(36) : name;
 	return JSON.stringify([
 		tag,
 		role,
 		aria,
-		label.length > 120 ? label.slice(0, 120) + hashText(0x811c9dc5, label).toString(36) : label,
+		compact(label),
 		a("title"),
 		a("name"),
 		a("placeholder"),
 		a("type"),
 		a("href"),
+		compact(caption || alt),
 		text,
 		key(el),
 		key(row),
@@ -1016,7 +1068,7 @@ export function pageSnapshot(
 		if (tag === "a") return "link";
 		if (tag === "input") {
 			const type = field(el).type;
-			if (type === "submit" || type === "button" || type === "reset") return "button";
+			if (type === "submit" || type === "button" || type === "reset" || type === "image") return "button";
 			if (type === "checkbox" || type === "radio") return type;
 			if (type === "range") return "slider";
 			return "textbox";
@@ -1033,9 +1085,10 @@ export function pageSnapshot(
 		if (tag === "th") return el.getAttribute("scope") === "row" ? "rowheader" : "columnheader";
 		return "generic";
 	};
-	const nameOf = (el: Element): string => {
-		const label = print(el, "label");
-		if (label) return label;
+	const nameOf = (el: Element, cached?: { label?: string }): string => {
+		const info = cached ?? {};
+		if (!cached) print(el, info, true);
+		if (info.label !== undefined) return info.label;
 		const tag = tagOf(el);
 		if (tag === "input" || tag === "textarea" || tag === "select") {
 			const f = field(el);
@@ -1300,7 +1353,8 @@ export function pageSnapshot(
 		const b = box(el, at);
 		// The same element keeps its ref; one that now shows something else (a reused list
 		// row) gets a new one, and its old ref stops resolving.
-		const fp = print(el);
+		const info = {};
+		const fp = print(el, info);
 		let ref = refOf.get(el);
 		if (ref && prints.get(ref) !== fp) {
 			// A change report's look (keepStale) is not the agent reading the page: the old ref
@@ -1336,7 +1390,7 @@ export function pageSnapshot(
 		}
 		const tag = tagOf(el);
 		const f = field(el);
-		const name = nameOf(el);
+		const name = nameOf(el, info);
 		const node: Record<string, unknown> = {
 			ref,
 			role: roleOf(el),
