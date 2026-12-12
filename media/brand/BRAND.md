@@ -9,9 +9,10 @@ extension draws them.
 `node media/brand/build.mjs` copies `docs/brand/mark.svg` and `mark-mono.svg` into `src/components/local-studio-svg.ts` and
 renders `static/icon-{16,32,48,128}.png`. Add `--svg` to skip the PNGs. When Playwright's own browser isn't downloaded, point
 `LOCAL_STUDIO_BROWSER_CHROMIUM` at any Chromium. Never edit those outputs by hand. `test/local-studio-logo.test.mjs`
-fails when a copy drifts from `docs/brand`, or a PNG isn't the size it claims.
+checks the source path, the generated copies and each PNG's size and hash. If a renderer update changes the bytes,
+inspect all four icons on light and dark backgrounds before refreshing the expected hashes.
 
-Draw the mark on the bare background: no tile, outline or shadow, and never rotated.
+Draw the blue cloud directly on the background. Keep the cutouts transparent and the mark upright.
 
 ## Palette
 
