@@ -30,7 +30,7 @@ writeFileSync(
 	helper,
 	`#!/usr/bin/env node
 const { appendFileSync } = require("node:fs");
-const seen = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "LOCAL_STUDIO_BROWSER_DIR", "FAKE_LEAK"].map((k) => [k, process.env[k]]));
+const seen = Object.fromEntries(["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "LOCAL_STUDIO_BROWSER_DIR", "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "FAKE_LEAK"].map((k) => [k, process.env[k]]));
 appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), env: seen }) + "\\n");
 const tool = (name, properties = {}, required = []) => ({ name, description: name + " it", inputSchema: { type: "object", properties, required } });
 const tools = [
@@ -552,12 +552,35 @@ test("doctor names the helper that answered, or says there is none", () => {
 
 test("a connector's helper gets the way to the desktop and the settings folder, and nothing else of the service's", async () => {
 	rmSync(log, { force: true });
-	const url = await serve({ LOCAL_STUDIO_COMPUTER_BIN: helper, DISPLAY: ":3", WAYLAND_DISPLAY: "wayland-9", DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/bus", FAKE_LEAK: "service only" });
+	const url = await serve({
+		LOCAL_STUDIO_COMPUTER_BIN: helper,
+		DISPLAY: ":3",
+		WAYLAND_DISPLAY: "wayland-9",
+		DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/bus",
+		SYSTEMROOT: "C:\\Windows",
+		WINDIR: "C:\\Windows",
+		LOCALAPPDATA: "C:\\Users\\t\\AppData\\Local",
+		APPDATA: "C:\\Users\\t\\AppData\\Roaming",
+		TEMP: "C:\\Temp",
+		TMP: "C:\\Temp",
+		FAKE_LEAK: "service only",
+	});
 	const client = await connect(url, token("desktop-env", "computer.read"));
 	await client.callTool({ name: "computer_windows", arguments: {} });
 	const first = JSON.parse(readFileSync(log, "utf8").trim().split("\n")[0]);
 	assert.deepEqual(first.argv, ["mcp", "--connector"]);
-	assert.deepEqual(first.env, { DISPLAY: ":3", WAYLAND_DISPLAY: "wayland-9", DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/bus", LOCAL_STUDIO_BROWSER_DIR: base.LOCAL_STUDIO_BROWSER_DIR });
+	assert.deepEqual(first.env, {
+		DISPLAY: ":3",
+		WAYLAND_DISPLAY: "wayland-9",
+		DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/bus",
+		LOCAL_STUDIO_BROWSER_DIR: base.LOCAL_STUDIO_BROWSER_DIR,
+		SYSTEMROOT: "C:\\Windows",
+		WINDIR: "C:\\Windows",
+		LOCALAPPDATA: "C:\\Users\\t\\AppData\\Local",
+		APPDATA: "C:\\Users\\t\\AppData\\Roaming",
+		TEMP: "C:\\Temp",
+		TMP: "C:\\Temp",
+	});
 	await client.close();
 });
 

@@ -7,6 +7,7 @@ mod confine;
 mod desktop;
 mod engine;
 mod envelope;
+mod grant;
 mod hold;
 mod mcp;
 mod rows;
@@ -14,7 +15,7 @@ mod shot;
 mod tools;
 mod wl;
 
-const USAGE: &str = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer --version\n";
+const USAGE: &str = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer grant [--apply]\n       local-studio-computer --version\n";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,7 +29,11 @@ fn main() {
             std::process::exit(mcp::serve(rest.iter().any(|a| a == "--connector")));
         }
         // What this desktop allows, for the Local Studio app's settings page.
-        Some("grants") if args[1..] == ["--json"] => println!("{}", engine::Engine::new(false).grants()),
+        Some("grants") if args[1..] == ["--json"] => {
+            println!("{}", engine::Engine::new(false).grants())
+        }
+        // Guided Linux accessibility and desktop check, with optional GNOME toolkit-accessibility enable.
+        Some("grant") => std::process::exit(grant::run(&args[1..])),
         // Internal: how `open` starts an app for an agent without Full Access (src/confine.rs).
         Some("confine") => std::process::exit(confine::run(&args[1..])),
         // Internal: how `open` starts an agent's app on a Sway before 1.10 (src/hold.rs).
