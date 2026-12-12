@@ -274,7 +274,15 @@ public enum HandsParse {
         for (k, v) in arguments {
             guard let p = tool.params.first(where: { $0.name == k }) else { return .failure(usage(tool, "unknown argument \(k)")) }
             switch p.kind {
-            case .string: args[k] = v.string.map(JSONValue.string) ?? .string(v.text)
+            case .string:
+                // The protocol also accepts numbers (including bare row refs) and booleans as text.
+                switch v {
+                case .string: args[k] = v
+                case .int(let n): args[k] = .string(String(n))
+                case .bool(let b): args[k] = .string(String(b))
+                case .double: args[k] = .string(v.text)
+                case .null, .array, .object: return .failure(usage(tool, "\(k) takes a string, number or boolean"))
+                }
             case .stringList:
                 guard let a = v.array, a.allSatisfy({ $0.string != nil }) else { return .failure(usage(tool, "\(k) takes a list of strings")) }
                 args[k] = v

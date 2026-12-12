@@ -93,18 +93,21 @@ public struct HandsMCP {
             return reply(id: id, result: .object(["tools": Self.toolList()]))
         case "tools/call":
             guard let name = msg["params"]?["name"]?.string else { return reply(id: id, error: (-32602, "tools/call needs a name")) }
-            let arguments = msg["params"]?["arguments"]?.object ?? [:]
+            let args = msg["params"]?["arguments"] ?? .object([:])
             let envelope: HandsEnvelope
             if let e = refuse(name) {
-                envelope = HandsNextCall.fill(.failure(e), window: arguments["window"]?.int)
+                envelope = HandsNextCall.fill(.failure(e), window: args["window"]?.int)
+            } else if args.object == nil && !HandsTools.userOnly.contains(name) {
+                envelope = .failure(HandsError(.badArguments, "arguments must be an object",
+                                               suggestion: "Pass named arguments, or omit arguments if the tool takes none.", nextCall: .null))
             } else {
-            switch HandsParse.call(name: name, arguments: arguments, session: session) {
-            case .failure(let e): envelope = HandsNextCall.fill(.failure(e), window: arguments["window"]?.int)
-            case .success(var r):
-                // A model reads rows far cheaper than the tree: they are the default here, never on the command line.
-                if r.verb == "snapshot", r.args["format"] == nil { r.args["format"] = "rows" }
-                envelope = HandsNextCall.fill(perform(r), window: r.int("window"))
-            }
+                switch HandsParse.call(name: name, arguments: args.object ?? [:], session: session) {
+                case .failure(let e): envelope = HandsNextCall.fill(.failure(e), window: args["window"]?.int)
+                case .success(var r):
+                    // A model reads rows far cheaper than the tree: they are the default here, never on the command line.
+                    if r.verb == "snapshot", r.args["format"] == nil { r.args["format"] = "rows" }
+                    envelope = HandsNextCall.fill(perform(r), window: r.int("window"))
+                }
             }
             // Rows go out as they are: one line per element, not a JSON string full of escapes.
             let rows = envelope.ok && envelope.data?["format"]?.string == "rows" ? envelope.data?["text"]?.string : nil
@@ -116,7 +119,7 @@ public struct HandsMCP {
             if rows != nil, let failed = envelope.data?["screenshot_error"]?.string {
                 content.append(.object(["type": "text", "text": .string("screenshot failed: \(failed)")]))
             }
-            if envelope.ok, let image = imageParts(verb: HandsTools.tool(verb: name)?.verb, arguments: arguments, data: envelope.data) {
+            if envelope.ok, let image = imageParts(verb: HandsTools.tool(verb: name)?.verb, arguments: args.object ?? [:], data: envelope.data) {
                 content += image
             }
             return reply(id: id, result: .object(["content": .array(content), "isError": .bool(!envelope.ok)]))

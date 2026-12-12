@@ -20,14 +20,22 @@ public enum RunSteps {
         var out: [HandsRequest] = []
         for (i, step) in list.enumerated() {
             let n = i + 1
-            guard var o = step.object, let raw = o.removeValue(forKey: "tool")?.string else { return .failure(bad("step \(n) has no tool")) }
+            guard var args = step.object, let raw = args.removeValue(forKey: "tool")?.string else { return .failure(bad("step \(n) has no tool")) }
             var name = raw.hasPrefix("computer_") ? String(raw.dropFirst("computer_".count)) : raw
             name = name.replacingOccurrences(of: "_", with: "-")
             guard verbs.contains(name) else {
                 return .failure(bad("step \(n): \(raw) can't be a step; steps are \(verbs.sorted().joined(separator: ", "))"))
             }
-            var args = o.removeValue(forKey: "args")?.object ?? [:]
-            for (k, v) in o { args[k] = v }
+            if let nested = args.removeValue(forKey: "args") {
+                guard let fields = nested.object else { return .failure(bad("step \(n): args must be an object")) }
+                for (k, v) in fields {
+                    // Swift compares canonically equivalent strings as equal. They can still type different bytes.
+                    if let prior = args[k], prior != v || !prior.text.utf8.elementsEqual(v.text.utf8) {
+                        return .failure(bad("step \(n): pass \(k) once, beside tool or inside args"))
+                    }
+                    args[k] = v
+                }
+            }
             if args["wait"] == nil, let wait { args["wait"] = .int(wait) }
             switch HandsParse.call(name: name, arguments: args, session: session) {
             case .failure(let e): return .failure(HandsError(.badArguments, "step \(n) (\(name)): \(e.message)", suggestion: nothingRan(e.suggestion), retry: .safe, nextCall: .null))
@@ -187,6 +195,6 @@ public enum RunSteps {
     }
 
     static func bad(_ why: String) -> HandsError {
-        HandsError(.badArguments, why, suggestion: #"Example: {"steps":[{"tool":"click","args":{"ref":"5"}},{"tool":"type","args":{"ref":"7","text":"hi"}}]}"#, retry: .safe, nextCall: .null)
+        HandsError(.badArguments, why, suggestion: #"Nothing ran. Example: {"steps":[{"tool":"click","args":{"ref":"5"}},{"tool":"type","args":{"ref":"7","text":"hi"}}]}"#, retry: .safe, nextCall: .null)
     }
 }
