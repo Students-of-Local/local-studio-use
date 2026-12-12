@@ -67,6 +67,7 @@
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
 - Failed Mac computer steps now say whether to retry and which window to read first.
+- `vm list` checks guests in parallel and marks unresponsive guests as `unknown` instead of `down`.
 
 ## [1.4.1] - 2026-11-25
 
