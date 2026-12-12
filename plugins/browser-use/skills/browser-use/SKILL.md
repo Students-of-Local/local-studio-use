@@ -1,7 +1,7 @@
 ---
 name: browser-use
 description: Use when a task needs a live web page, a signed-in site, a form, a web app check, multiple browser tabs, a tab group or an isolated page script. Prefer search for public web queries.
-version: 1.4.1
+version: 1.4.2
 ---
 
 # Work in background Chromium tabs

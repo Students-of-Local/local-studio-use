@@ -1,7 +1,7 @@
 ---
 name: computer-use
 description: Read and operate desktop apps through the Local Studio computer tools (computer_open, computer_snapshot, computer_click, computer_type). Use when a task needs a native app's window rather than a web page, such as reading a dialog, pressing a button or typing into a field. Not for web pages; use the browser-use skill for those.
-version: 1.4.1
+version: 1.4.2
 ---
 
 # Local Studio computer
