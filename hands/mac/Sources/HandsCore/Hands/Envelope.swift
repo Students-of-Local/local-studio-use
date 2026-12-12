@@ -155,9 +155,12 @@ public enum EngineVerdict {
         return retry
     }
 
-    public static func failure(_ code: HandsErrorCode, message: String, suggestion: String, verdict: String?) -> HandsError {
+    public static func failure(_ code: HandsErrorCode, message: String, suggestion: String, verdict: String?, mutating: Bool) -> HandsError {
         let policy = retry(for: code, verdict: verdict)
-        if code == .timeout && policy == .never { return .uncertainAction(message) }
+        if code == .timeout && policy == .never {
+            if mutating { return .uncertainAction(message) }
+            return HandsError(code, message, suggestion: "The read timed out. Wait for the app to respond before continuing.", retry: policy)
+        }
         return HandsError(code, message, suggestion: suggestion, retry: policy)
     }
 

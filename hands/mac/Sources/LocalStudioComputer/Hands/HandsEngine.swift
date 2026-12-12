@@ -204,14 +204,14 @@ final class HandsEngine {
     }
 
     /// Reads and frees the engine's output string, then turns its envelope into a reply.
-    private func finish(_ code: Int32, _ out: UnsafeMutablePointer<CChar>?) -> Reply {
+    private func finish(_ code: Int32, _ out: UnsafeMutablePointer<CChar>?, mutating: Bool) -> Reply {
         var json: JSONValue?
         if let out {
             json = JSONValue.parse(String(cString: out))
             ad_free_string(out)
         }
         if let json, json["ok"]?.bool == true { return .ok(json["data"] ?? .object([:])) }
-        if let err = json?["error"] { return .failed(Self.translate(err)) }
+        if let err = json?["error"] { return .failed(Self.translate(err, mutating: mutating)) }
         let e = lastError()
         if code == Self.resultPermDenied || e.message.lowercased().contains("permission"), let problem = AccessibilityGrant.problem() {
             return .failed(problem)
@@ -222,7 +222,7 @@ final class HandsEngine {
 
     /// An engine error object as one of ours. Its own retry verdict decides `retry`; a ref that needs
     /// a new snapshot says so.
-    static func translate(_ err: JSONValue) -> HandsError {
+    static func translate(_ err: JSONValue, mutating: Bool) -> HandsError {
         if let refusal = SessionClipboard.engineRefusal(err) { return refusal }
         let code = err["code"]?.string ?? ""
         let message = err["message"]?.string ?? "the engine refused"
@@ -240,7 +240,7 @@ final class HandsEngine {
         case "INVALID_ARGS": mapped = .badArguments
         default: mapped = .engineError
         }
-        return EngineVerdict.failure(mapped, message: message, suggestion: suggestion, verdict: err["disposition"]?["retry"]?.string)
+        return EngineVerdict.failure(mapped, message: message, suggestion: suggestion, verdict: err["disposition"]?["retry"]?.string, mutating: mutating)
     }
 
     /// One window's tree with refs. `windowID` is the engine's id for it ("w-4211"). `evidence` reads use
@@ -267,7 +267,7 @@ final class HandsEngine {
         let code = id.withCString { w in
             ad_snapshot_window(adapter, nil, w, surface, depth, interactive, compact, &out)
         }
-        return finish(code, out)
+        return finish(code, out, mutating: false)
     }
 
     /// One property of a ref, read from the live element.
@@ -286,7 +286,7 @@ final class HandsEngine {
         guard let adapter else { return .failed(HandsError(.engineError, "the engine isn't ready", suggestion: "Run `local-studio-browser doctor`.", retry: .never)) }
         var out: UnsafeMutablePointer<CChar>?
         let code = ref.withCString { r in property.withCString { p in ad_get_ref(adapter, r, p, &out) } }
-        return finish(code, out)
+        return finish(code, out, mutating: false)
     }
 
     /// The target's bounds for the agent cursor, read on the process's read lane and handed to `completion`; nobody
@@ -303,7 +303,7 @@ final class HandsEngine {
             guard check() == nil, ready() == nil, let adapter else { return completion(nil) }
             var out: UnsafeMutablePointer<CChar>?
             let code = ref.withCString { r in "bounds".withCString { p in ad_get_ref(adapter, r, p, &out) } }
-            if case .ok(let v) = finish(code, out) { completion(HandsEvents.frame(ofBounds: v["value"])) } else { completion(nil) }
+            if case .ok(let v) = finish(code, out, mutating: false) { completion(HandsEvents.frame(ofBounds: v["value"])) } else { completion(nil) }
         }
     }
 
@@ -342,7 +342,7 @@ final class HandsEngine {
                 attempt: {
                     out = nil
                     let code = text.map { $0.withCString { dispatch($0) } } ?? dispatch(nil)
-                    switch finish(code, out) {
+                    switch finish(code, out, mutating: true) {
                     case .ok(let d): return .success(d)
                     case .failed(let e): return .failure(e)
                     }

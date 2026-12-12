@@ -147,15 +147,22 @@ final class RunStepsRecoveryTests: XCTestCase {
 
     func testEngineVerdictControlsTimeoutAdviceAndLeavesOtherErrorsAlone() {
         for verdict: String? in [nil, "unsafe", "unknown"] {
-            let timeout = EngineVerdict.failure(.timeout, message: "App busy", suggestion: "Try again.", verdict: verdict)
+            let timeout = EngineVerdict.failure(.timeout, message: "App busy", suggestion: "Try again.", verdict: verdict, mutating: true)
             XCTAssertEqual(timeout.retry, .never)
             XCTAssertTrue(timeout.suggestion.contains("Do not repeat"))
             XCTAssertFalse(timeout.suggestion.contains("again"))
         }
-        let safe = EngineVerdict.failure(.timeout, message: "No input", suggestion: "Try later.", verdict: "safe")
+        let read = EngineVerdict.failure(.timeout, message: "No answer", suggestion: "Try again.", verdict: nil, mutating: false)
+        XCTAssertEqual(read.retry, .never)
+        XCTAssertTrue(read.suggestion.contains("read timed out"))
+        XCTAssertFalse(read.suggestion.contains("action"))
+        let safeRead = EngineVerdict.failure(.timeout, message: "Busy", suggestion: "Try later.", verdict: "safe", mutating: false)
+        XCTAssertEqual(safeRead.retry, .safe)
+        XCTAssertEqual(safeRead.suggestion, "Try later.")
+        let safe = EngineVerdict.failure(.timeout, message: "No input", suggestion: "Try later.", verdict: "safe", mutating: true)
         XCTAssertEqual(safe.retry, .safe)
         XCTAssertEqual(safe.suggestion, "Try later.")
-        let stale = EngineVerdict.failure(.staleRef, message: "Changed", suggestion: "Read the window.", verdict: "unknown")
+        let stale = EngineVerdict.failure(.staleRef, message: "Changed", suggestion: "Read the window.", verdict: "unknown", mutating: true)
         XCTAssertEqual(stale.retry, .afterSnapshot)
         XCTAssertEqual(stale.suggestion, "Read the window.")
     }
