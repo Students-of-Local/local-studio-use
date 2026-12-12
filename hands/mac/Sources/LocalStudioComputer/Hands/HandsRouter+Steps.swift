@@ -46,16 +46,15 @@ extension HandsRouter {
             // The in-use wait, before the transaction takes the app's queue: one wait per step's verb and delivery, none
             // past the deadline. Inside, steps run with wait 0 (251 r1 second-S1).
             let until = started.addingTimeInterval(RunSteps.deadline)
-            for i in g {
-                let wait = RunSteps.clamped(steps[i], left: until.timeIntervalSinceNow).int("wait")
-                if let e = awaitUse(w, verb: steps[i].verb, delivery: RunSteps.delivery(steps[i]), wait: wait, session: session) {
-                    let (line, why) = RunSteps.refused(e, group: g, steps: steps, window: id)
-                    lines += line.map { [$0] } ?? []
-                    stop = why
-                    break
-                }
+            let refusal = RunSteps.preflight(group: g, steps: steps, window: id) { step in
+                let wait = RunSteps.clamped(step, left: until.timeIntervalSinceNow).int("wait")
+                return awaitUse(w, verb: step.verb, delivery: RunSteps.delivery(step), wait: wait, session: session)
             }
-            if stop != nil { break }
+            if let refusal {
+                if let line = refusal.line { lines.append(line) }
+                stop = refusal.stop
+                break
+            }
             // Each line is published as its step finishes, so a transaction that outlives its budget still reports what ran.
             let progress = RunSteps.Progress()
             let reply = HandsEngine.shared.transaction(window: w, until: until, check: check(w, session: session)) { [self] cancelled in

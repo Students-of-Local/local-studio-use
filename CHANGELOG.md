@@ -59,6 +59,7 @@
 ### Fixed
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
+- When a Mac app is busy, Computer identifies the action that blocked a batch and which steps never ran.
 - Mac Computer checks row numbers against the snapshot you took after a refusal.
 - Browser tools reject old button references when an image label or submit caption changes.
 - Browser stops before following a rebuilt link to a different destination.
