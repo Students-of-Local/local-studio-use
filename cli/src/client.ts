@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
-import type { ClientToHost, HostToClient, ModelTier, RpcError, TraceMark } from "../../src/bridge/protocol.ts";
+import type { ClientHello, ClientToHost, HostToClient, ModelTier, RpcError, TraceMark } from "../../src/bridge/protocol.ts";
 import { ERR, isIdempotent, MAX_FRAME_FROM_EXTENSION, PAGE_METHODS, traceNow } from "../../src/bridge/protocol.ts";
 import { encodeFrame, FrameParser } from "./framing.ts";
 import { assertSecurePath, socketDirs } from "./paths.ts";
@@ -135,6 +135,11 @@ interface Dialed {
 
 /** Waits between resends of a request a live host refused as not_sent (it never ran). */
 const NOT_SENT_BACKOFF_MS = [250, 500, 1000, 2000];
+
+/** Preserve false on the wire. Missing name intent belongs to older clients. */
+export function sessionIdentity({ name, session, auto, named, project }: ClientOptions): ClientHello["client"] {
+	return { name, session, auto: auto || undefined, named, project: project || undefined };
+}
 
 export class BridgeClient {
 	private socket?: Socket;
@@ -328,11 +333,7 @@ export class BridgeClient {
 			const hello: ClientToHost = {
 				type: "hello",
 				client: {
-					name: this.options.name,
-					session: this.options.session,
-					...(this.options.auto ? { auto: true } : {}),
-					...(this.options.named ? { named: true } : {}),
-					...(this.options.project ? { project: this.options.project } : {}),
+					...sessionIdentity(this.options),
 					version: VERSION,
 					...(this.options.tier ? { tier: this.options.tier } : {}),
 					...(this.options.remote ? { remote: true } : {}),

@@ -42,6 +42,169 @@ async function startBridge() {
 	return { fake, port, request, settle, connect, disconnect, events, native };
 }
 
+async function cleanupFixture(t) {
+	const bridge = await startBridge();
+	let now = Date.now();
+	t.mock.method(Date, "now", () => now);
+	const alarms = [];
+	chrome.alarms.create = (name, { when }) => alarms.push({ name, when });
+	const elapse = (ms) => { now += ms; };
+	const advance = async (ms, alarm) => {
+		elapse(ms);
+		// Drive the same periodic sweep even if the one-shot alarm never arrived.
+		for (let i = 0; i < (alarm ? 1 : 10); i++)
+			for (const listener of chrome.alarms.onAlarm.listeners) await listener(alarm ?? { name: "local-studio-bridge-keepalive" });
+		await bridge.settle();
+	};
+	const create = async (clientId, props = {}) => {
+		const { result, error } = await bridge.request(clientId, "tabs.create");
+		assert.equal(error, undefined, JSON.stringify(error));
+		await chrome.tabs.update(result.tabId, { url: "https://example.com/report", ...props });
+		return result.tabId;
+	};
+	const leave = (id) => {
+		bridge.disconnect(id);
+		return bridge.settle();
+	};
+	return { ...bridge, advance, elapse, alarms, create, leave };
+}
+
+test("cleanup gives a returning project a full new grace, then closes only its unused background tabs", async (t) => {
+	const { fake, connect, leave, create, advance, alarms } = await cleanupFixture(t);
+	connect("a", "reports", { auto: true });
+	const [disposable, second, moved] = await Promise.all([create("a"), create("a"), create("a")]);
+	const protectedTabs = [{ pinned: true }, { audible: true }, { active: true }, { windowId: 2 }];
+	const keep = await Promise.all(protectedTabs.map((props) => create("a", props)));
+	fake.userSetGroup(moved, -1);
+	const adopted = fake.addTab({ url: "about:blank", groupId: fake.groupOf(disposable) });
+	const { BrowserSession } = await import("../src/browser/session.ts");
+	const session = await BrowserSession.openOwnerOf(disposable);
+	await session.adopt(adopted, false);
+	const released = await create("a");
+	await session.release(released);
+	await session.adopt(released, false);
+	await leave("a");
+	await advance(119_999);
+	assert.ok(fake.hasTab(disposable));
+	connect("b", "reports", { auto: true });
+	await leave("b"); // No tools called before it left again.
+	await advance(1);
+	assert.ok(fake.hasTab(disposable), "the first deadline must not close a reconnected tab");
+	const deadline = alarms.find((alarm) => alarm.when === Date.now() + 119_999);
+	assert.ok(deadline, "scheduled the renewed deadline");
+	await advance(119_999, deadline);
+	assert.equal(fake.hasTab(disposable), false);
+	assert.equal(fake.hasTab(second), false);
+	for (const id of [...keep, moved, adopted, released]) assert.ok(fake.hasTab(id), "protected tab " + id);
+});
+
+test("cleanup preserves legacy, remote, named and renamed sessions including new tabs after a rename", async (t) => {
+	const { fake, connect, leave, create, advance, request } = await cleanupFixture(t);
+	const keep = [];
+	for (const [id, hello] of Object.entries({ old: {}, remote: { named: false, remote: true }, user: { named: true } })) {
+		connect(id, id, hello);
+		keep.push(await create(id));
+		await leave(id);
+	}
+	connect("a", "tmp", { named: false });
+	keep.push(await create("a"));
+	connect("admin");
+	assert.equal((await request("admin", "sessions.rename", { from: "tmp", to: "saved" })).error, undefined);
+	keep.push(await create("a"));
+	await leave("a");
+	await advance(180_000);
+	for (const id of keep) assert.ok(fake.hasTab(id), "protected tab " + id);
+});
+
+test("cleanup rechecks a returning owner during the final tab read and retries a refused close", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "proc", { named: false });
+	const [seen, released, id] = await Promise.all([create("a"), create("a"), create("a")]);
+	const { BrowserSession } = await import("../src/browser/session.ts");
+	const session = await BrowserSession.openOwnerOf(id);
+	connect("shared", "proc", { named: false });
+	await leave("a");
+	await advance(180_000);
+	assert.ok(fake.hasTab(id), "another client is still working");
+	await leave("shared");
+	const get = chrome.tabs.get;
+	chrome.tabs.get = async (tabId) => {
+		const tab = await get(tabId);
+		if (tabId === id) connect("b", "proc", { named: false });
+		if (tabId === seen) for (const fn of chrome.tabs.onActivated.listeners) fn({ tabId, windowId: 1 });
+		if (tabId === released) void session.release(released);
+		return tab;
+	};
+	await advance(120_000);
+	assert.ok(fake.hasTab(id) && fake.hasTab(seen) && fake.hasTab(released));
+	chrome.tabs.get = get;
+	await leave("b");
+	const remove = chrome.tabs.remove;
+	chrome.tabs.remove = async () => { throw new Error("tab strip busy"); };
+	await advance(120_000);
+	assert.ok(fake.table()["bridge-claude-proc"].tabIds.includes(id));
+	chrome.tabs.remove = remove;
+	await advance(1);
+	assert.equal(fake.hasTab(id), false);
+	assert.ok(fake.hasTab(seen) && fake.hasTab(released));
+});
+
+test("cleanup resumes in a fresh worker but loses authority on a browser restart", async (t) => {
+	const { fake, connect, leave, create, advance, elapse } = await cleanupFixture(t);
+	connect("a", "worker", { named: false });
+	const id = await create("a");
+	await leave("a");
+	await advance(119_999);
+	const newWorker = await import("../src/browser/session.ts?worker=cleanup");
+	elapse(1);
+	assert.equal((await newWorker.pruneSessions(new Set())).closedTabs, 1);
+	assert.equal(fake.hasTab(id), false);
+	connect("b", "restart", { named: false });
+	const reused = await create("b");
+	await leave("b");
+	await chrome.storage.session.remove(Object.keys(fake.session()));
+	await chrome.tabs.update(reused, { url: "about:blank" });
+	elapse(200_000);
+	assert.equal((await newWorker.pruneSessions(new Set())).closedTabs, 0);
+	assert.ok(fake.hasTab(reused), "a tab number from local storage is not proof");
+});
+
+test("cleanup waits for the last queued call to finish before starting grace", async (t) => {
+	const { fake, connect, leave, create, settle, advance } = await cleanupFixture(t);
+	connect("q", "waiting", { named: false });
+	const id = await create("q");
+	const gate = Promise.withResolvers();
+	const original = chrome.tabs.create;
+	chrome.tabs.create = (params) => gate.promise.then(() => original(params));
+	const waiting = Promise.all([create("q"), create("q")]);
+	await leave("q");
+	await advance(180_000);
+	assert.ok(fake.hasTab(id));
+	gate.resolve();
+	const ids = [id, ...(await waiting)];
+	await settle();
+	await advance(119_999);
+	for (const tab of ids) assert.ok(fake.hasTab(tab));
+	await advance(1);
+	for (const tab of ids) assert.equal(fake.hasTab(tab), false);
+});
+
+test("cleanup never treats a native host outage as the last client leaving", async (t) => {
+	const { fake, port, connect, create, settle, advance } = await cleanupFixture(t);
+	connect("a", "outage", { auto: true });
+	const id = await create("a");
+	for (const fn of port.onDisconnect.listeners) fn();
+	await advance(180_000);
+	assert.ok(fake.hasTab(id));
+	const next = fake.ports.at(-1);
+	assert.notEqual(next, port);
+	next.deliver({ type: "client_connected", clientId: "b", client: { name: "claude", session: "outage", auto: true } });
+	next.deliver({ type: "client_disconnected", clientId: "b" });
+	await settle();
+	await advance(120_000);
+	assert.equal(fake.hasTab(id), false);
+});
+
 test("an old client hanging up leaves the session its successor shares untouched", async () => {
 	const { fake, request, settle, connect, disconnect } = await startBridge();
 	connect("c1", "abc");

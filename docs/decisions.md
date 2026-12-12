@@ -2525,3 +2525,9 @@ Keep that fingerprint with the existing recovery metadata when the original node
 ask for a fresh read. An HTML id change alone still allows recovery.
 
 **Proof.** The rebuilt link and row key cases in `test/frames.test.mjs`.
+
+## D78. Temporary local sessions get two minutes to reconnect
+
+Start the timer after the final disconnect and outstanding calls. Reconnect to reset it. Creation records
+and deadlines survive worker restarts in session storage. Browser restarts and extension updates clear both.
+Recheck ownership and activity before each close. See `test/bridge-clients.test.mjs` and `cli/test/sessions.test.mjs`.

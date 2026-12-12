@@ -14,6 +14,7 @@ const root = mkdtempSync(join(tmpdir(), "local-studio-sessions-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 let chooseSession;
+let sessionIdentity;
 let formatContext;
 let agentsWorking;
 let RELOAD_BUSY;
@@ -23,7 +24,7 @@ before(async () => {
 	const { build } = await import("esbuild");
 	const out = join(root, "bundle.mjs");
 	await build({
-		stdin: { contents: 'export { chooseSession } from "./src/session-name.ts"; export { agentsWorking, RELOAD_BUSY, statusQueryMs } from "./src/sessions.ts"; export { formatContext } from "./src/mcp.ts";', resolveDir: join(here, ".."), loader: "ts" },
+		stdin: { contents: 'export { sessionIdentity } from "./src/client.ts"; export { chooseSession } from "./src/session-name.ts"; export { agentsWorking, RELOAD_BUSY, statusQueryMs } from "./src/sessions.ts"; export { formatContext } from "./src/mcp.ts";', resolveDir: join(here, ".."), loader: "ts" },
 		bundle: true,
 		platform: "node",
 		format: "esm",
@@ -31,7 +32,14 @@ before(async () => {
 		loader: { ".md": "text", ".pub": "text" },
 		logLevel: "silent",
 	});
-	({ chooseSession, formatContext, agentsWorking, RELOAD_BUSY, statusQueryMs } = await import(out));
+	({ chooseSession, sessionIdentity, formatContext, agentsWorking, RELOAD_BUSY, statusQueryMs } = await import(out));
+});
+
+test("each hello distinguishes temporary process sessions from explicit names and older clients", () => {
+	for (const named of [false, true, undefined]) {
+		const hello = sessionIdentity({ name: "agent", session: "report", named });
+		assert.equal(JSON.parse(JSON.stringify(hello)).named, named);
+	}
 });
 
 function repo(...parts) {

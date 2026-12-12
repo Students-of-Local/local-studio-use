@@ -26,7 +26,15 @@ import {
 	dialogSoon,
 } from "../browser/dialog-guard.js";
 import { setCdpMessageHandler } from "../browser/inject.js";
-import { BrowserSession, listSessions, pruneSessions, type SessionMeta, sanitizeLabel } from "../browser/session.js";
+import {
+	BrowserSession,
+	clientLifetime,
+	listSessions,
+	pruneSessions,
+	type SessionMeta,
+	sanitizeLabel,
+	watchAgentTabs,
+} from "../browser/session.js";
 import { probeUserScripts } from "../browser/userscripts-status.js";
 import { veilBegin, veilEnd, veilSessionGone } from "../browser/veil.js";
 import { veilViewFor } from "../browser/veil-state.js";
@@ -104,6 +112,7 @@ import { handleSessionsAdmin } from "./sessions-admin.js";
 import { type DeliveredStep, extensionStatus, type HandlerContext, handlers, normalizeStep } from "./tools.js";
 
 const ALARM_NAME = "local-studio-bridge-keepalive";
+const CLEANUP_ALARM = "local-studio-departure:";
 const WORKER_STARTED_AT = Date.now();
 const LOG_MAX = 200;
 /** Ring buffer of timing lines, readable through bridge.debug. */
@@ -229,6 +238,8 @@ async function onClientConnected(msg: HostClientConnected): Promise<void> {
 		: msg.client.named && msg.client.session
 			? sanitizeLabel(msg.client.session)
 			: undefined;
+	const temporary =
+		!isRemoteClient(msg.client) && !msg.client.named && (msg.client.auto === true || msg.client.named === false);
 	const state: ClientState = {
 		clientId: msg.clientId,
 		name,
@@ -244,9 +255,16 @@ async function onClientConnected(msg: HostClientConnected): Promise<void> {
 			? { wanted: { key: sessionIdFor(msg.client, msg.clientId), name: msg.client.session } }
 			: {}),
 	};
+	if (!temporary && state.meta) state.meta.keepOnDisconnect = true;
 	// The client reconnects under the name it got, so a reload can't hand it another agent's tabs.
 	if (state.wanted && sessionName) assign(state, key, sessionName);
 	clients.set(msg.clientId, state);
+	// A socket may reconnect and leave again during a sweep. Drain its cancellation too.
+	if (!state.unnamed)
+		state.queue = clientLifetime(key, temporary ? "resume" : "keep", liveSessions).then(
+			() => undefined,
+			() => undefined,
+		);
 	// Sessions open lazily on the first browser call: maintenance clients (status, debug,
 	// reload, allow) never touch tabs and must not leave session records behind.
 	console.log(`[Bridge] client ${msg.clientId} (${state.name}, ${state.tier} model) connected as ${state.sessionKey}`);
@@ -262,6 +280,7 @@ function assign(state: ClientState, key: string, name: string): void {
 async function onClientDisconnected(clientId: string): Promise<void> {
 	const state = clients.get(clientId);
 	clients.delete(clientId);
+	if (state) draining.add(state);
 	// A restarted harness can connect before its old process hangs up and get "<name>-2". If it
 	// has no tabs there yet (a first status call opens the session, empty), it gets the one it
 	// asked for, with the tabs it left; the empty "-2" record goes.
@@ -289,23 +308,32 @@ async function onClientDisconnected(clientId: string): Promise<void> {
 	cancelHandbacksFor(clientId);
 	// The files tool: content half moved for a client that left is dropped.
 	dropTransfersForClient(clientId);
+	for (const [requestId, resolve] of pendingDecisions) {
+		if (requestId.startsWith(`${clientId}:`)) {
+			resolve("deny");
+			pendingDecisions.delete(requestId);
+		}
+	}
+	if (state) {
+		await state.queue;
+		draining.delete(state);
+	}
 	// A restarted harness (same session key) can connect before its old socket closes; the
 	// session is still in use then, so leave it alone.
 	const successors = state ? [...clients.values()].filter((c) => c.sessionKey === state.sessionKey) : [];
 	// Hand the session on, so the last of them to leave suspends or drops it.
 	for (const c of successors) c.session ??= state?.session;
-	if (state?.session && successors.length === 0) {
+	if (state?.session && !liveSessions.has(state.sessionKey)) {
 		// Nobody is working in its tabs any more.
 		veilSessionGone(state.session.id);
 		runEnded(state.session.id);
 		// A session that never opened a tab has nothing to re-adopt; drop it instead of piling up.
 		if (!(await state.session.closeIfEmpty())) await state.session.suspend();
 	}
-	for (const [requestId, resolve] of pendingDecisions) {
-		if (requestId.startsWith(`${clientId}:`)) {
-			resolve("deny");
-			pendingDecisions.delete(requestId);
-		}
+	if (state?.meta && !state.meta.keepOnDisconnect && !liveSessions.has(state.sessionKey)) {
+		const when = Date.now() + 120_000;
+		if (await clientLifetime(state.sessionKey, when, liveSessions).catch(() => false))
+			chrome.alarms.create(CLEANUP_ALARM + state.sessionKey, { when });
 	}
 }
 
@@ -1244,6 +1272,7 @@ function onHostMessage(message: HostToExt): void {
 					// Its hello was missed, so nothing says which model it runs.
 					tier: "unknown",
 					sessionKey: `bridge-harness-${message.clientId}`,
+					meta: { agent: "harness", keepOnDisconnect: true },
 					queue: Promise.resolve(),
 					lastActivityAt: 0,
 				};
@@ -1474,15 +1503,21 @@ async function dropEmptyBridgeSessions(): Promise<void> {
 	}
 }
 
-/** Session keys of the harnesses connected right now. */
-function liveSessionKeys(): Set<string> {
-	return new Set([...clients.values()].map((c) => c.sessionKey));
-}
+/** A snapshot could go stale during a tab lookup. Check again at the point of removal. */
+const draining = new Set<ClientState>();
+const liveSessions = {
+	has(id: string, tabId?: number): boolean {
+		return (
+			[...clients.values(), ...draining].some((c) => c.sessionKey === id) ||
+			(tabId !== undefined && (tabCalls.has(tabId) || stuckTabs.has(tabId)))
+		);
+	},
+};
 
 async function prune(reason: string): Promise<void> {
-	const result = await pruneSessions(liveSessionKeys());
+	const result = await pruneSessions(liveSessions);
 	if (result.dropped || result.closedTabs)
-		trace(`prune(${reason}) dropped=${result.dropped} closedBlankTabs=${result.closedTabs}`);
+		trace(`prune(${reason}) dropped=${result.dropped} closedTabs=${result.closedTabs}`);
 }
 
 let alarmTicks = 0;
@@ -1498,13 +1533,16 @@ export function startBridge(): void {
 	setCdpMessageHandler(async (message) => ({ echo: message }));
 	startAskBridge();
 	startHandback();
+	watchAgentTabs();
 	chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
 	chrome.alarms.onAlarm.addListener((alarm) => {
+		if (alarm.name.startsWith(CLEANUP_ALARM) && Date.now() - WORKER_STARTED_AT >= 20_000)
+			return prune("departure").catch(() => undefined);
 		if (alarm.name === ALARM_NAME) {
 			if (!port) trace("alarm: port closed, reconnecting");
 			connect();
-			// Every 5 minutes: forget dead tabs, close blank tabs of abandoned sessions.
-			if (++alarmTicks % 10 === 0) void prune("periodic").catch(() => undefined);
+			// Every 5 minutes: forget dead tabs and retry missed departures.
+			if (++alarmTicks % 10 === 0) return prune("periodic").catch(() => undefined);
 		}
 	});
 	chrome.storage.onChanged.addListener((changes, area) => {
@@ -1556,7 +1594,10 @@ const adminHost = {
 		for (const c of clients.values()) {
 			if (c.sessionKey !== oldId) continue;
 			c.sessionKey = newId;
-			if (c.meta) c.meta.name = newName;
+			if (c.meta) {
+				c.meta.name = newName;
+				c.meta.keepOnDisconnect = true;
+			}
 			c.label = `${c.name} · ${newName}`;
 			send({ type: "event", clientId: c.clientId, event: "session_renamed", data: { session: newName } });
 		}
