@@ -8,27 +8,44 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "dist", "index.js");
 const skill = readFileSync(join(here, "..", "..", "skills", "local-studio-browser", "SKILL.md"), "utf8");
+const plugin = readFileSync(join(here, "..", "..", "plugins", "browser-use", "skills", "browser-use", "SKILL.md"), "utf8");
 const root = mkdtempSync(join(tmpdir(), "local-studio-skill-"));
 let mcp;
 let tools;
+let smallTools;
+let hidden;
 let instructions;
+
+async function connect(profile) {
+	const client = new Client({ name: "local-studio-skill-test", version: "0.0.0" });
+	await client.connect(
+		new StdioClientTransport({
+			command: process.execPath,
+			args: [cli, "mcp", "--profile", profile],
+			env: { HOME: join(root, "home"), PATH: dirname(process.execPath), LOCAL_STUDIO_BROWSER_SOCKET_DIR: join(root, "sock"), LOCAL_STUDIO_COMPUTER_BIN: join(root, "no-helper"), LOCAL_STUDIO_CLI_BIN: join(root, "no-store") },
+			stderr: "ignore",
+		}),
+	);
+	return client;
+}
 
 before(async () => {
 	mkdirSync(join(root, "home"));
 	mkdirSync(join(root, "sock"), { mode: 0o700 });
-	mcp = new Client({ name: "local-studio-skill-test", version: "0.0.0" });
-	await mcp.connect(
-		new StdioClientTransport({
-			command: process.execPath,
-			args: [cli, "mcp"],
-			env: { HOME: join(root, "home"), PATH: dirname(process.execPath), LOCAL_STUDIO_BROWSER_SOCKET_DIR: join(root, "sock") },
-			stderr: "ignore",
-		}),
-	);
+	const small = await connect("small");
+	try {
+		smallTools = new Map((await small.listTools()).tools.map((t) => [t.name, t]));
+		const list = await small.callTool({ name: "more_tools", arguments: {} });
+		hidden = new Set([...list.content[0].text.matchAll(/^([a-z_]+): /gm)].map((m) => m[1]));
+	} finally {
+		await small.close();
+	}
+	mcp = await connect("full");
 	tools = new Map((await mcp.listTools()).tools.map((t) => [t.name, t]));
 	instructions = mcp.getInstructions() ?? "";
 });
@@ -53,24 +70,72 @@ test("every tool the skill names exists", () => {
 	);
 	// Also tool calls in the worked examples: `name {...}` at the start of a line.
 	for (const m of skill.matchAll(/(?:^|`)([a-z]+(?:_[a-z]+)*) \{/gm)) named.add(m[1]);
-	for (const name of named) assert.ok(tools.has(name), `SKILL.md mentions ${name}, which the MCP server doesn't have`);
+	for (const name of named) assert.ok((name === "more_tools" ? smallTools : tools).has(name), `SKILL.md mentions ${name}, which the MCP server doesn't have`);
 	for (const core of ["tabs_context", "status", "navigate", "read_page", "click", "fill", "type", "wait", "handle_dialog", "tabs_show", "tabs_close"]) {
 		assert.ok(named.has(core), `SKILL.md should teach ${core}`);
 	}
 });
 
+const schemas = new AjvJsonSchemaValidator();
+
+function checkCall(tool, name, args) {
+	assert.ok(tool, `example uses unknown tool ${name}`);
+	// Extra properties may otherwise be dropped, turning a misspelled tabId into a call on the current tab.
+	const validate = schemas.getValidator({ ...tool.inputSchema, additionalProperties: false });
+	const result = validate(args);
+	assert.ok(result.valid, `${name}: ${result.errorMessage}`);
+}
+
+function examples(text, small = false) {
+	return Array.from(text.matchAll(/`?([a-z]+(?:_[a-z]+)*) (\{[^`\n]*\})/g), ([, name, json]) => {
+		const args = JSON.parse(json);
+		if (name !== "more_tools") {
+			checkCall((small ? smallTools : tools).get(name), name, args);
+			return [name, args];
+		}
+		checkCall(smallTools.get(name), name, args);
+		if (args.name === undefined && args.arguments === undefined) return [name, args];
+		assert.ok(hidden.has(args.name), `${args.name} is unavailable behind more_tools`);
+		if (args.arguments === undefined) return [name, args];
+		checkCall(tools.get(args.name), args.name, args.arguments);
+		return [args.name, args.arguments, "wrapped"];
+	});
+}
+
 test("every example call uses real parameters", () => {
-	const calls = [...skill.matchAll(/`?([a-z]+(?:_[a-z]+)*) (\{[^`\n]*\})/g)];
-	assert.ok(calls.length >= 15, `expected many example calls, found ${calls.length}`);
-	for (const [, name, json] of calls) {
-		const tool = tools.get(name);
-		assert.ok(tool, `example uses unknown tool ${name}`);
-		const args = JSON.parse(json.replace(/"tabId":\.\.\./g, '"tabId":1'));
-		const props = Object.keys(tool.inputSchema.properties ?? {});
-		for (const key of Object.keys(args)) assert.ok(props.includes(key), `${name} has no parameter ${key} (example ${json})`);
-		for (const req of tool.inputSchema.required ?? []) assert.ok(req in args, `${name} example ${json} lacks required ${req}`);
-	}
+	assert.ok(examples(skill).length >= 15);
+	examples(plugin);
 });
+
+for (const [source, text] of [["app", skill], ["plugin", plugin]]) {
+	test(`${source}: a small-profile agent keeps the earlier tab and acts on the chosen task tab`, () => {
+		const all = examples(text);
+		for (const tool of ["tabs_create", "tabs_select", "run_js", "tabs_release", "session_end"]) {
+			assert.ok(all.some(([name, , wrapped]) => name === tool && !wrapped), `missing direct ${tool}`);
+			assert.ok(all.some(([name, , wrapped]) => name === tool && wrapped), `missing wrapped ${tool}`);
+		}
+		const block = text.match(/## Two tabs[^\n]*\n[\s\S]*?```\n([\s\S]*?)```/);
+		assert.ok(block, "missing two-tab example");
+		const earlier = Number(block[1].match(/^tabs_context \{\} -> \* (\d+)/)?.[1]);
+		assert.ok(Number.isInteger(earlier), "start with a tab from earlier work");
+		const ids = [...block[1].matchAll(/-> tabId (\d+)/g)].map((m) => Number(m[1]));
+		assert.equal(new Set([earlier, ...ids]).size, 3, "keep the earlier tab separate from both new tabs");
+		const calls = examples(block[1], true);
+		assert.deepEqual(calls.map(([name]) => name), [
+			"tabs_context", "tabs_create", "tabs_create", "tabs_select", "run_js", "tabs_context", "tabs_close", "tabs_release", "tabs_context",
+		]);
+		const byName = new Map(calls);
+		assert.equal(byName.get("tabs_select").tabId, ids[0]);
+		assert.equal(byName.get("run_js").tabId, ids[0]);
+		assert.equal(byName.get("run_js").world ?? "user", "user");
+		assert.equal(byName.get("tabs_close").tabId, ids[0]);
+		assert.equal(byName.get("tabs_release").tabId, ids[1]);
+		assert.ok(block[1].trimEnd().endsWith(`tabs_context {} -> ${earlier}`));
+		assert.match(text, /only when every tab belongs to (?:this|the) finished task/i);
+		assert.deepEqual(examples(text).filter(([name]) => name === "session_end").map(([, args]) => args.close), [true, true]);
+		assert.ok(text.length <= 8000 && text.trimEnd().split("\n").length <= 150);
+	});
+}
 
 test("server instructions and the skill teach the same rules", () => {
 	const pairs = [
@@ -115,6 +180,8 @@ test("the worked examples act on changes: no read_page straight after an input t
 
 test("PR 196 r1 first-F3: the form example's request gives the name and email it fills, so none is invented", () => {
 	const form = skill.slice(skill.indexOf("**Fill and submit a form.**"));
+	assert.match(form, /tabs_context \{\} -> No tabs yet\nnavigate .* -> tabId 41/);
+	assert.match(form, /tabs_context \{\} -> \* 41\ntabs_close \{"tabId":41\}/);
 	assert.match(form, /^\*\*Fill and submit a form\.\*\* The user asks you to send the contact form with their name\s+and email\./);
 	assert.match(form, /fill \{"ref":"e7","value":"ada@example\.com"\}/, "the example fills an email, so the request must give one");
 });

@@ -25,6 +25,7 @@
   `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
+- The browser skills show how to switch tabs, read page data and close only the tabs from a task.
 - The extension icons, side panel and script bar now use Local Studio’s blue cloud.
 - Browser reads long tables faster and measures only the requested controls on later ranked pages.
 - Small agents get tab shortcuts and can read long script results without running the script again.
