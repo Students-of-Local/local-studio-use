@@ -130,11 +130,17 @@ test("computer-use: a Mac click can yield to a busy window and read the same win
 	const codes = reply.trim().split("\n").map((line) => JSON.parse(JSON.parse(line).result.content[0].text).error.code);
 	assert.deepEqual(codes, ["permission_denied", "window_not_found"]);
 	assert.doesNotMatch(computerGuide, /never take focus/i);
+	assert.match(computerGuide, /only if `retry` is `safe`,\s+the app is free and the action is still needed/);
+	assert.match(computerGuide, /after_snapshot`, get fresh refs/);
+	assert.match(computerGuide, /Never repeat completed or uncertain actions/);
 	for (const field of ["in_use", "complete", "done", "may_land"]) assert.ok(computerGuide.includes(`\`${field}\``), field);
 	assert.deepEqual(example("more_tools"), { name: "computer_run_steps" });
 });
 
 test("computer-use: the optional guest examples only list and inspect a running guest", () => {
+	assert.match(computerGuide, /dedicated guest already authorized for this work/);
+	assert.match(computerGuide, /If the approved guest\s+`build` is `running`/);
+	assert.match(computerGuide, /Never boot or reset guests automatically,[^.]+bypass a desktop refusal/);
 	const examples = [...computerGuide.matchAll(/`local-studio-browser vm ([^`]+)`/g)].map(([, args]) => args);
 	assert.deepEqual(examples, ["list --json", "exec build -- uname -s"]);
 });
