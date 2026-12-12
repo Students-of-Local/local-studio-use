@@ -31,6 +31,7 @@ import { COMMAND_NAME } from "./self.ts";
 import { envVar } from "./env.ts";
 import { RELEASE_REPO, RELEASE_TAG_PREFIX } from "../../src/release-source.ts";
 import { configDir, dataDir, writeJsonPrivate } from "./files.ts";
+import { readRolledBack, removeRolledBack, writeRolledBack } from "./rolled-back.ts";
 
 export { configDir };
 
@@ -224,6 +225,15 @@ export function isNewer(a: string | undefined, b: string | undefined): boolean {
 	if (!x) return false;
 	const y = b ? parseVersion(b) : undefined;
 	return !y || compareVersions(x, y) > 0;
+}
+
+/**
+ * An install of `version` just went in (an update, or `install --release` once its pointer moved): a rollback record
+ * stays only while what runs is no newer than the version the person rolled back to (docs/host-contract.md, rule 5).
+ */
+export function noteInstalled(version: string | undefined): void {
+	const record = readRolledBack();
+	if (record && isNewer(version, record.to)) removeRolledBack();
 }
 
 // ---- GitHub releases -------------------------------------------------------
@@ -560,6 +570,7 @@ export function swapIn(staged: string): void {
 		if (existsSync(prev) && !existsSync(app)) renameSync(prev, app);
 		throw err;
 	}
+	noteInstalled(installedVersion(app));
 }
 
 /** Re-register the native host and the launcher from the release now in app/. */
@@ -731,6 +742,9 @@ export function swapBack(log: (line: string) => void): { from?: string; to?: str
 		renameSync(app, hold);
 		renameSync(prev, app);
 		renameSync(hold, prev);
+		// Back to an older version: a host must not undo it. Forward again (a second rollback): as an install of `to`.
+		if (from && to && isNewer(from, to)) writeRolledBack(from, to);
+		else noteInstalled(to);
 	});
 	const status = readStatus();
 	if (status) writeStatus({ ...status, current: to ?? status.current, available: isNewer(status.latest, to) });
