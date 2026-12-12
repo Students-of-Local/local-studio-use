@@ -98,7 +98,7 @@ function examples(text, small = false) {
 		assert.ok(hidden.has(args.name), `${args.name} is unavailable behind more_tools`);
 		if (args.arguments === undefined) return [name, args];
 		checkCall(tools.get(args.name), args.name, args.arguments);
-		return [args.name, args.arguments];
+		return [args.name, args.arguments, "wrapped"];
 	});
 }
 
@@ -109,6 +109,11 @@ test("every example call uses real parameters", () => {
 
 for (const [source, text] of [["app", skill], ["plugin", plugin]]) {
 	test(`${source}: a small-profile agent keeps the earlier tab and acts on the chosen task tab`, () => {
+		const all = examples(text);
+		for (const tool of ["tabs_create", "tabs_select", "run_js", "tabs_release", "session_end"]) {
+			assert.ok(all.some(([name, , wrapped]) => name === tool && !wrapped), `missing direct ${tool}`);
+			assert.ok(all.some(([name, , wrapped]) => name === tool && wrapped), `missing wrapped ${tool}`);
+		}
 		const block = text.match(/## Two tabs[^\n]*\n[\s\S]*?```\n([\s\S]*?)```/);
 		assert.ok(block, "missing two-tab example");
 		const earlier = Number(block[1].match(/^tabs_context \{\} -> \* (\d+)/)?.[1]);
@@ -175,6 +180,8 @@ test("the worked examples act on changes: no read_page straight after an input t
 
 test("PR 196 r1 first-F3: the form example's request gives the name and email it fills, so none is invented", () => {
 	const form = skill.slice(skill.indexOf("**Fill and submit a form.**"));
+	assert.match(form, /tabs_context \{\} -> No tabs yet\nnavigate .* -> tabId 41/);
+	assert.match(form, /tabs_context \{\} -> \* 41\ntabs_close \{"tabId":41\}/);
 	assert.match(form, /^\*\*Fill and submit a form\.\*\* The user asks you to send the contact form with their name\s+and email\./);
 	assert.match(form, /fill \{"ref":"e7","value":"ada@example\.com"\}/, "the example fills an email, so the request must give one");
 });

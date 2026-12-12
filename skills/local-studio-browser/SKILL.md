@@ -49,7 +49,7 @@ tabs_context {} -> 17
 
 ## Recover
 
-- If the refs are gone, read again. Verify the same item is present before retrying. Never guess a ref.
+- If the refs are gone, read again. Check whether the action already succeeded before retrying. Verify the same item is present. Never guess a ref.
 - For a loading page, use `wait {"text":"Order confirmed","timeoutMs":15000}` instead of polling.
 - Error `interrupted` means the call may have run. Check the result before repeating any action.
 - Error `dialog_open` indicates a frozen page. `handle_dialog {"tabId":41,"accept":false}` is
@@ -122,7 +122,7 @@ Without `close:true`, ending the session hands the tabs to the user. Check the r
 and email.
 
 ```
-tabs_context {}
+tabs_context {} -> No tabs yet
 navigate {"url":"https://example.com/contact"} -> tabId 41
 read_page {"filter":"interactive"} -> e3 textbox "Name", e4 textbox "Email", e5 button "Send"
 fill {"ref":"e3","value":"Ada"}
@@ -131,6 +131,7 @@ fill {"ref":"e7","value":"ada@example.com"}
 click {"ref":"e8"}
 wait {"text":"Thanks"}
 read_page {} -> "Thanks, Ada. We got your message."
+tabs_context {} -> * 41
 tabs_close {"tabId":41}
 ```
 
