@@ -1346,22 +1346,40 @@ test("small agents can select a tab and continue a script value once without run
 		const next = await more("run_js", { ...script, offset: 50_000 });
 		assert.match(next.content[0].text, /^\[Characters 50,000/);
 		for (const change of [{ tabId: 42 }, { code: "other" }, { world: "main" }]) {
-			assert.equal((await more("run_js", { ...script, ...change, offset: 50_000 })).isError, true);
+			await more("run_js", script);
+			const before = host.methods();
+			const mismatch = await more("run_js", { ...script, ...change, offset: 50_000 });
+			assert.equal(mismatch.isError, true);
+			assert.match(mismatch.content[0].text, /No value is kept/);
+			assert.deepEqual(host.methods(), before);
 		}
-		assert.deepEqual(host.methods(), ["evaluate"]);
+		assert.equal(host.methods().length, 4);
 		for (const [name, args] of [["tabs_select", { tabId: 42 }], ["session_info", {}]]) {
 			await more("run_js", script);
 			assert.ok(!(await more(name, args)).isError);
 			assert.equal((await more("run_js", { ...script, offset: 50_000 })).isError, true);
 		}
-		assert.equal(host.methods().filter((m) => m === "evaluate").length, 3);
-		assert.match(await context(), /navigate.*group/);
+		assert.equal(host.methods().filter((m) => m === "evaluate").length, 6);
+		assert.match(await context(), /navigate.*group.*background/);
 		tabs = [{ tabId: 41, current: false, title: "Receipt", url: "https://example.com" }];
 		const guide = await context();
 		assert.match(guide, /more_tools .*"tabs_select".*"tabId":41/);
 		assert.match(guide, /"run_js".*"tabId":41/);
-		assert.match(guide, /"session_end".*"close":true/);
-		assert.match(guide, /tabs_create/);
+		tabs[0].current = true;
+		tabs.push({ tabId: 42, current: false, title: "Invoice", url: "https://example.com/b" });
+		const pair = await context();
+		assert.match(pair, /"tabs_select".*"tabId":42/);
+		assert.match(pair, /isolated.*"run_js".*"tabId":42/i);
+		assert.match(pair, /"session_end".*"close":false/);
+		assert.match(pair, /only.*every tab.*disposable/i);
+		assert.match(pair, /background.*tabs_create/i);
+		const outside = { tabId: 17, current: false, inGroup: false, title: "Earlier", url: "https://example.com/old" };
+		tabs.unshift(outside);
+		const mixed = await context();
+		assert.match(mixed, /"tabs_select".*"tabId":42/);
+		assert.match(mixed, /"run_js".*"tabId":42/);
+		tabs = [outside];
+		assert.doesNotMatch(await context(), /"tabs_select"|"run_js"/);
 	} finally {
 		await client.close();
 		host.close();
@@ -1403,6 +1421,8 @@ test("scoped tab tips and more_tools only suggest operations this session can us
 	const client = new Client({ name: "scoped-tabs-test", version: "0" });
 	try {
 		await client.connect(b);
+		const denied = await client.callTool({ name: "more_tools", arguments: { name: "navigate" } });
+		assert.doesNotMatch(denied.content[0].text, /call it directly/);
 		for (const request of [{ name: "tabs_context", arguments: {} }, { name: "more_tools", arguments: { name: "close group" } }]) {
 			const result = await client.callTool(request);
 			assert.doesNotMatch(result.content[0].text, /tabs_select|run_js|session_end|navigate|tabs_create/);

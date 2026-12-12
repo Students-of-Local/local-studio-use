@@ -132,14 +132,19 @@ function argNames(tool: RegisteredTool): string {
  */
 export function hideOutsideCore(server: McpServer): () => void {
 	const hidden = new Map<string, RegisteredTool>();
+	const visible = new Set<string>();
 	const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
 	(server as unknown as { registerTool: (...args: unknown[]) => unknown }).registerTool = (name: unknown, ...rest: unknown[]) => {
 		const tool = register(name, ...rest) as RegisteredTool | undefined;
-		if (tool && !SMALL_CORE.has(String(name))) {
-			tool.disable();
-			hidden.set(String(name), tool);
+		if (tool) {
+			if (SMALL_CORE.has(String(name))) visible.add(String(name));
+			else {
+				tool.disable();
+				hidden.set(String(name), tool);
+			}
 			const remove = tool.remove.bind(tool);
 			tool.remove = () => {
+				visible.delete(String(name));
 				hidden.delete(String(name));
 				remove();
 			};
@@ -168,7 +173,7 @@ export function hideOutsideCore(server: McpServer): () => void {
 					);
 				const tool = hidden.get(name);
 				if (!tool) {
-					if (SMALL_CORE.has(name)) return reply(`${name} is already in your tool list: call it directly.`, true);
+					if (visible.has(name)) return reply(`${name} is already in your tool list: call it directly.`, true);
 					const match = tasks.get(name.toLowerCase().replace(/[_-]+/g, " "));
 					if (match && hidden.has(match)) return reply(`Did you mean ${match}? Nothing ran. See more_tools {"name":"${match}"} for the arguments.`, true);
 					const near = [...hidden.keys()].filter((n) => n.includes(name) || name.includes(n) || n.split("_").some((p) => p.length > 3 && name.includes(p)));
