@@ -261,14 +261,18 @@ function guestFixture(t) {
 		await listGuests(root, json, (s) => lines.push(s));
 		return json ? JSON.parse(lines[0]) : lines;
 	}
-	return { add, list, seen };
+	return { add, list, seen, root };
 }
 
 const noUnixSockets = process.platform === "win32" ? "guest helpers use Unix sockets" : false;
 
 test("vm list distinguishes a stopped guest from an inconclusive status", { skip: noUnixSockets }, async (t) => {
-	const { add, list, seen } = guestFixture(t);
+	const { add, list, seen, root } = guestFixture(t);
 	assert.deepEqual(await list(), []);
+	await add(".cache");
+	for (const file of ["junk", ".DS_Store"]) writeFileSync(join(root, "guests", file), "");
+	assert.deepEqual(await list(), []);
+	assert.doesNotMatch((await list(false)).join(" "), /vm up/);
 	const session = await add("a", (s) => s.end('{"ok":true,"state":"running","boot":"session"}\n'));
 	writeFileSync(join(session, "session.vzvmsave"), "");
 	const ready = await add("b");

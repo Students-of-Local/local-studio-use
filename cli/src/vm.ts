@@ -78,6 +78,8 @@ export interface VmArgs {
 	cmd?: string;
 }
 
+const GUEST_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+
 const SUBS: Record<VmSub, string[]> = {
 	list: ["--json"],
 	up: ["--cold", "--from-ready", "--force", "--json"],
@@ -123,7 +125,7 @@ export function parseVmArgs(args: string[]): VmArgs | string {
 	}
 	const [name, ...extra] = positional;
 	if (!name) return `vm ${out.sub} needs a guest name, for example linux.`;
-	if (!/^[a-z][a-z0-9-]{0,31}$/.test(name)) return `"${name}" is not a guest name: use lowercase letters, digits and dashes, starting with a letter, up to 32.`;
+	if (!GUEST_NAME.test(name)) return `"${name}" is not a guest name: use lowercase letters, digits and dashes, starting with a letter, up to 32.`;
 	out.name = name;
 	if (out.sub === "exec") {
 		const words = [...extra, ...tail];
@@ -557,7 +559,12 @@ async function guestRow(root: string, name: string) {
 /** Share the sorted queue so a slow helper occupies only one of the eight sockets. */
 export async function listGuests(root: string, json: boolean, log: (line: string) => void): Promise<void> {
 	const dir = join(root, "guests");
-	const names = existsSync(dir) ? readdirSync(dir).sort() : [];
+	const names = existsSync(dir)
+		? readdirSync(dir, { withFileTypes: true })
+				.filter((entry) => entry.isDirectory() && GUEST_NAME.test(entry.name))
+				.map((entry) => entry.name)
+				.sort()
+		: [];
 	const queue = names.entries();
 	const rows: Awaited<ReturnType<typeof guestRow>>[] = [];
 	async function worker() {
@@ -565,7 +572,7 @@ export async function listGuests(root: string, json: boolean, log: (line: string
 	}
 	await Promise.all(Array.from({ length: Math.min(8, names.length) }, worker));
 	if (json) log(JSON.stringify(rows));
-	else if (!rows.length) log(`No guests yet. Start one with \`${COMMAND_NAME} vm up linux\`.`);
+	else if (!rows.length) log("No guests configured.");
 	else {
 		for (const row of rows) {
 			const hint = row.state === "unknown" ? `  (no valid status, retry \`${COMMAND_NAME} vm list\`)` : "";
