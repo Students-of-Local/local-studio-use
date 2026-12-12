@@ -56,6 +56,7 @@
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
+- Browser stops before following a rebuilt link to a different destination.
 - Browser tools read all labels on a form field and stop if a reused field changes its name.
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.

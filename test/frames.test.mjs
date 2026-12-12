@@ -2112,3 +2112,37 @@ test("controls share a row hash only during a read, and an action checks the row
 	for (const i of [20, 21]) assert.equal(first.nodes[i].ref, second.nodes[i].ref);
 	assert.deepEqual([initial, walks], [2, 2]);
 });
+
+const { classify } = await import("../src/bridge/errors.ts");
+for (const reread of [false, true]) {
+	test(`a rebuilt link with a new destination refuses the old ref (reread: ${reread})`, async (t) => {
+		const { page, button, read, resolve } = labelledPage(t);
+		Object.assign(button, { tagName: "A", localName: "a", href: "#receipt42" });
+		const old = await read();
+		button.isConnected = false;
+		const replacement = { ...button, href: "#receipt43", isConnected: true };
+		page.document.querySelectorAll = () => [replacement];
+		if (reread) await read();
+		assert.throws(() => resolve(old.ref), (err) => {
+			assert.match(err.message, /changed.*read_page/);
+			assert.equal(classify(new Error(err.message), "click").error.code, "stale_ref");
+			return true;
+		});
+		const fresh = await read();
+		assert.notEqual(fresh.ref, old.ref);
+		assert.equal(resolve(fresh.ref), replacement);
+	});
+}
+
+test("a different row key blocks recovery even under the same name and text", async (t) => {
+	const { page, button, read, resolve } = labelledPage(t);
+	button["data-key"] = "one";
+	const old = await read();
+	button.isConnected = false;
+	const copy = { ...button, isConnected: true, "data-key": "two" };
+	page.document.querySelectorAll = () => [copy];
+	assert.throws(() => resolve(old.ref), /changed.*read_page/);
+	copy["data-key"] = "one";
+	copy.id = "new-id";
+	assert.equal(resolve(old.ref), copy);
+});

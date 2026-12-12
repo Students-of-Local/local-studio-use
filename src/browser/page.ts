@@ -724,6 +724,9 @@ export function refFrameCover(el: Element, x: number, y: number): string | { off
 	return null;
 }
 
+// Keep the original print with the bounded recovery metadata even after a read drops the detached node.
+type RefMeta = { role: string; name: string; ctx: string; alike: boolean; print: string };
+
 /**
  * The element a ref names, or an error the agent can act on. Refuses a ref whose element left
  * the page or now shows something else, rather than acting on whatever holds it now.
@@ -773,7 +776,6 @@ function resolveRef(ref: string, live: (el: Element) => boolean, print: (el: Ele
 	// those in a row with the same text and those elsewhere. Only one in the same row, for a ref never acted on and with
 	// no look-alike when it was read, takes the ref: a control in another row is another control (a weak model repeating
 	// "Remove" must never reach the next row), and two in the same row can't be told apart.
-	type RefMeta = { role: string; name: string; ctx: string; alike: boolean };
 	const meta =
 		w.__localStudioRefMeta instanceof Map ? (w.__localStudioRefMeta as Map<string, RefMeta>).get(ref) : undefined;
 	const findLike =
@@ -797,8 +799,14 @@ function resolveRef(ref: string, live: (el: Element) => boolean, print: (el: Ele
 	const heals = (found: { same: Element[]; cut: boolean } | undefined): found is { same: Element[]; cut: boolean } =>
 		!!found && canTake && !found.cut && found.same.length === 1;
 	const take = (found: Element): Element => {
+		// Matching text alone cannot prove a rebuilt link still goes to the same place.
+		const fp = print(found);
+		if (fp !== meta?.print)
+			throw new Error(
+				`Ref ${ref} now shows something else: the rebuilt control or its row changed. Nothing was done. Call read_page for fresh refs.`,
+			);
 		refs?.set(ref, found);
-		prints?.set(ref, print(found));
+		prints?.set(ref, fp);
 		gone?.delete(ref);
 		if (refOfMap) {
 			if (el && refOfMap.get(el) === ref) refOfMap.delete(el);
@@ -1006,7 +1014,6 @@ export function pageSnapshot(
 	// What each ref named when it was read: role, name, the row it sat in, and whether another listed control had all
 	// three (alike). resolveRef finds the control again by them when the page rebuilt it (D51). Kept for refs whose
 	// element left too, at most 3000.
-	type RefMeta = { role: string; name: string; ctx: string; alike: boolean };
 	const meta =
 		w.__localStudioRefMeta instanceof Map
 			? (w.__localStudioRefMeta as Map<string, RefMeta>)
@@ -1451,7 +1458,13 @@ export function pageSnapshot(
 		if (at.frame) node.frame = at.frame.slice(0, 120);
 		nodes.push(node);
 		// A truncated name alone cannot prove that a rebuilt control is the same one.
-		const m = { role: node.role as string, name: name.length <= 120 ? name : "", ctx: rowText(el), alike: false };
+		const m = {
+			role: node.role as string,
+			name: name.length <= 120 ? name : "",
+			ctx: rowText(el),
+			alike: false,
+			print: fp,
+		};
 		meta.delete(ref);
 		meta.set(ref, m);
 		const key = `${m.role}\u0000${m.name}\u0000${m.ctx}`;
