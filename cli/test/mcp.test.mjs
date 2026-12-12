@@ -143,6 +143,89 @@ test("a tool call without a browser fails fast with the not-connected message", 
 	assert.ok(Date.now() - started < 5000, "did not wait for a bridge that never existed");
 });
 
+async function loadSearchServer() {
+	const out = join(root, "mcp-bundle-scoped-md.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	return import(out);
+}
+
+test("remote and scoped search stay on SearXNG, and a local failure never falls back", async () => {
+	const { createMcpServer } = await loadSearchServer();
+	const seen = [];
+	const fixture = createHttpServer((req, res) => {
+		seen.push(req.method);
+		if (req.method === "POST") {
+			res.writeHead(503);
+			return res.end("provider error");
+		}
+		res.end(JSON.stringify({ results: [{ title: "Original", url: "https://example.com/" }] }));
+	});
+	await new Promise((r) => fixture.listen(0, "127.0.0.1", r));
+	const origin = `http://127.0.0.1:${fixture.address().port}`;
+	const saved = { LOCAL_STUDIO_BROWSER_LSS_URL: process.env.LOCAL_STUDIO_BROWSER_LSS_URL, SEARXNG_URL: process.env.SEARXNG_URL };
+	process.env.LOCAL_STUDIO_BROWSER_LSS_URL = process.env.SEARXNG_URL = origin;
+	try {
+		for (const options of [{ remote: true }, { allowedTools: new Set(["search"]) }, {}]) {
+			const { server, client: bridge } = createMcpServer({ session: "test-search", ...options });
+			const [a, b] = InMemoryTransport.createLinkedPair();
+			const c = new Client({ name: "search-test", version: "0" });
+			try {
+				await server.connect(a);
+				await c.connect(b);
+				const answer = await c.callTool({ name: "search", arguments: { query: "invoice" } });
+				if (options.remote || options.allowedTools) assert.match(answer.content[0].text, /Original/);
+				else assert.match(answer.content[0].text, /HTTP 503/);
+			} finally {
+				await c.close();
+				bridge.close();
+			}
+		}
+		assert.deepEqual(seen, ["GET", "GET", "POST"]);
+	} finally {
+		fixture.close();
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+});
+
+test("local search uses one configured provider in full and small profiles", async () => {
+	const calls = [];
+	const service = createHttpServer(async (req, res) => {
+		let body = "";
+		for await (const chunk of req) body += chunk;
+		calls.push([req.method, req.url, body && JSON.parse(body)]);
+		res.setHeader("Content-Type", "application/json");
+		res.end(JSON.stringify({ hits: [{ title: "Receipt", url: "https://example.com/42", source: "sample", snippet: "Total" }] }));
+	});
+	await new Promise((r) => service.listen(0, "127.0.0.1", r));
+	try {
+		for (const profile of ["full", "small"]) {
+			const c = new Client({ name: "lookup", version: "0" });
+			try {
+				await c.connect(new StdioClientTransport({
+					command: process.execPath,
+					args: [cli, "mcp", "--profile", profile],
+					env: { HOME: join(root, "home"), PATH: dirname(process.execPath), LOCAL_STUDIO_BROWSER_LSS_URL: `http://127.0.0.1:${service.address().port}`, LOCAL_STUDIO_COMPUTER_BIN: join(root, "no-helper") },
+					stderr: "ignore",
+				}));
+				const request = { name: "search", arguments: { query: " invoice ", limit: 2 } };
+				const answer = await c.callTool(profile === "small" ? { name: "more_tools", arguments: request } : request);
+				assert.ok(!answer.isError, answer.content[0].text);
+				assert.deepEqual(JSON.parse(answer.content[0].text), {
+					query: "invoice", results: [{ title: "Receipt", url: "https://example.com/42", engine: "sample", content: "Total" }],
+				});
+			} finally {
+				await c.close();
+			}
+		}
+		assert.deepEqual(calls, Array(2).fill(["POST", "/v1/search", { query: "invoice", limit: 2 }]));
+	} finally {
+		service.close();
+	}
+});
+
 test("page_markdown with no Firecrawl set up names the tools that work instead", async () => {
 	// Round 1 of evals/weak-model: Haiku tried page_markdown on a PDF and got only setup advice meant for the user.
 	const md = await mcp.callTool({ name: "page_markdown", arguments: { url: "https://example.com/" } });
@@ -153,11 +236,7 @@ test("page_markdown with no Firecrawl set up names the tools that work instead",
 // PR 201 second-F6: what a tool result says to do instead names only this session's tools. A session with page_markdown
 // but no navigate was told to read the page with navigate, and following that is a refusal.
 test("page_markdown with no Firecrawl, in a session without navigate, names no tool it lacks", async () => {
-	const { build } = await import("esbuild");
-	const out = join(root, "mcp-bundle-scoped-md.mjs");
-	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
-	const { createMcpServer } = await import(out);
-	const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+	const { createMcpServer } = await loadSearchServer();
 	const saved = { dir: process.env.LOCAL_STUDIO_BROWSER_DIR, url: process.env.FIRECRAWL_API_URL };
 	const config = join(root, "scoped-md-config");
 	mkdirSync(config, { recursive: true });

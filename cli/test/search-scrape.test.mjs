@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { assertSelfHostedFirecrawlUrl, firecrawlCrawl, firecrawlMap, pageMarkdown, requireFirecrawlApiUrl } from "../src/firecrawl.ts";
+import { localSearch } from "../src/local-search.ts";
 import { requireSearxngUrl, searxSearch, searxngUrl } from "../src/searx.ts";
 
 const saved = { ...process.env };
@@ -160,5 +161,58 @@ describe("firecrawl self-host only", () => {
 		await firecrawlCrawl("https://example.com", { limit: 3 });
 		srv.close();
 		assert.deepEqual(seen, ["/v2/map", "/v2/crawl"]);
+	});
+});
+
+describe("local search", () => {
+	const run = async (t, respond) => {
+		const server = createServer(respond);
+		await new Promise((r) => server.listen(0, "127.0.0.1", r));
+		t.after(() => server.close());
+		return `http://127.0.0.1:${server.address().port}`;
+	};
+
+	it("only accepts a bare loopback origin and refuses unsupported filters before sending", async (t) => {
+		let count = 0;
+		const origin = await run(t, (_, res) => { count++; res.end("{}"); });
+		for (const bad of ["http://example.com", "http://127.1", "https://127.0.0.1", "http://user@127.0.0.1", origin + "/other", origin + "?query", origin + "#hash", "http://[::2]"]) {
+			await assert.rejects(localSearch(bad, { query: "abc" }), /loopback/);
+		}
+		for (const extra of [{ language: "en" }, { categories: "news" }]) {
+			await assert.rejects(localSearch(origin, { query: "q", ...extra }), /Omit/);
+		}
+		await assert.rejects(localSearch(origin, { query: "   " }), /non-empty/);
+		assert.equal(count, 0);
+	});
+
+	it("bounds the reply and returns only usable web hits, including a valid empty search", async (t) => {
+		const response = [
+			{ hits: [] },
+			{ hits: [null, { title: "Skip", url: "file:///example" }, { title: "Skip", url: "https://name@example.com" }, { title: "One", url: "https://example.com/a" }, { title: "Two", url: "https://example.com/b" }] },
+			{ hits: [], diagnostics: [{ ok: false }] },
+			{ hits: [{ title: "No link" }] },
+			{ hits: "bad" },
+			{ hits: [], extra: "x".repeat(1024 * 1024) },
+		];
+		const origin = await run(t, (_, res) => res.end(JSON.stringify(response.shift())));
+		assert.deepEqual(await localSearch(origin, { query: " q " }), { query: "q", results: [] });
+		const out = await localSearch(origin + "/", { query: "q", limit: 0 });
+		assert.deepEqual(out.results.map((r) => r.title), ["One"]);
+		for (const why of [/sources/, /invalid reply/, /invalid reply/, /smaller limit/]) await assert.rejects(localSearch(origin, { query: "q" }), why);
+	});
+
+	it("never follows redirects or sends failures to another provider", async (t) => {
+		let count = 0;
+		const other = await run(t, (_, res) => { count++; res.end("{}"); });
+		process.env.SEARXNG_URL = other;
+		const target = await run(t, (_, res) => { res.writeHead(302, { Location: other }); res.end(); });
+		await assert.rejects(localSearch(target, { query: "q" }), /did not answer/);
+		const slow = await run(t, () => {});
+		await assert.rejects(localSearch(slow, { query: "q" }, 30), /did not answer/);
+		const stalled = await run(t, (_, res) => { res.writeHead(200); res.write("{"); });
+		await assert.rejects(localSearch(stalled, { query: "q" }, 150), /Local Studio Search .*answer/);
+		const error = await run(t, (_, res) => { res.writeHead(500); res.end("private response text"); });
+		await assert.rejects(localSearch(error, { query: "q" }), (err) => /HTTP 500/.test(err.message) && !err.message.includes("private response"));
+		assert.equal(count, 0);
 	});
 });
