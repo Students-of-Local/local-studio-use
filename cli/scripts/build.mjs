@@ -29,6 +29,8 @@ await build({
 	// from a global link or npx without a node_modules next to dist.
 	packages: "bundle",
 	sourcemap: !compiled,
+	minify: compiled,
+	legalComments: "none",
 	// keys/local-studio-release.pub is bundled as text: the key that verifies releases ships inside the CLI. The Local Studio
 	// plugins (plugins/, cli/src/local-studio.ts) ship the same way, so every copy of the program can install them.
 	loader: { ".pub": "text", ".md": "text", ".toml": "text" },
