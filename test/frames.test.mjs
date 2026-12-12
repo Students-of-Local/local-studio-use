@@ -2114,25 +2114,68 @@ test("controls share a row hash only during a read, and an action checks the row
 });
 
 const { classify } = await import("../src/bridge/errors.ts");
-for (const reread of [false, true]) {
-	test(`a rebuilt link with a new destination refuses the old ref (reread: ${reread})`, async (t) => {
-		const { page, button, read, resolve } = labelledPage(t);
-		Object.assign(button, { tagName: "A", localName: "a", href: "#receipt42" });
-		const old = await read();
-		button.isConnected = false;
-		const replacement = { ...button, href: "#receipt43", isConnected: true };
-		page.document.querySelectorAll = () => [replacement];
-		if (reread) await read();
-		assert.throws(() => resolve(old.ref), (err) => {
-			assert.match(err.message, /changed.*read_page/);
-			assert.equal(classify(new Error(err.message), "click").error.code, "stale_ref");
-			return true;
-		});
-		const fresh = await read();
-		assert.notEqual(fresh.ref, old.ref);
-		assert.equal(resolve(fresh.ref), replacement);
+function assertChanged(resolve, ref) {
+	assert.throws(() => resolve(ref), (err) => {
+		assert.equal(classify(new Error(err.message), "click").error.code, "stale_ref");
+		assert.match(err.message, /changed.*read_page.*verify the intended target/i);
+		return true;
 	});
 }
+
+for (const id of ["", "receipt"]) {
+	for (const reread of [false, true]) {
+		test(`a rebuilt link with a new destination refuses the old ref (id: ${!!id}, reread: ${reread})`, async (t) => {
+			const { page, button, read, resolve } = labelledPage(t);
+			Object.assign(button, { id, tagName: "A", localName: "a", href: "#receipt42" });
+			const old = await read();
+			button.isConnected = false;
+			const replacement = { ...button, href: "#receipt43", isConnected: true };
+			page.document.querySelectorAll = () => [replacement];
+			if (reread) await read();
+			assertChanged(resolve, old.ref);
+			const fresh = await read();
+			assert.notEqual(fresh.ref, old.ref);
+			assert.equal(resolve(fresh.ref), replacement);
+			replacement.href = "#receipt42";
+			assert.equal(resolve(old.ref), replacement);
+		});
+	}
+}
+
+test("a rebuilt button keeps its accessible name but changes its icon", async (t) => {
+	const { page, button, read, resolve } = labelledPage(t);
+	const image = { nodeType: 1, localName: "img", alt: "Save", getAttribute(name) { return this[name] ?? null; } };
+	Object.assign(button, { localName: "button", textContent: "", childNodes: [image] });
+	const old = await read();
+	button.isConnected = false;
+	const icon = { ...image, alt: "Discard" };
+	const copy = { ...button, isConnected: true, childNodes: [icon] };
+	page.document.querySelectorAll = () => [copy];
+	assert.equal((await read()).name, old.name);
+	assertChanged(resolve, old.ref);
+	icon.alt = "Save";
+	assert.equal(resolve(old.ref), copy);
+});
+
+test("a rebuilt row differs only after the first 200 characters", async (t) => {
+	const { page, button, read, resolve } = labelledPage(t);
+	const prefix = "Invoice ".repeat(40);
+	const row = { textContent: prefix + "42", getAttribute: () => null, closest() { return this; } };
+	button.parentElement = row;
+	page.NodeFilter = { SHOW_TEXT: 4 };
+	page.document.createTreeWalker = (el) => {
+		let text = { parentElement: el, nodeValue: el.textContent };
+		return { nextNode() { const n = text; text = null; return n; } };
+	};
+	const old = await read();
+	button.isConnected = false;
+	const copy = { ...button, isConnected: true, parentElement: { ...row, textContent: prefix + "43" } };
+	page.document.querySelectorAll = () => [copy];
+	await read();
+	assertChanged(resolve, old.ref);
+	copy.parentElement.textContent = row.textContent;
+	assert.equal(resolve(old.ref), copy);
+});
 
 test("a different row key blocks recovery even under the same name and text", async (t) => {
 	const { page, button, read, resolve } = labelledPage(t);

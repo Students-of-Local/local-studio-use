@@ -803,7 +803,7 @@ function resolveRef(ref: string, live: (el: Element) => boolean, print: (el: Ele
 		const fp = print(found);
 		if (fp !== meta?.print)
 			throw new Error(
-				`Ref ${ref} now shows something else: the rebuilt control or its row changed. Nothing was done. Call read_page for fresh refs.`,
+				`Ref ${ref} now shows something else: the rebuilt control or its row changed. Nothing was done. Call read_page and verify the intended target before retrying. If it is missing, wait.`,
 			);
 		refs?.set(ref, found);
 		prints?.set(ref, fp);
