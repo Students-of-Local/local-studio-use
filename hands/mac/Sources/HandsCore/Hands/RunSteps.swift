@@ -25,7 +25,11 @@ public enum RunSteps {
             var name = raw.hasPrefix("computer_") ? String(raw.dropFirst("computer_".count)) : raw
             name = name.replacingOccurrences(of: "_", with: "-")
             guard verbs.contains(name) else {
-                return .failure(bad("step \(n): \(raw) can't be a step; steps are \(verbs.sorted().joined(separator: ", "))"))
+                // Keep the protocol's named refusal for known tools without repeating arbitrary input.
+                let known = HandsTools.tool(verb: name) != nil || HandsTools.userOnly.contains(name)
+                    || WorkspaceVerbs.manage.contains(name) || name == "status"
+                let label = known ? raw : "an unknown tool"
+                return .failure(bad("step \(n): \(label) can't be a step; steps are \(verbs.sorted().joined(separator: ", "))"))
             }
             if let nested = args.removeValue(forKey: "args") {
                 guard let fields = nested.object else { return .failure(bad("step \(n): args must be an object")) }

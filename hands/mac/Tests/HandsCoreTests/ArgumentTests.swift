@@ -63,7 +63,7 @@ final class ArgumentTests: XCTestCase {
         let good: JSONValue = .object(["tool": "click", "ref": 1])
         let prefix = Array(repeating: good, count: RunSteps.maxSteps - 1)
         let malformed: [JSONValue] = [
-            .null, .array(["private"]),
+            .null, .array(["private"]), .object(["tool": "private"]),
             .object(["tool": "type", "args": .object(["ref": 5, "text": .object(["data": "private"])])]),
             .object(["tool": "click", "ref": "1", "args": .array(["private"])]),
             .object(["tool": "click", "ref": "1", "args": .null]),
@@ -82,6 +82,15 @@ final class ArgumentTests: XCTestCase {
         }
     }
 
+    func testKnownNonActionToolsKeepTheirProtocolNames() throws {
+        for name in ["snapshot", "open", "run_steps", "lend", "move", "status"] {
+            let input = JSONValue.array([.object(["tool": .string(name)])])
+            let env = try call("run_steps", .object(["steps": input]))
+            XCTAssertTrue(env.error?.message.contains("step 1: \(name) can't be a step") == true)
+        }
+        XCTAssertTrue(calls.isEmpty)
+    }
+
     func testDocumentedStringInputsReachTheDispatcherUnchanged() throws {
         for value: JSONValue in ["", "e\u{301} 🎨", true, false, 9, .double(3.5)] {
             XCTAssertTrue(try call("type", .object(["ref": 5, "text": value])).ok)
@@ -92,7 +101,9 @@ final class ArgumentTests: XCTestCase {
         let step: JSONValue = .object(["tool": "computer_type", "args": .object(["ref": 7, "text": "hello"]), "ref": 7, "wait": 1])
         let list = JSONValue.array([step, .object(["tool": "click", "ref": "3"])])
         XCTAssertTrue(try call("run_steps", .object(["steps": .string(list.text), "wait": "9"])).ok)
-        let steps = try RunSteps.parse(calls.last?.args["steps"], session: "test", wait: 9).get()
+        let request = try XCTUnwrap(calls.last)
+        XCTAssertEqual(request.int("wait"), 9)
+        let steps = try RunSteps.parse(request.args["steps"], session: request.session, wait: request.int("wait")).get()
         XCTAssertEqual(steps.map { $0.int("wait") }, [1, 9])
         XCTAssertEqual(steps.first?.string("text"), "hello")
     }
