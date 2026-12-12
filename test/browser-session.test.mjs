@@ -691,3 +691,16 @@ test("the agent's own grouped tab stays grouped when the user references it", as
 	assert.equal(fake.groupOf(opened.id), g, "the agent's tab left its group");
 	assert.equal(s.isLoose(opened.id), false);
 });
+
+test("group cleanup leaves a tab taken back while the worker slept", async () => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const s = await BrowserSession.open("bridge-receipts", "Receipts", 1);
+	const mine = (await s.createTab("https://example.com/mine")).id;
+	const taken = (await s.createTab("https://example.com/taken")).id;
+	fake.userSetGroup(taken, -1);
+	await s.end({ close: true });
+	assert.equal(fake.hasTab(mine), false);
+	assert.equal(fake.hasTab(taken), true);
+	assert.equal(fake.groupOf(taken), -1);
+});

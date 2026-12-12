@@ -398,3 +398,105 @@ test("an agent's status call still opens its session and names its tab group", a
 	assert.equal(typeof reply.result.tabGroup, "string");
 	assert.ok(fake.table()["bridge-claude-abc"], "the agent's session was not stored");
 });
+
+test("a group opens in the background, scripts stay on the selected tab and the next group starts fresh", async (t) => {
+	const { fake, request, connect } = await startBridge();
+	connect("agent", "receipts");
+	const call = (method, params = {}) => request("agent", method, params);
+	const a = (await call("tabs.create")).result.tabId;
+	const b = (await call("tabs.create")).result.tabId;
+	const group = fake.groupOf(a);
+	assert.ok(group >= 0);
+	assert.equal(fake.groupOf(b), group);
+	for (const id of [a, b]) {
+		await chrome.tabs.update(id, { url: "https://example.com/" + id, status: "complete" });
+		assert.equal((await chrome.tabs.get(id)).active, false);
+	}
+	const sent = [];
+	const send = chrome.debugger.sendCommand;
+	t.mock.method(chrome.debugger, "sendCommand", async (target, method, params) => {
+		if (method === "Runtime.evaluate" && params.expression === "document.title") {
+			sent.push(target.tabId);
+			return { result: { value: "Receipt" } };
+		}
+		return send(target, method, params);
+	});
+	const script = { code: "document.title", world: "main" };
+	assert.equal((await call("tabs.select", { tabId: a })).result.tabId, a);
+	assert.equal((await call("evaluate", script)).result.value, "Receipt");
+	assert.equal((await call("evaluate", { ...script, tabId: a })).result.value, "Receipt");
+	assert.deepEqual(sent, [a, a]);
+	assert.equal((await chrome.tabs.get(a)).active, false);
+	assert.deepEqual((await call("session.end", { close: true })).result, { ended: true, tabs: [a, b], closed: true });
+	assert.equal(fake.hasTab(a) || fake.hasTab(b), false);
+	const next = (await call("tabs.create")).result.tabId;
+	assert.ok(fake.groupOf(next) >= 0 && fake.groupOf(next) !== group);
+	assert.deepEqual((await call("tabs.context")).result.tabs.map((tab) => tab.tabId), [next]);
+});
+
+test("an explicit script target cannot follow a concurrent tab selection", async (t) => {
+	installFakeChrome();
+	const { BrowserSession } = await import("../src/browser/session.ts");
+	const { handlers } = await import("../src/bridge/tools.ts");
+	const session = await BrowserSession.open("bridge-script", "Script", 1);
+	const a = await session.createTab("https://example.com/a");
+	const b = await session.createTab("https://example.com/b");
+	const select = session.setCurrent.bind(session);
+	t.mock.method(session, "setCurrent", async (id) => {
+		const chosen = await select(id);
+		await select(b.id);
+		return chosen;
+	});
+	const sent = [];
+	const send = chrome.debugger.sendCommand;
+	t.mock.method(chrome.debugger, "sendCommand", async (target, method, params) => {
+		if (method === "Runtime.evaluate" && params.expression === "document.title") {
+			sent.push(target.tabId);
+			return { result: { value: "Wrong tab" } };
+		}
+		return send(target, method, params);
+	});
+	const ctx = { session, isGuarded: () => false };
+	await assert.rejects(handlers.evaluate(ctx, { tabId: a.id, code: "document.title", world: "main" }),
+		{ code: "not_actionable", message: /tabs_context/ });
+	assert.deepEqual(sent, []);
+});
+
+for (const method of ["tabs.close", "session.end"]) {
+	test(`a rejected ${method} keeps surviving tabs available for a checked retry`, async (t) => {
+		const { fake, request, connect } = await startBridge();
+		connect("agent", "cleanup");
+		const call = (name, args = {}) => request("agent", name, args);
+		const a = (await call("tabs.create")).result.tabId;
+		const b = (await call("tabs.create")).result.tabId;
+		const group = fake.groupOf(b);
+		const params = method === "tabs.close" ? { tabId: b } : { close: true };
+		const attempts = [];
+		const remove = chrome.tabs.remove;
+		const get = chrome.tabs.get;
+		let blocked = true;
+		t.mock.method(chrome.tabs, "remove", async (id) => {
+			attempts.push(id);
+			if (blocked && id === b) throw new Error("Busy");
+			return remove(id);
+		});
+		t.mock.method(chrome.tabs, "get", async (id) => {
+			if (blocked && id === b && attempts.includes(b)) throw new Error("Lookup unavailable");
+			return get(id);
+		});
+		const failed = await call(method, params);
+		assert.equal(failed.error?.code, "interrupted");
+		assert.equal(failed.error.source, "extension");
+		assert.match(failed.error.message, new RegExp(`tab ${b}.*tabs_context`));
+		const whole = method === "session.end";
+		assert.deepEqual(attempts, whole ? [a, b] : [b]);
+		assert.equal(fake.groupOf(b), group);
+		assert.equal((await call("tabs.context")).error?.code, "interrupted");
+		blocked = false;
+		assert.deepEqual((await call("tabs.context")).result.tabs.map((tab) => tab.tabId), whole ? [b] : [a, b]);
+		assert.equal((await call(method, params)).error, undefined);
+		assert.equal(fake.hasTab(b), false);
+		assert.equal(fake.hasTab(a), !whole);
+		assert.deepEqual(attempts, whole ? [a, b, b] : [b, b]);
+	});
+}
