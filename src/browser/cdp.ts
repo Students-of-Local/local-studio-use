@@ -380,11 +380,14 @@ export async function ensureAttached(tabId: number): Promise<void> {
 				throw new Error(`Cannot attach to tab ${tabId}: ${message}`);
 		}
 		attachedTabs.add(tabId);
-		// Page events report alert/confirm/prompt dialogs (see openDialog above).
-		await sendRaw(tabId, "Page.enable").catch(() => undefined);
-		// Hidden tabs freeze rAF; focus emulation unfreezes it and makes the page report
-		// itself visible, so lazy loading and infinite scroll keep working off-screen.
-		await sendRaw(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
+		// Page events report alert/confirm/prompt dialogs, focus emulation unfreezes rAF/observers in
+		// hidden tabs, and ensureAgentViewport locks background tabs to 1280x800 CSS pixels.
+		await Promise.all([
+			sendRaw(tabId, "Page.enable").catch(() => undefined),
+			sendRaw(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined),
+			ensureAgentViewport(tabId),
+		]);
+		return;
 	}
 	await ensureAgentViewport(tabId);
 }
@@ -479,8 +482,6 @@ export interface ScreenshotOptions {
 	timeoutMs?: number;
 }
 
-const SCREENSHOT_TIMEOUT_MS = 20000;
-
 /**
  * Something drawn over a tab's page that no capture may show: the in-use veil (veil.ts). A
  * screenshot conceals it for the capture; a screencast (live view or recording) for as long as
@@ -553,6 +554,10 @@ export function setCaptureCover(next: CaptureCover | undefined): void {
 	cover = next;
 }
 
+export function getCaptureCover(): CaptureCover | undefined {
+	return cover;
+}
+
 /**
  * CSS pixels per screenshot pixel of each tab's last viewport screenshot. Agents read
  * coordinates off screenshots, so point-taking tools convert through this instead of
@@ -575,119 +580,7 @@ export function screenshotToCss(tabId: number, p: { x: number; y: number }): { x
 	const f = screenshotScale.get(tabId) ?? 1;
 	return { x: p.x * f, y: p.y * f };
 }
-/** Chrome caps a single capture surface; taller full-page shots are cut here. */
-const MAX_CAPTURE_HEIGHT = 16384;
-
-interface LayoutMetrics {
-	cssContentSize: { width: number; height: number };
-	cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number };
-}
-
-/**
- * Screenshot of a tab, active or not. Returns base64 without the data URL prefix.
- *
- * The capture is scaled inside the renderer (clip.scale) instead of grabbing the full
- * device-pixel surface and shrinking it here: a 2x retina PNG of a large viewport is
- * several MB and dominated the time on a loaded machine. JPEG is the default for the
- * same reason. The call is bounded so a tab that never paints fails fast with a message
- * the model can act on instead of wedging the tool for a minute.
- */
-export async function captureScreenshot(
-	tabId: number,
-	options: ScreenshotOptions = {},
-): Promise<{
-	data: string;
-	mimeType: string;
-	width: number;
-	height: number;
-	/** Size of the captured area in CSS pixels (the units click/drag/hover take). */
-	cssWidth: number;
-	cssHeight: number;
-}> {
-	await ensureAttached(tabId);
-	const format = options.format ?? "jpeg";
-	let css = { width: 0, height: 0 };
-	const timeoutMs = options.timeoutMs ?? SCREENSHOT_TIMEOUT_MS;
-	const capture = async () => {
-		const metrics = await send<LayoutMetrics>(tabId, "Page.getLayoutMetrics");
-		const vv = metrics.cssVisualViewport;
-		let rect: { x: number; y: number; width: number; height: number };
-		if (options.clip) rect = options.clip;
-		else if (options.fullPage)
-			rect = {
-				x: 0,
-				y: 0,
-				width: metrics.cssContentSize.width,
-				height: Math.min(metrics.cssContentSize.height, MAX_CAPTURE_HEIGHT),
-			};
-		else rect = { x: vv.pageX, y: vv.pageY, width: vv.clientWidth, height: vv.clientHeight };
-		css = { width: rect.width, height: rect.height };
-		// clip.scale is relative to CSS pixels: the image is rect.width * scale wide on any DPR.
-		const maxWidth = options.maxWidth ?? Math.min(rect.width, 1280);
-		const scale = rect.width > maxWidth ? maxWidth / rect.width : 1;
-		const params: Record<string, unknown> = {
-			format,
-			fromSurface: true,
-			optimizeForSpeed: true,
-			captureBeyondViewport: options.fullPage === true || options.clip !== undefined,
-			clip: { ...rect, scale },
-		};
-		if (format === "jpeg") params.quality = options.quality ?? 75;
-		return (await send<{ data: string }>(tabId, "Page.captureScreenshot", params)).data;
-	};
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(
-			() =>
-				reject(
-					new Error(
-						`Screenshot timed out after ${Math.round(timeoutMs / 1000)} s: the browser did not paint this background tab. ` +
-							"Read the page with read_page / get_page_text instead, or retry.",
-					),
-				),
-			timeoutMs,
-		);
-	});
-	let concealed = false;
-	try {
-		if (cover) {
-			await cover.conceal(tabId, "shot", true);
-			concealed = true;
-		}
-		const data = await Promise.race([capture(), timeout]);
-		const mimeType = format === "png" ? "image/png" : "image/jpeg";
-		const img = await resizeImage(data, mimeType, options.maxWidth ?? Math.min(css.width, 1280));
-		if (!options.clip && !options.fullPage && img.width > 0) noteScreenshotScale(tabId, css.width / img.width);
-		return { ...img, cssWidth: Math.round(css.width), cssHeight: Math.round(css.height) };
-	} finally {
-		clearTimeout(timer);
-		if (concealed) void cover?.conceal(tabId, "shot", false).catch(() => undefined);
-	}
-}
-
-async function resizeImage(
-	base64: string,
-	mimeType: string,
-	maxWidth?: number,
-): Promise<{ data: string; mimeType: string; width: number; height: number }> {
-	const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-	const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
-	const scale = maxWidth && bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
-	if (scale === 1) return { data: base64, mimeType, width: bitmap.width, height: bitmap.height };
-	const width = Math.round(bitmap.width * scale);
-	const height = Math.round(bitmap.height * scale);
-	const canvas = new OffscreenCanvas(width, height);
-	const ctx = canvas.getContext("2d");
-	if (!ctx) throw new Error("Failed to get canvas context");
-	ctx.drawImage(bitmap, 0, 0, width, height);
-	const blob = await canvas.convertToBlob({ type: mimeType, quality: 0.85 });
-	const buffer = new Uint8Array(await blob.arrayBuffer());
-	let binary = "";
-	for (let i = 0; i < buffer.length; i += 0x8000) {
-		binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000));
-	}
-	return { data: btoa(binary), mimeType, width, height };
-}
+// Screenshot capture lives in ./screenshot.ts so sidepanel.js loads it on first use.
 
 /**
  * An exception the page's own script threw (run_js code, not Local Studio's). The bridge reports it as

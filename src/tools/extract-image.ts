@@ -4,7 +4,6 @@ import { registerToolRenderer, renderHeader, type ToolRenderer, type ToolRenderR
 import { type Static, Type } from "@sinclair/typebox";
 import { html } from "lit";
 import { Image as ImageIcon } from "lucide";
-import { captureScreenshot } from "../browser/cdp.js";
 import { getCurrentBrowserSession } from "../browser/current.js";
 import { injectScript } from "../browser/inject.js";
 
@@ -127,6 +126,7 @@ async function fetchAndResizeImage(src: string, maxWidth: number): Promise<Image
 }
 
 async function captureTabScreenshot(maxWidth: number, tabId: number): Promise<{ image: ImageContent; note: string }> {
+	const { captureScreenshot } = await import("../browser/screenshot.js");
 	const shot = await captureScreenshot(tabId, { maxWidth });
 	const factor = shot.cssWidth / shot.width;
 	const note =

@@ -1571,6 +1571,13 @@ export async function inspectPage(tabId: number): Promise<Record<string, unknown
 	return map;
 }
 
+/** Cached page function for snapshot() (D62): compiled once per document instead of on every read_page/find. */
+const SNAPSHOT_LIB: PageLib = {
+	name: "snapshot",
+	source: () =>
+		`(maxNodes, maxTextChars, filter, rankOpts) => (${pageSnapshot.toString()})(maxNodes, maxTextChars, filter, ${refLive.toString()}, ${refPrint.toString()}, false, ${frameShown.toString()}, ${JSON.stringify(FRAME_STATES)}, rankOpts ? { ...rankOpts, point: ${refPoint.toString()} } : undefined)`,
+};
+
 export async function snapshot(
 	tabId: number,
 	options: {
@@ -1588,9 +1595,13 @@ export async function snapshot(
 	// Frames get a small share past a page that used up the default budget, never past one the caller set.
 	const floor = options.maxNodes === undefined && options.maxTextChars === undefined;
 	// Only the page's own read is ranked; a frame's controls follow the frame's line and hold no ranked position.
-	const rank = options.rank
-		? `, { offset: ${Math.max(0, Math.floor(options.offset ?? 0)) || 0}, snapshot: ${options.snapshot === undefined ? "undefined" : JSON.stringify(options.snapshot)}, veil: ${JSON.stringify((await veilTag(tabId)) ?? "")}, point: ${refPoint.toString()} }`
-		: "";
+	const rankArg = options.rank
+		? {
+				offset: Math.max(0, Math.floor(options.offset ?? 0)) || 0,
+				snapshot: options.snapshot,
+				veil: (await veilTag(tabId)) ?? "",
+			}
+		: undefined;
 	const code = (n: number, t: number, r = "") =>
 		`(${pageSnapshot.toString()})(${n}, ${t}, ${JSON.stringify(filter)}, ${refLive.toString()}, ${refPrint.toString()}, false, ${frameShown.toString()}, ${JSON.stringify(FRAME_STATES)}${r})`;
 	const until = Date.now() + FRAME_ARRIVE_MS;
@@ -1598,7 +1609,10 @@ export async function snapshot(
 	for (;;) {
 		let snap: Snapshot & FramesAt;
 		try {
-			snap = await runInPage<Snapshot & FramesAt>(tabId, code(maxNodes, maxTextChars, rank));
+			snap = await runLib<Snapshot & FramesAt>(tabId, {
+				lib: SNAPSHOT_LIB,
+				args: [maxNodes, maxTextChars, filter, rankArg],
+			});
 		} catch (err) {
 			// The page went away during the wait: what it showed before is the read.
 			if (last) return last.snap;
@@ -2748,6 +2762,48 @@ export async function awaitDrawn(capMs: number): Promise<number> {
 	return Math.round(performance.now() - t0);
 }
 
+/** Cached page function for scrollPage(): compiled once per document instead of on every scroll. */
+const SCROLL_LIB: PageLib = {
+	name: "scrollPage",
+	source: () => `async (o) => {
+		await (${awaitDrawn.toString()})(1100);
+		let target = null;
+		if (o.ref) {
+			try { target = (${resolveRef.toString()})(o.ref, ${refLive.toString()}, ${refPrint.toString()}); }
+			catch (e) { if (!o.selector) throw e; }
+		}
+		if (!target && o.selector) target = document.querySelector(o.selector);
+		if (!target && o.selector) throw new Error("Selector not found: " + o.selector + ". read_page or find gives refs.");
+		if (target && (o.dx || o.dy || o.to)) {
+			const page = (el) => !el || el === document.body || el === document.documentElement;
+			const scrolls = (el) => {
+				const s = getComputedStyle(el);
+				return ((o.dy || o.to) && /(auto|scroll|overlay)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 1) ||
+					(!o.to && o.dx && /(auto|scroll|overlay)/.test(s.overflowX) && el.scrollWidth > el.clientWidth + 1);
+			};
+			let box = target;
+			while (!page(box) && !scrolls(box)) {
+				const root = box.getRootNode();
+				box = box.parentElement || (root instanceof ShadowRoot ? root.host : null);
+			}
+			if (!page(box)) {
+				if (o.to) box.scrollTo({ top: o.to === "top" ? 0 : box.scrollHeight, behavior: "instant" });
+				else box.scrollBy({ left: o.dx || 0, top: o.dy || 0, behavior: "instant" });
+				box.dispatchEvent(new Event("scroll"));
+				await new Promise((done) => { requestAnimationFrame(() => setTimeout(done, 0)); setTimeout(done, 150); });
+				return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: document.documentElement.scrollHeight,
+					scrolled: "element", scrollTop: Math.round(box.scrollTop), scrollLeft: Math.round(box.scrollLeft),
+					scrollHeight: box.scrollHeight, clientHeight: box.clientHeight, atEnd: box.scrollTop + box.clientHeight >= box.scrollHeight - 2 };
+			}
+			target = null;
+		}
+		if (target) target.scrollIntoView({ block: "center", behavior: "instant" });
+		else if (o.to) window.scrollTo({ left: 0, top: o.to === "top" ? 0 : document.documentElement.scrollHeight, behavior: "instant" });
+		else window.scrollBy({ left: o.dx || 0, top: o.dy || 0, behavior: "instant" });
+		return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: document.documentElement.scrollHeight };
+	}`,
+};
+
 /** Scroll the page or an element, at once whatever its scroll-behavior; returns the new scroll position. */
 export async function scrollPage(
 	tabId: number,
@@ -2764,50 +2820,10 @@ export async function scrollPage(
 	clientHeight?: number;
 	atEnd?: boolean;
 }> {
-	const code = (r: string | undefined, inFrame: boolean) => `(async () => {
-		const o = ${JSON.stringify({ ...options, ref: r, ...(inFrame ? { selector: undefined } : {}) })};
-		await (${awaitDrawn.toString()})(1100);
-		let target = null;
-		// A ref that no longer resolves falls back to a selector given with it, as click and fill do.
-		if (o.ref) {
-			try { target = (${resolveRef.toString()})(o.ref, ${refLive.toString()}, ${refPrint.toString()}); }
-			catch (e) { if (!o.selector) throw e; }
-		}
-		if (!target && o.selector) target = document.querySelector(o.selector);
-		if (!target && o.selector) throw new Error("Selector not found: " + o.selector + ". read_page or find gives refs.");
-		// A ref with an amount or an end scrolls the box that holds it (a list, a pane, a virtual grid), not the page.
-		if (target && (o.dx || o.dy || o.to)) {
-			const page = (el) => !el || el === document.body || el === document.documentElement;
-			// Along an axis that was asked for: a table that only scrolls sideways is not the box a dy moves.
-			const scrolls = (el) => {
-				const s = getComputedStyle(el);
-				return ((o.dy || o.to) && /(auto|scroll|overlay)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 1) ||
-					(!o.to && o.dx && /(auto|scroll|overlay)/.test(s.overflowX) && el.scrollWidth > el.clientWidth + 1);
-			};
-			let box = target;
-			while (!page(box) && !scrolls(box)) {
-				const root = box.getRootNode();
-				box = box.parentElement || (root instanceof ShadowRoot ? root.host : null);
-			}
-			if (!page(box)) {
-				if (o.to) box.scrollTo({ top: o.to === "top" ? 0 : box.scrollHeight, behavior: "instant" });
-				else box.scrollBy({ left: o.dx || 0, top: o.dy || 0, behavior: "instant" });
-				// Agent tabs sit in the background, where the frame that fires "scroll" comes late, and a list
-				// that draws its rows on scroll would still show the old ones to the next read. Fire it now,
-				// then give the page one frame (at most 150 ms) to draw.
-				box.dispatchEvent(new Event("scroll"));
-				await new Promise((done) => { requestAnimationFrame(() => setTimeout(done, 0)); setTimeout(done, 150); });
-				return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: document.documentElement.scrollHeight,
-					scrolled: "element", scrollTop: Math.round(box.scrollTop), scrollLeft: Math.round(box.scrollLeft),
-					scrollHeight: box.scrollHeight, clientHeight: box.clientHeight, atEnd: box.scrollTop + box.clientHeight >= box.scrollHeight - 2 };
-			}
-			target = null;
-		}
-		if (target) target.scrollIntoView({ block: "center", behavior: "instant" });
-		else if (o.to) window.scrollTo({ left: 0, top: o.to === "top" ? 0 : document.documentElement.scrollHeight, behavior: "instant" });
-		else window.scrollBy({ left: o.dx || 0, top: o.dy || 0, behavior: "instant" });
-		return { scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: document.documentElement.scrollHeight };
-	})()`;
+	const code = (r: string | undefined, inFrame: boolean): LibCall => ({
+		lib: SCROLL_LIB,
+		args: [{ ...options, ref: r, ...(inFrame ? { selector: undefined } : {}) }],
+	});
 	const framed = options.ref ? await frameForRef(tabId, options.ref, rule) : undefined;
 	if (framed) {
 		await scrollFrameIntoView(tabId, framed.frame);
@@ -2827,31 +2843,79 @@ export async function scrollPage(
 	return { ...value, ...page };
 }
 
-/** Wait until a selector appears, text is present, or the URL matches. */
+const WAIT_DOM_LIB: PageLib = {
+	name: "waitDom",
+	source: () => `(selector, text, selectorGone, textGone, sliceMs) => {
+		const check = () => {
+			if (selector && document.querySelector(selector)) return true;
+			if (selectorGone && !document.querySelector(selectorGone)) return true;
+			if (text || textGone) {
+				const body = document.body?.innerText || "";
+				if (text && body.includes(text)) return true;
+				if (textGone && !body.includes(textGone)) return true;
+			}
+			return false;
+		};
+		if (check()) return true;
+		if (sliceMs <= 0) return false;
+		return new Promise((resolve) => {
+			let done = false;
+			const finish = (v) => {
+				if (done) return;
+				done = true;
+				clearTimeout(timer);
+				obs.disconnect();
+				resolve(v);
+			};
+			const obs = new MutationObserver(() => {
+				if (check()) finish(true);
+			});
+			obs.observe(document.documentElement || document, {
+				subtree: true,
+				childList: true,
+				characterData: true,
+				attributes: true,
+			});
+			const timer = setTimeout(() => finish(check()), sliceMs);
+		});
+	}`,
+};
+
+/** Wait until a selector or text appears/disappears, or the URL matches. Uses MutationObserver inside the page. */
 export async function waitFor(
 	tabId: number,
-	condition: { selector?: string; text?: string; urlIncludes?: string },
+	condition: { selector?: string; text?: string; selectorGone?: string; textGone?: string; urlIncludes?: string },
 	timeoutMs = 10000,
 ): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
+	const hasDom = Boolean(condition.selector || condition.text || condition.selectorGone || condition.textGone);
 	while (Date.now() < deadline) {
 		try {
 			const tab = await chrome.tabs.get(tabId);
 			if (condition.urlIncludes && (tab.url ?? "").includes(condition.urlIncludes)) return true;
-			if (condition.selector || condition.text) {
-				const found = await runInPage<boolean>(
-					tabId,
-					`(() => { const s = ${JSON.stringify(condition.selector ?? "")}; const t = ${JSON.stringify(condition.text ?? "")};
-					if (s && document.querySelector(s)) return true;
-					if (t && (document.body?.innerText || "").includes(t)) return true;
-					return false; })()`,
-				);
+			if (hasDom) {
+				// Slice observer waits so urlIncludes or a navigation reload can still wake the loop promptly.
+				const remaining = Math.max(0, deadline - Date.now());
+				const slice = condition.urlIncludes ? Math.min(250, remaining) : Math.min(1000, remaining);
+				const found = await runLib<boolean>(tabId, {
+					lib: WAIT_DOM_LIB,
+					args: [
+						condition.selector ?? "",
+						condition.text ?? "",
+						condition.selectorGone ?? "",
+						condition.textGone ?? "",
+						slice,
+					],
+				});
 				if (found) return true;
+				continue;
 			}
 		} catch {
 			/* page is navigating; try again */
 		}
-		await new Promise((r) => setTimeout(r, 250));
+		const left = deadline - Date.now();
+		if (left <= 0) break;
+		await new Promise((r) => setTimeout(r, Math.min(100, left)));
 	}
 	return false;
 }

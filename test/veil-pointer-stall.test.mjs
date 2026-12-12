@@ -34,7 +34,8 @@ chrome.debugger.sendCommand = async (target, method, params) => {
 /** veil.ts's EFFECT_TIMEOUT_MS, and what one wait on it may take on a loaded machine. */
 const EFFECT_TIMEOUT_MS = 1500;
 const ONE_WAIT = EFFECT_TIMEOUT_MS + 500;
-const { cuePointer, captureScreenshot } = await import("../src/browser/cdp.ts");
+const { cuePointer } = await import("../src/browser/cdp.ts");
+const { captureScreenshot } = await import("../src/browser/screenshot.ts");
 const { startVeil, veilBegin, veilEnd } = await import("../src/browser/veil.ts");
 startVeil();
 
