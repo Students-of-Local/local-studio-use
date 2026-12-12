@@ -37,7 +37,7 @@ extension HandsRouter {
             switch target(HandsRequest(verb: "snapshot", args: ["window": .int(id)], session: req.session)) {
             case .success(let (t, _, _)): w = t
             case .failure(let e):
-                let (line, why) = RunSteps.refused(e, group: g, steps: steps)
+                let (line, why) = RunSteps.refused(e, group: g, steps: steps, window: id)
                 lines += line.map { [$0] } ?? []
                 stop = why
                 break run
@@ -49,7 +49,7 @@ extension HandsRouter {
             for i in g {
                 let wait = RunSteps.clamped(steps[i], left: until.timeIntervalSinceNow).int("wait")
                 if let e = awaitUse(w, verb: steps[i].verb, delivery: RunSteps.delivery(steps[i]), wait: wait, session: session) {
-                    let (line, why) = RunSteps.refused(e, group: g, steps: steps)
+                    let (line, why) = RunSteps.refused(e, group: g, steps: steps, window: id)
                     lines += line.map { [$0] } ?? []
                     stop = why
                     break
@@ -75,7 +75,7 @@ extension HandsRouter {
             case .failed(let e):
                 // The transaction didn't start (the window left scope) or outlived its budget: the steps that ran keep their
                 // lines, and one still running then may still land.
-                let (done, why) = RunSteps.lines(failed: e, progress: progress, group: g, steps: steps)
+                let (done, why) = RunSteps.lines(failed: e, progress: progress, group: g, steps: steps, window: id)
                 lines += done
                 stop = why
             case .ok(let v):

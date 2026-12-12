@@ -53,6 +53,7 @@
 
 ### Fixed
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
+- Failed Mac computer steps now say whether to retry and which window to read first.
 
 ## [1.4.1] - 2026-11-25
 
