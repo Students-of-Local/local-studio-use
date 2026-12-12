@@ -40,12 +40,14 @@ tabs_context {} -> 17
 
 ## Read and act
 
-1. `read_page` with `{"filter":"interactive"}` gives each control a ref. Use `find` for one control,
+1. Check the tab and URL.
+2. `read_page` with `{"filter":"interactive"}` gives each control a ref. Use `find` for one control,
    `get_page_text` for prose or a PDF, and `screenshot` for appearance.
-2. Act by ref. Examples include `click {"ref":"e12"}`, `fill {"ref":"e4","value":"Ada"}`,
+3. Act by ref. Examples include `click {"ref":"e12"}`, `fill {"ref":"e4","value":"Ada"}`,
    `type {"ref":"e4","text":"Ada","submit":true}` and `press {"key":"Enter"}`.
-3. Check `changes` (new refs, what changed or went). Use the new refs.
-   Call `read_page` again to verify when the changes say too little.
+4. Check `changes` (new refs and what changed). Verify the result.
+
+Repeat 3 and 4, acting on the refs in `changes`; call `read_page` again to verify when they say too little.
 
 ## Recover
 
