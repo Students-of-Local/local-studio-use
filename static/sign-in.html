@@ -3,11 +3,16 @@
 <head>
 	<meta charset="utf-8" />
 	<title>Local Studio: sign in</title>
+	<link rel="icon" type="image/png" href="icon-32.png" />
 	<link rel="stylesheet" href="app.css" />
 	<script src="theme-loader.js"></script>
 </head>
 <body class="min-h-screen bg-background text-foreground p-5">
 	<main class="mx-auto max-w-sm space-y-4">
+		<div class="flex items-center gap-2">
+			<img src="icon-32.png" width="20" height="20" alt="" class="shrink-0" />
+			<span class="text-sm font-semibold">Local Studio</span>
+		</div>
 		<form id="form" class="space-y-4" autocomplete="off" hidden>
 			<div class="space-y-1">
 				<p id="who" class="text-sm text-muted-foreground break-words"></p>

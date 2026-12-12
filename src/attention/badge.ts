@@ -28,7 +28,7 @@ export async function showWaiting<K extends keyof Lists>(kind: K, list: Lists[K]
 				: "Open Local Studio";
 	const action = chrome.action;
 	try {
-		await action.setBadgeBackgroundColor?.({ color: "#b8512a" });
+		await action.setBadgeBackgroundColor?.({ color: "#1b4ed8" });
 		await action.setBadgeText?.({ text: count ? String(count) : "" });
 		await action.setTitle?.({ title });
 	} catch {

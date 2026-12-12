@@ -14,16 +14,20 @@ import { appearanceVariables } from "../src/appearance/tokens.ts";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file) => readFileSync(join(root, file), "utf8");
 
-test("the logo in the code is the one in docs/brand", () => {
+test("the logo in the code is the pure vector Local Studio mark in docs/brand", () => {
 	// build.mjs reads docs/brand; importing it renders nothing.
 	assert.equal(LOCAL_STUDIO_MARK, SVG.mark);
 	assert.equal(LOCAL_STUDIO_MARK_MONO, SVG.mono);
-	assert.match(LOCAL_STUDIO_MARK, /#E58A4E/);
+	assert.match(LOCAL_STUDIO_MARK, /#346BF1/);
 	assert.match(LOCAL_STUDIO_MARK_MONO, /currentColor/);
 	assert.doesNotMatch(LOCAL_STUDIO_MARK_MONO, /#[0-9a-f]{3,6}\b/i, "the one-color mark takes its color from the text around it");
+	for (const svg of [LOCAL_STUDIO_MARK, LOCAL_STUDIO_MARK_MONO]) {
+		assert.doesNotMatch(svg, /<(?:filter|feGaussianBlur|feDropShadow|linearGradient|radialGradient|text|tspan|image|script)\b/i);
+		assert.ok(Buffer.byteLength(svg) <= 1024, `mark SVG exceeds 1 KB (${Buffer.byteLength(svg)} bytes)`);
+	}
 });
 
-test("the default colors are Local Studio's cream, ink and amber, and none of an earlier theme's", () => {
+test("the default colors are Local Studio's neutral and cobalt palette, with none of the superseded amber ember tokens", () => {
 	const css = read("src/app.css");
 	for (const name of ["background", "card", "border", "primary"]) {
 		for (const dark of [false, true]) {
@@ -33,7 +37,7 @@ test("the default colors are Local Studio's cream, ink and amber, and none of an
 		}
 	}
 	for (const file of ["src/app.css", "src/appearance/palettes.ts", "src/components/local-studio-svg.ts", "src/tools/repl/overlay-content.ts", "src/attention/badge.ts"])
-		assert.doesNotMatch(read(file), /#(?:1b4ed8|5b84ff|346bf1|7c9cff|2a3fe0|e3a93b|0f1b24|59693f|b8642e)\b/i, file);
+		assert.doesNotMatch(read(file), /#(?:dc6f42|b8512a|e58a4e|7a2448|fbf6ee|120c0f|1f151a|e3a93b|0f1b24|59693f|b8642e)\b/i, file);
 });
 
 test("each manifest icon is a real PNG of its size", () => {
@@ -48,14 +52,16 @@ test("each manifest icon is a real PNG of its size", () => {
 	}
 });
 
-test("two copies of the icon on one page each paint from their own gradient", () => {
-	const a = uniqueSvgIds(LOCAL_STUDIO_MARK);
-	const b = uniqueSvgIds(LOCAL_STUDIO_MARK);
+test("uniqueSvgIds isolates gradient ids when an SVG defines them, and leaves id-free marks unchanged", () => {
+	const sample = '<svg><defs><linearGradient id="g"><stop offset="0"/></linearGradient></defs><rect fill="url(#g)"/></svg>';
+	const a = uniqueSvgIds(sample);
+	const b = uniqueSvgIds(sample);
 	const ids = (svg) => [...svg.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
 	const refs = (svg) => [...svg.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]);
-	assert.ok(ids(a).length > 0, "the icon defines its gradient");
+	assert.ok(ids(a).length > 0);
 	assert.notDeepEqual(ids(a), ids(b));
 	for (const svg of [a, b]) for (const ref of refs(svg)) assert.ok(ids(svg).includes(ref), `url(#${ref}) points into its own copy`);
+	assert.equal(uniqueSvgIds(LOCAL_STUDIO_MARK), LOCAL_STUDIO_MARK, "the flat mark defines no colliding SVG ids");
 	assert.equal(uniqueSvgIds(LOCAL_STUDIO_MARK_MONO), LOCAL_STUDIO_MARK_MONO, "an SVG without ids is left as it is");
 	assert.match(read("src/components/LocalStudioMark.ts"), /uniqueSvgIds\(LOCAL_STUDIO_MARK\)/);
 });
