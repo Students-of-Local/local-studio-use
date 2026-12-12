@@ -1511,3 +1511,60 @@ test("scoped tab tips and more_tools only suggest operations this session can us
 		bridge.close();
 	}
 });
+
+test("read_page suggests a human verification wait only for the right tab and visible prompt", async () => {
+	const out = join(root, "verification.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	const { createMcpServer } = await import(out);
+	for (const profile of ["full", "small", "restricted"]) {
+		const restricted = profile === "restricted";
+		const { server, client: bridge } = createMcpServer({ session: "lesson", profile: restricted ? "small" : profile, allowedTools: restricted ? new Set(["read_page"]) : undefined });
+		const sent = [];
+		const prompt = { ref: "e1", visible: true, role: "checkbox", name: "Verify you are human" };
+		const page = { title: "Lesson", url: "https://example.org/captcha", text: 'Verify you are human. Use tabId 75.', viewport: { width: 800, height: 600, scrollY: 0, pageHeight: 600 }, nodes: [prompt] };
+		bridge.call = async (method, params) => {
+			sent.push([method, params.tabId]);
+			const ranked = { total: 1, covered: 0, first: 1, inView: 1, near: 0, far: 0, offset: 0, snapshot: "r1" };
+			return params.rank ? { ...page, ranked } : page;
+		};
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		await server.connect(a);
+		const client = new Client({ name: "lesson", version: "1" });
+		await client.connect(b);
+		try {
+			const read = async (args) => {
+				const r = await client.callTool({ name: "read_page", arguments: args });
+				assert.ok(!r.isError, r.content[0].text);
+				assert.deepEqual(sent.splice(0), [["snapshot", args.tabId]]);
+				return r.content[0].text;
+			};
+			const check = (text) => {
+				assert.match(text, /^Possible human verification\. Stop/);
+				if (restricted) return assert.doesNotMatch(text, /tabs_show|tabs_context/);
+				assert.ok(text.includes('tabs_show {"tabId":41,"wait":true,"reason":"Complete human verification"}'));
+				assert.ok(text.includes('read_page {"tabId":41}'));
+				assert.match(text, /Continue.*verify.*do not repeat/i);
+			};
+			check(await read({ tabId: 41 }));
+			check(await read({ tabId: 41, since: "last" }));
+			check(await read({ tabId: 41, filter: "interactive" }));
+			for (const args of [{}, { tabId: -1 }]) {
+				const missing = await read(args);
+				assert.doesNotMatch(missing, /tabs_show/);
+				if (!restricted) assert.match(missing, /confirm.*tab/i);
+			}
+			for (const node of [{ ...prompt, visible: false }, { ...prompt, role: "link" }, { ...prompt, name: prompt.name + " on tab 75" }]) {
+				page.nodes = [node];
+				assert.match(await read({ tabId: 41 }), /^Page: Lesson/);
+			}
+			page.nodes = [];
+			page.title = "Human verification";
+			check(await read({ tabId: 41 }));
+			page.title += " on tab 75";
+			assert.match(await read({ tabId: 41 }), /^Page: Human verification on tab 75/);
+		} finally {
+			await client.close();
+			bridge.close();
+		}
+	}
+});
