@@ -25,6 +25,8 @@ final class RowRecoveryTests: XCTestCase {
                 let error = SnapshotRowsMemory.error(code, message, latest: latest)
                 XCTAssertEqual(error.nextCall, HandsError.call("snapshot", ["window": .int(Int(w))]))
                 XCTAssertFalse(error.suggestion.contains(":e5"))
+                XCTAssertTrue(error.suggestion.contains("window \(w)"))
+                XCTAssertTrue(error.suggestion.contains("another window"))
             }
             read("s1", 42, "Archive", listed: false)
             refused(42)
@@ -34,10 +36,11 @@ final class RowRecoveryTests: XCTestCase {
             refused(window)
             read("s4", window, name)
             XCTAssertEqual(memory.resolve(bare: 7, session: "a", now: now), .ref("@s4:e7"))
-            read("s5", window, name)
-            XCTAssertEqual(memory.resolve(bare: 7, session: "a", now: now), .ref("@s5:e7"))
-            read("s6", window, "Archive")
+            read("s5", window, "Archive")
             refused(window)
+            read("s6", window, "Archive")
+            read("s7", window, "Archive")
+            XCTAssertEqual(memory.resolve(bare: 7, session: "a", now: now), .ref("@s7:e7"))
         }
     }
 

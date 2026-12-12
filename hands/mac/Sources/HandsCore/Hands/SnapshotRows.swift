@@ -386,7 +386,7 @@ public struct SnapshotRowsMemory: Sendable {
             return HandsError(code, message, suggestion: "Call windows for the window id, then snapshot it and use its row numbers.", retry: .afterSnapshot,
                               nextCall: HandsError.call("windows", [:]))
         }
-        return HandsError(code, message, suggestion: "Read the window again with next_call. Use the full ref for the intended row from that new snapshot.",
+        return HandsError(code, message, suggestion: "Confirm the intended window and row. next_call reads window \(latest.window). If you meant another window, snapshot it instead. Use the full ref from the fresh read.",
                           retry: .afterSnapshot, nextCall: HandsError.call("snapshot", ["window": .int(Int(latest.window))]))
     }
 }
