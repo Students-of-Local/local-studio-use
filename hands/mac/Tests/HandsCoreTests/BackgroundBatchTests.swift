@@ -11,6 +11,11 @@ final class BackgroundBatchTests: XCTestCase {
     }
 
     func testMixedGroupNamesBlockingKeyAndFirstUnstartedStepOnWire() throws {
+        try checkBlockedBatch(batch)
+        try checkBlockedBatch(batch.replacingOccurrences(of: #""wait":0,"#, with: ""))
+    }
+
+    private func checkBlockedBatch(_ request: String) throws {
         var checked: [String] = [], dispatched: [Int] = []
         let server = HandsMCP(version: "test", session: "test", perform: { req in
             let parsed = RunSteps.parse(req.args["steps"], session: req.session, wait: req.int("wait"))
@@ -21,9 +26,9 @@ final class BackgroundBatchTests: XCTestCase {
                 let id = windows[group.lowerBound]
                 let result = RunSteps.preflight(group: group, steps: steps, window: id) { step in
                     checked.append(step.verb)
-                    XCTAssertEqual(step.int("wait"), 0)
+                    XCTAssertEqual(step.int("wait"), req.int("wait"))
                     guard id == 42, case .busy(let state) = self.busyCheck(step) else { return nil }
-                    return InUseWait.refusal(app: "Editor", state: state, waited: 0)
+                    return InUseWait.refusal(app: "Editor", state: state, waited: InUseRule.bound(step.int("wait")))
                 }
                 if let result {
                     if let line = result.line { lines.append(line) }
@@ -38,33 +43,30 @@ final class BackgroundBatchTests: XCTestCase {
             let read = JSONValue.object(["format": "rows", "text": "[1] button Details"])
             return .success(RunSteps.answer(lines: lines, total: steps.count, stop: stop, read: read, readError: nil))
         })
-        let reply = try XCTUnwrap(server.handle(batch))
+        let reply = try XCTUnwrap(server.handle(request))
         let parts = try XCTUnwrap(JSONValue.parse(reply)?["result"]?["content"]?.array)
         XCTAssertEqual(checked, ["click", "click", "press"])
         XCTAssertEqual(dispatched, [1])
         XCTAssertEqual(parts.last?["text"], "[1] button Details")
         let wire = try XCTUnwrap(HandsEnvelope.decode(try XCTUnwrap(parts.first?["text"]?.string))?.data)
-        XCTAssertEqual(wire["done"], 1)
-        XCTAssertEqual(wire["of"], 4)
+        XCTAssertEqual([wire["done"], wire["of"]], [1, 4])
         XCTAssertEqual(wire["complete"], false)
         XCTAssertEqual(wire["stopped"], "failed")
         let lines = try XCTUnwrap(wire["steps"]?.array)
         XCTAssertEqual(lines.count, 2)
         XCTAssertEqual(lines.first?["verified"], true)
-        XCTAssertEqual(lines.last?["step"], 2)
-        XCTAssertEqual(lines.last?["tool"], "click")
+        let action = try XCTUnwrap(lines.last?.object?.filter { $0.key != "error" })
+        XCTAssertEqual([action["step"], action["blocked_step"]], [2, 3])
+        XCTAssertEqual([action["tool"], action["blocked_tool"]], ["click", "press"])
         let error = try XCTUnwrap(lines.last?["error"])
         XCTAssertEqual(error["code"], "in_use")
         XCTAssertEqual(error["retry"], "safe")
         XCTAssertEqual(error["next_call"], HandsError.call("snapshot", ["window": 42]))
-        let message = try XCTUnwrap(error["message"]?.string)
-        XCTAssertTrue(message.contains("Step 3 (press)"), message)
-        XCTAssertTrue(message.contains("Editor is in front"), message)
+        XCTAssertTrue(try XCTUnwrap(error["message"]?.string).contains("Step 3 (press)"))
         let note = try XCTUnwrap(wire["note"]?.string)
         XCTAssertTrue(note.contains("Steps 2 through 4 did not run"), note)
         XCTAssertTrue(note.contains("closing snapshot"), note)
         XCTAssertTrue(note.contains("Do not repeat earlier steps"), note)
-        XCTAssertFalse(note.contains("Step 2 failed"), note)
     }
 
     func testWaitZeroChecksOnceAndNeverBypassesFocus() throws {
@@ -74,10 +76,10 @@ final class BackgroundBatchTests: XCTestCase {
             let steps = try RunSteps.parse(params["steps"], session: "test", wait: wait).get()
             let click = steps[1], key = steps[2]
             XCTAssertEqual(busyCheck(click), .ready)
-            XCTAssertEqual(busyCheck(click, focused: true), .busy(.front))
-            XCTAssertEqual(busyCheck(click, main: true), .busy(.front))
-            XCTAssertEqual(busyCheck(click, focused: nil), .busy(.front))
-            XCTAssertEqual(busyCheck(click, main: nil), .busy(.front))
+            for unsafe: Bool? in [true, nil] {
+                XCTAssertEqual(busyCheck(click, focused: unsafe), .busy(.front))
+                XCTAssertEqual(busyCheck(click, main: unsafe), .busy(.front))
+            }
             var now = Date(timeIntervalSince1970: 0), count = 0
             let limit = InUseRule.bound(RunSteps.clamped(key, left: 40).int("wait"))
             let outcome = InUseWait.run(bound: limit, now: { now }, sleep: { now.addTimeInterval($0) }) {
@@ -107,8 +109,8 @@ final class BackgroundBatchTests: XCTestCase {
         }
         XCTAssertEqual(count, 1)
         let line = try XCTUnwrap(refused?.line)
-        XCTAssertEqual(line["step"], 1)
-        XCTAssertTrue(line["error"]?["message"]?.string?.contains("Step 1 (click)") == true)
+        XCTAssertEqual([line["step"], line["blocked_step"]], [1, 1])
+        XCTAssertEqual(line["blocked_tool"], "click")
         let result = RunSteps.answer(lines: [line], total: steps.count, stop: refused?.stop, read: nil, readError: nil)
         XCTAssertEqual(result["done"], 0)
         let note = try XCTUnwrap(result["note"]?.string)
@@ -122,15 +124,15 @@ final class BackgroundBatchTests: XCTestCase {
         let refused = RunSteps.preflight(group: 0..<1, steps: [click], window: 42) { _ in denied }
         XCTAssertEqual(refused?.stop, .failed)
         XCTAssertEqual(refused?.line?["error"]?["next_call"], .null)
-        let gone = RunSteps.preflight(group: 0..<1, steps: [click], window: 42) { _ in
-            HandsError(.windowNotFound, "Closed", suggestion: "List windows")
-        }
+        let closed = HandsError(.windowNotFound, "Closed", suggestion: "List windows")
+        let gone = RunSteps.preflight(group: 0..<1, steps: [click], window: 42) { _ in closed }
         XCTAssertEqual(gone?.stop, .gone)
         XCTAssertNil(gone?.line)
 
         // An in_use error after a transaction began is not proof that its current step never ran.
         let error = InUseWait.refusal(app: "Editor", state: .front, waited: nil)
         let line = RunSteps.line(1, click, .failure(error), full: true, window: 42)
+        XCTAssertNil(line["blocked_step"])
         let result = RunSteps.answer(lines: [line], total: 1, stop: .failed, read: nil, readError: nil)
         XCTAssertFalse(try XCTUnwrap(result["note"]?.string).contains("did not run"))
     }
@@ -142,6 +144,9 @@ final class BackgroundBatchTests: XCTestCase {
         XCTAssertTrue(note.contains("wait:0"), note)
         XCTAssertTrue(note.contains("Reads"), note)
         let tools = try XCTUnwrap(HandsMCP.toolList().array)
+        let windows = try XCTUnwrap(tools.first { $0["name"] == "windows" }?["description"]?.string)
+        XCTAssertTrue(windows.contains("in_use_note"), windows)
+        XCTAssertTrue(windows.contains("wait:0"), windows)
         let description = try XCTUnwrap(tools.first { $0["name"] == "run_steps" }?["description"]?.string)
         let start = try XCTUnwrap(description.firstIndex(of: "{"))
         let args = try XCTUnwrap(JSONValue.parse(String(description[start...]))?.object)

@@ -74,7 +74,10 @@ public enum RunSteps {
             let tool = HandsTools.tool(verb: steps[i].verb)?.mcpName ?? steps[i].verb
             error.message = "Step \(i + 1) (\(tool)) blocked this group. \(error.message)"
             let first = group.lowerBound
-            return (line(first + 1, steps[first], .failure(error), full: true, window: window), .blocked)
+            var blocked = line(first + 1, steps[first], .failure(error), full: true, window: window).object ?? [:]
+            blocked["blocked_step"] = .int(i + 1)
+            blocked["blocked_tool"] = .string(tool)
+            return (.object(blocked), .blocked)
         }
         return nil
     }
