@@ -28,6 +28,7 @@
 - The extension icons, side panel and script bar now use Local Studio’s blue cloud.
 - Browser reads long tables faster and measures only the requested controls on later ranked pages.
 - Small agents get tab shortcuts and can read long script results without running the script again.
+- A page read can suggest a no-focus handoff when it sees a human verification prompt.
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
 - Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe runs through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.

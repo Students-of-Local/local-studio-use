@@ -64,6 +64,19 @@ function errorMessage(err: unknown): string {
 	return err instanceof BridgeRpcError ? `${err.rpc.code}: ${err.rpc.message}` : err instanceof Error ? err.message : String(err);
 }
 
+// Only a hint. A page can choose its title and labels, never the tool arguments or when to ask.
+function verificationHint(snap: Snapshot, id: number | undefined, has: (name: string) => boolean): string {
+	const prompt = /^(?:verify (?:that )?you(?: are|['’]re) human|i(?: am|['’]m) not a robot|human verification|complete the captcha)[.!]?$/i;
+	if (!prompt.test(snap.title.trim()) && !snap.nodes.some((n) =>
+		n.visible && (n.role === "checkbox" || n.role === "button") && prompt.test(n.name.trim())
+	)) return "";
+	const stop = "Possible human verification. Stop. Only the user can complete it. ";
+	if (id === undefined || !Number.isSafeInteger(id) || id <= 0)
+		return stop + (has("tabs_context") ? "Use tabs_context to confirm the right tab, then read_page with its tabId.\n" : "Ask them to confirm the right tab.\n");
+	if (!has("tabs_show")) return stop + "Ask them to finish in their browser.\n";
+	return stop + `If needed, ask with tabs_show {"tabId":${id},"wait":true,"reason":"Complete human verification"}. Only after Continue, read_page {"tabId":${id}} to verify the intended site, page and result. Stop on a mismatch or remaining challenge and do not repeat the action.\n`;
+}
+
 interface ContextResult {
 	session?: { name: string; agent?: string; project?: string; group: { title: string; color?: string; collapsed?: boolean; open?: boolean }; currentTabId: number | null };
 	notices?: string[];
@@ -755,6 +768,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		async (args) => {
 			try {
 				const { since, ...snapArgs } = args;
+				const render = (snap: Snapshot, diff: string | undefined, note: string) =>
+					({ content: text(verificationHint(snap, args.tabId, has) + (diff ?? formatSnapshot(snap)) + note) });
 				const snapKey = `${args.tabId ?? "current"}:${args.filter ?? "all"}`;
 				const prevSnap = since === "last" ? lastSnapshots.get(snapKey) : undefined;
 				// Only a ranked read can skip: anywhere else an offset would be ignored and the same first page come back.
@@ -779,7 +794,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 						const cut = whole.text.length > maxTextChars;
 						if (!args.offset && !args.snapshot) rememberSnap(snapKey, snap);
 						const diff = !args.offset && !args.snapshot && prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-						return { content: text((diff ?? formatSnapshot(snap)) + rankNote(ranked, shown, { maxTextChars, cut }, { next, has })) };
+						return render(snap, diff, rankNote(ranked, shown, { maxTextChars, cut }, { next, has }));
 					}
 					const { snap, note } = fitSnapshot(whole, maxNodes, maxTextChars);
 					// An extension from before ranking can't skip controls: an offset there would give the first ones again.
@@ -787,7 +802,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 						return { content: text("This Local Studio extension is older than ranked reads, so it can't continue a read from an offset. Ask the user to update the extension; until then, use find for a control further down."), isError: true };
 					rememberSnap(snapKey, snap);
 					const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-					return { content: text((diff ?? formatSnapshot(snap)) + note) };
+					return render(snap, diff, note);
 				}
 				const maxTextChars = Math.max(0, args.maxTextChars ?? 3000);
 				const maxNodes = Math.max(1, args.maxNodes ?? 300);
@@ -800,7 +815,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 				const { snap, note } = fitSnapshot(raw, maxNodes, maxTextChars);
 				rememberSnap(snapKey, snap);
 				const diff = prevSnap ? diffSnapshot(prevSnap, snap) : undefined;
-				return { content: text((diff ?? formatSnapshot(snap)) + note) };
+				return render(snap, diff, note);
 			} catch (err) {
 				return errorResult(err);
 			}
