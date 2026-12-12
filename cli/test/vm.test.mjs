@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { existingHelper, gateProblems, lockGuest, MIN_FREE_DISK, parsePmset, parseVmArgs, parseVmStat, RAM_HEADROOM, request, startFlags, userData, writeSparse } from "../src/vm.ts";
+import { existingHelper, gateProblems, listGuests, lockGuest, MIN_FREE_DISK, parsePmset, parseVmArgs, parseVmStat, RAM_HEADROOM, request, startFlags, userData, writeSparse } from "../src/vm.ts";
 import { watchFocus } from "../../scripts/vm-bench-focus.mjs";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "index.js");
@@ -230,6 +230,104 @@ test("one command at a time creates, starts or resets a guest; the next one wait
 	const source = readFileSync(join(dirname(cli), "..", "src", "vm.ts"), "utf8");
 	assert.match(source, /const unlock = args\.sub === "up" \|\| args\.sub === "reset" \? await lockGuest\([^;]+;\s*try \{\s*return await guestCommand\(/);
 	assert.equal(source.match(/ensureGuest\(/g).length, 2, "only the locked `up` makes a guest");
+});
+
+function guestFixture(t) {
+	const root = mkdtempSync(join(tmpdir(), "tvm-"));
+	const servers = [];
+	const seen = [];
+	t.after(() => {
+		for (const server of servers) server.close();
+		rmSync(root, { recursive: true, force: true });
+	});
+	async function add(name, answer) {
+		const dir = join(root, "guests", name);
+		mkdirSync(dir, { recursive: true });
+		if (answer) {
+			const server = createServer((socket) =>
+				socket.once("data", (data) => {
+					assert.deepEqual(JSON.parse(data.toString()), { op: "status" });
+					seen.push(name);
+					answer(socket);
+				}),
+			);
+			servers.push(server);
+			await new Promise((done) => server.listen(join(dir, "control.sock"), done));
+		}
+		return dir;
+	}
+	async function list(json = true) {
+		const lines = [];
+		await listGuests(root, json, (s) => lines.push(s));
+		return json ? JSON.parse(lines[0]) : lines;
+	}
+	return { add, list, seen };
+}
+
+test("vm list distinguishes a stopped guest from an inconclusive status", async (t) => {
+	const { add, list, seen } = guestFixture(t);
+	assert.deepEqual(await list(), []);
+	const session = await add("a", (s) => s.end('{"ok":true,"state":"running","boot":"session"}\n'));
+	writeFileSync(join(session, "session.vzvmsave"), "");
+	const ready = await add("b");
+	writeFileSync(join(ready, "ready.vzvmsave"), "");
+	await add("c", (s) => s.end());
+	await add("d", (s) => s.end("not JSON\n"));
+	await add("e", (s) => s.end('{"ok":false,"state":"running"}\n'));
+	await add("f", (s) => s.end('{"ok":true,"state":"private text"}\n'));
+	await add("g", (s) => s.end('{"ok":true,"state":"failed","error":"private text"}\n'));
+	await add("h", (s) => s.end('{"ok":true,"state":"running","boot":"private text"}\n'));
+	const rows = await list();
+	assert.deepEqual(rows[0], { name: "a", state: "running", boot: "session", session: true, readyPoint: false });
+	assert.deepEqual(rows[1], { name: "b", state: "down", session: false, readyPoint: true });
+	assert.deepEqual(rows.slice(2).map((r) => r.state), ["unknown", "unknown", "unknown", "unknown", "failed", "unknown"]);
+	assert.doesNotMatch(JSON.stringify(rows), /private text/);
+	assert.deepEqual(seen.sort(), ["a", "c", "d", "e", "f", "g", "h"]);
+	const plain = (await list(false)).join("\n");
+	assert.match(plain, /unknown.*vm list/);
+	assert.doesNotMatch(plain, /private text/);
+});
+
+test("vm list overlaps at most eight probes and keeps name order when replies race", async (t) => {
+	const { add, list, seen } = guestFixture(t);
+	let busy = 0;
+	let peak = 0;
+	const names = [..."abcdefghijkl"];
+	for (const name of [...names].reverse()) {
+		await add(name, (socket) => {
+			peak = Math.max(peak, ++busy);
+			setTimeout(() => {
+				busy--;
+				socket.end('{"ok":true,"state":"running"}\n');
+			}, name === "a" ? 40 : 10);
+		});
+	}
+	const rows = await list();
+	assert.deepEqual(rows.map((r) => r.name), names);
+	assert.deepEqual(seen.sort(), names);
+	assert.ok(peak > 1 && peak <= 8, `peak concurrent probes: ${peak}`);
+});
+
+test("vm list times out a silent or trickling helper and still shows a ready guest", { timeout: 15000 }, async (t) => {
+	const { add, list } = guestFixture(t);
+	let forced = false;
+	for (const name of ["a", "b"]) {
+		await add(name, (s) => {
+			const trickle = name === "a" ? setInterval(() => s.write(" "), 250) : undefined;
+			const limit = setTimeout(() => {
+				forced = true;
+				s.end();
+			}, 6000);
+			s.on("error", (err) => assert.ok(["EPIPE", "ECONNRESET"].includes(err.code), err.message));
+			s.once("close", () => {
+				clearInterval(trickle);
+				clearTimeout(limit);
+			});
+		});
+	}
+	await add("c", (s) => s.end('{"ok":true,"state":"running"}\n'));
+	assert.deepEqual((await list()).map((r) => r.state), ["unknown", "unknown", "running"]);
+	assert.equal(forced, false, "incomplete bytes must not extend the request deadline");
 });
 
 const mac = process.platform === "darwin" && process.arch === "arm64";

@@ -39,6 +39,7 @@ it needs no extra step. Reload the extension once after the first install.
 | `local-studio-browser mcp [--session <name>]` | stdio MCP server exposing the browser tools; without `--session` (or `LOCAL_STUDIO_BROWSER_SESSION`) the session is the project's (git root), so a restarted harness resumes its tabs |
 | `local-studio-browser sessions [list\|show\|rename\|end\|release\|focus\|collapse\|expand] [--json]` | agent sessions and their tab groups (see the main README, "Sessions and tab groups") |
 | `local-studio-browser tabs [session] [--json]` | every agent tab, by session |
+| `local-studio-browser vm list [--json]` | list windowless Linux guests on an Apple silicon Mac. Pick a `running` guest for work. If a helper gives no valid status, the guest appears as `unknown`. Retry the listing before starting another guest. |
 | `local-studio-browser allow <host>` | let agents open a site without a prompt (subdomains included) |
 | `local-studio-browser ask` | agents ask before opening a site not yet allowed (the default) |
 | `local-studio-browser allow-all` | agents may open any site without asking (`yolo` still works) |
@@ -63,7 +64,7 @@ it needs no extra step. Reload the extension once after the first install.
 
 Output is colored only on a terminal; `NO_COLOR` turns it off. Read commands take `--json`
 (`status`, `doctor`, `sessions`, `tabs`, `library list`,
-`library search`, `token list`, `token scopes`, `update --check`, `version`, `contract`); `debug`
+`library search`, `vm list`, `token list`, `token scopes`, `update --check`, `version`, `contract`); `debug`
 always prints JSON.
 
 Exit codes, for every command: **0** success; **1** failed, not connected, or nothing found

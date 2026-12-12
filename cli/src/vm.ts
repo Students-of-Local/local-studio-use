@@ -533,6 +533,47 @@ function bootLine(name: string, status: Status, wallMs: number): string {
 	return `${name} is up: ${how} in ${seconds(wallMs)}${capture}.`;
 }
 
+const guestStates = ["starting", "running", "resetting", "stopping", "failed"] as const;
+
+/** A missing listener means down. A busy helper or an invalid reply leaves the guest's state unknown. */
+async function guestRow(root: string, name: string) {
+	const dir = join(root, "guests", name);
+	let state: (typeof guestStates)[number] | "down" | "unknown" = "unknown";
+	let boot: string | undefined;
+	try {
+		const reply = await request(dir, { op: "status" }, 2000);
+		const method = ["", "cold", "ready", "session"].find((b) => b === reply?.boot);
+		if (reply?.ok === true && (reply.boot === undefined || method !== undefined)) {
+			state = guestStates.find((s) => s === reply.state) ?? "unknown";
+			if (state !== "unknown") boot = method;
+		}
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ECONNREFUSED") state = "down";
+	}
+	return { name, state, boot, session: existsSync(join(dir, "session.vzvmsave")), readyPoint: existsSync(join(dir, "ready.vzvmsave")) };
+}
+
+/** Share the sorted queue so a slow helper occupies only one of the eight sockets. */
+export async function listGuests(root: string, json: boolean, log: (line: string) => void): Promise<void> {
+	const dir = join(root, "guests");
+	const names = existsSync(dir) ? readdirSync(dir).sort() : [];
+	const queue = names.entries();
+	const rows: Awaited<ReturnType<typeof guestRow>>[] = [];
+	async function worker() {
+		for (const [i, name] of queue) rows[i] = await guestRow(root, name);
+	}
+	await Promise.all(Array.from({ length: Math.min(8, names.length) }, worker));
+	if (json) log(JSON.stringify(rows));
+	else if (!rows.length) log(`No guests yet. Start one with \`${COMMAND_NAME} vm up linux\`.`);
+	else {
+		for (const row of rows) {
+			const hint = row.state === "unknown" ? `  (no valid status, retry \`${COMMAND_NAME} vm list\`)` : "";
+			log(`${row.name}  ${row.state}${hint}${row.session ? "  (saved session)" : ""}${row.readyPoint ? "" : "  (no ready point yet)"}`);
+		}
+	}
+}
+
 /** Run `local-studio-browser vm ...`. Returns the exit code. */
 export async function runVm(args: VmArgs, out: { log: (line: string) => void; err: (line: string) => void }): Promise<number> {
 	if (process.platform !== "darwin" || process.arch !== "arm64") {
@@ -542,24 +583,7 @@ export async function runVm(args: VmArgs, out: { log: (line: string) => void; er
 	const root = vmRoot();
 	mkdirSync(root, { recursive: true });
 	if (args.sub === "list") {
-		const guests = existsSync(join(root, "guests")) ? readdirSync(join(root, "guests")).sort() : [];
-		const rows = [];
-		for (const name of guests) {
-			const dir = join(root, "guests", name);
-			const status = await running(dir);
-			rows.push({
-				name,
-				state: status?.state ?? "down",
-				boot: status?.boot,
-				session: existsSync(join(dir, "session.vzvmsave")),
-				readyPoint: existsSync(join(dir, "ready.vzvmsave")),
-			});
-		}
-		if (args.json) out.log(JSON.stringify(rows));
-		else if (!rows.length) out.log(`No guests yet. Start one with \`${COMMAND_NAME} vm up linux\`.`);
-		else
-			for (const row of rows)
-				out.log(`${row.name}  ${row.state}${row.session ? "  (saved session)" : ""}${row.readyPoint ? "" : "  (no ready point yet)"}`);
+		await listGuests(root, args.json, out.log);
 		return 0;
 	}
 	const unlock = args.sub === "up" || args.sub === "reset" ? await lockGuest(root, args.name!, Date.now() + UP_WAIT_MS, out.err) : undefined;
