@@ -1,5 +1,5 @@
-// What the side panel must load before it can show anything. Donovan called the panel slow on 2026-11-07, when this was
-// 8.1 MB parsed on every open; code splitting and loading libraries on first use took it to 1.8 MB. This stops it creeping back.
+// What the side panel must load before it can show anything. Code splitting and loading libraries on first use
+// brought this down from 8.1 MB to under 1.6 MB; this test keeps it from creeping back.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";

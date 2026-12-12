@@ -1,10 +1,10 @@
 import Foundation
 
-/// Windows an agent moved onto the agent workspace with `move`. Such a window is still Donovan's: being on the agent
+/// Windows an agent moved onto the agent workspace with `move`. Such a window is still the user's: being on the agent
 /// workspace grants it nothing. It is usable only while the scope that let it move still holds (the lend, or Full
 /// Access), and when that scope ends it is denied and goes back to the workspace it came from (`settle`); the entry is
 /// dropped only once the window is read back off the agent workspace (`returned`). The book is saved, so a relaunch keeps
-/// it (`launch`). Windows Donovan put on the agent workspace himself, and windows of processes the hands started for an
+/// it (`launch`). Windows the user put on the agent workspace himself, and windows of processes the hands started for an
 /// agent, are never in this book.
 public struct MovedInWindows: Equatable, Sendable {
     public enum Origin: String, Codable, Sendable { case lent, fullAccess = "full_access" }
@@ -34,7 +34,7 @@ public struct MovedInWindows: Equatable, Sendable {
     /// The origin a `move` with this scope records, or nil when the window needs no entry: one already on the agent
     /// workspace, or one of a process the hands started for an agent.
     /// sol-sol-F2: how an agent window's process came to be. Only one the hands started for an agent is wholly the agent's
-    /// (`AgentOwned`, exempt from moved-in records); Donovan's running process an agent window opened in (`agent run` in
+    /// (`AgentOwned`, exempt from moved-in records); the user's running process an agent window opened in (`agent run` in
     /// his Terminal) stays his and split: only the window claimed for the agent is in scope, by where it is placed.
     public enum ProcessOrigin: Sendable {
         case started, adopted
@@ -73,7 +73,7 @@ public struct MovedInWindows: Equatable, Sendable {
 
     /// The scope for a window, given what `ScopeGuard` said. Only `.onAgentWorkspace` for a moved-in window changes. A lent
     /// one stays `.lent`, so the move grants nothing the lend didn't. One Full Access brought over keeps `base`, as any of
-    /// Donovan's windows on the agent workspace does under Full Access (every use already treats his process there as his,
+    /// The user's windows on the agent workspace does under Full Access (every use already treats his process there as his,
     /// and `onAgentsOwnWorkspace` keeps the in-use wait). Either is denied once its origin ends and while it goes back.
     public func decide(_ w: HandsWindow, base: ScopeDecision, lends: LendBook, now: Date, mode: AgentAccessMode) -> ScopeDecision {
         guard base == .onAgentWorkspace, let e = entry(for: w) else { return base }
@@ -86,7 +86,7 @@ public struct MovedInWindows: Equatable, Sendable {
                                   retry: .never))
     }
 
-    /// Whether `w` counts as on the agent workspace for the in-use rule: there, and not one of Donovan's windows an agent
+    /// Whether `w` counts as on the agent workspace for the in-use rule: there, and not one of the user's windows an agent
     /// moved there. A moved-in window waits while he uses its app, as it did before the move.
     public func onAgentsOwnWorkspace(_ w: HandsWindow, agentWorkspace: Int?) -> Bool {
         agentWorkspace != nil && w.workspace == agentWorkspace && entry(for: w) == nil
@@ -94,7 +94,7 @@ public struct MovedInWindows: Equatable, Sendable {
 
     /// Marks every entry whose origin has ended as returning, and returns all returning entries (new and earlier ones not yet
     /// read back). The caller sends back each one still on `to`, then calls `returned` once it reads it back off `to`; one
-    /// Donovan has moved since is read back as returned.
+    /// The user has moved since is read back as returned.
     public mutating func settle(lends: LendBook, now: Date, mode: AgentAccessMode) -> [Entry] {
         for (id, e) in entries where !Self.holds(e, lends: lends, now: now, mode: mode) { entries[id]?.returning = true }
         return entries.values.filter(\.returning).sorted { $0.window < $1.window }
@@ -136,13 +136,13 @@ public struct MovedInWindows: Equatable, Sendable {
         return out
     }
 
-    /// Where an ended entry goes: the workspace it came from, or Donovan's current one when that is gone or is the agent
+    /// Where an ended entry goes: the workspace it came from, or the user's current one when that is gone or is the agent
     /// workspace now.
     public static func destination(_ e: Entry, workspaces: Set<Int>, current: Int, agentWorkspace: Int?) -> Int {
         workspaces.contains(e.from) && e.from != agentWorkspace ? e.from : current
     }
 
-    /// Whether a returning window may go back now: not while Donovan is looking at the workspace it sits on, so it never
+    /// Whether a returning window may go back now: not while the user is looking at the workspace it sits on, so it never
     /// vanishes from under him. It stays denied there, and the next tick tries again.
     public static func mayGoBack(_ e: Entry, shown: Set<Int>) -> Bool { !shown.contains(e.to) }
 

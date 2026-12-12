@@ -81,7 +81,7 @@ test("a prepared build passes, keeps the app, and names its source and credits",
 	assert.equal(readFileSync(join(dir, "sidepanel.js"), "utf8"), "x");
 	const notice = readFileSync(join(dir, "NOTICE"), "utf8");
 	assert.match(notice, /^Local Studio browser extension/);
-	assert.match(notice, /github\.com\/baney75\/local-studio\/tree\/main\/browser/);
+	assert.match(notice, /github\.com\/gildrb\/local-studio\/tree\/main\/browser/);
 	assert.match(notice, /Mario Zechner/);
 	assert.match(notice, /0xSero/);
 });

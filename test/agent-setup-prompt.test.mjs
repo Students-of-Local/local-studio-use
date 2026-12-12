@@ -15,7 +15,7 @@ const RELEASE = "~/.local/share/local-studio-browser/release/local-studio-browse
 
 test("the setup prompt covers install, connect and a status check", () => {
 	for (const step of [
-		/git clone --depth 1 https:\/\/github\.com\/baney75\/local-studio ~\/local-studio-src && cd ~\/local-studio-src$/m,
+		/git clone --depth 1 https:\/\/github\.com\/gildrb\/local-studio ~\/local-studio-src && cd ~\/local-studio-src$/m,
 		/Then: cd browser && \.\/scripts\/setup-siblings\.sh && npm run build && \(cd cli && npm run build && npm link\)/,
 		/local-studio-browser setup --yes/,
 		/a stdio server named "local-studio"[^\n]*"mcp"/,
@@ -25,7 +25,7 @@ test("the setup prompt covers install, connect and a status check", () => {
 	]) {
 		assert.match(prompt, step);
 	}
-	assert.doesNotMatch(prompt, /baney75\/local-studio-browser/);
+	assert.doesNotMatch(prompt, /gildrb\/local-studio-browser/);
 });
 
 test("the setup prompt uses a helper that already matches, then the app's, and builds from source last", () => {

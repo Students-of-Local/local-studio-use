@@ -8,19 +8,17 @@ more than most. Thank you for taking the time to send one.
 Don't open a public issue, discussion or pull request for a vulnerability. Use either:
 
 - **GitHub private vulnerability reporting:** the **Report a vulnerability** button on the
-  repository's [Security tab](https://github.com/baney75/local-studio/security), or
-  [this form](https://github.com/baney75/local-studio/security/advisories/new) directly.
-- **Email:** [donovan@dbaney.com](mailto:donovan@dbaney.com), with "Local Studio security" in
-  the subject.
+  repository's [Security tab](https://github.com/gildrb/local-studio/security), or
+  [this form](https://github.com/gildrb/local-studio/security/advisories/new) directly.
 
 Include what you found, the version (extension version from the side panel's About screen,
 `local-studio-browser --version`, and the commit if you built from source), the steps to reproduce,
 and what an attacker gains. A proof of concept against a test page or a throwaway account
 is the most useful thing you can send.
 
-Local Studio has one maintainer, Donovan Baney. Reports are read by him, and fixes are
-coordinated with you before anything is published. If you'd like credit in the release
-notes, say how you want to be named.
+Reports are reviewed privately by the Local Studio maintainers, and fixes are coordinated with
+you before anything is published. If you would like credit in the release notes, say how you
+want to be named.
 
 ## Supported versions
 

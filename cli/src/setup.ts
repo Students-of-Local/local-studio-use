@@ -394,6 +394,6 @@ export async function runSetup(options: SetupOptions): Promise<number> {
 	const next = connected ? "fix the agent step above" : "load the extension";
 	console.log(`${sym.warn} ${c.bold("Almost there.")} ${next[0].toUpperCase()}${next.slice(1)}, then run ${c.bold(`${COMMAND_NAME} doctor`)} to check everything.`);
 	// --no-wait asked not to wait for the extension, so its not being connected is the step it skipped, not a failure:
-	// `local-studio-browser update` runs this with no browser open and goes on to install the rest (it stopped at step 12 of 15 on Parish1).
+	// `local-studio-browser update` runs this with no browser open and goes on to install the rest.
 	return loaded === "skipped" && harnessesOk ? 0 : 1;
 }

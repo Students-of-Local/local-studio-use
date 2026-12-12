@@ -14,13 +14,13 @@ public enum SeparateCopy {
 /// What `open` does when its wait ends and no window of its launch is on the agent workspace.
 ///
 /// Measured 11-12: Calculator and Font Book each waited the full 7.1 s, answered `window_identified: false`, and their
-/// windows stayed drawn on Donovan's workspace. A window of the agent's own copy must never be left there: when the host
+/// windows stayed drawn on the user's workspace. A window of the agent's own copy must never be left there: when the host
 /// still can't place it after one more full look, that copy is quit and `open` fails, so the caller retries.
 /// Placing failed is enough: it doesn't matter whether the window server draws the copy's window yet. 11-12, PR 172: a copy
 /// launched hidden drew nothing while hidden, so `stray` was 0, the check said wait, and the window then showed unplaced
-/// on Donovan's screen. A window that isn't drawn yet is drawn a moment later, in the same wrong place.
+/// on the user's screen. A window that isn't drawn yet is drawn a moment later, in the same wrong place.
 /// Only a copy this very request started is ever quit: one the agent-started record holds, whose process began after
-/// the request did. A copy Donovan started, or one an earlier request started, is left alone.
+/// the request did. A copy the user started, or one an earlier request started, is left alone.
 public enum OpenMiss: Equatable, Sendable {
     /// No pid for the launch: nothing of it can be told from anyone else's.
     case wait

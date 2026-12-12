@@ -1,6 +1,6 @@
 /** Where releases are published. The helper (cli/src) and the extension both read it from here. */
 
-export const RELEASE_REPO = "baney75/local-studio";
+export const RELEASE_REPO = "gildrb/local-studio";
 
 /** A release is the tag browser-v<x.y.z>: the repository's other releases are the app's. */
 export const RELEASE_TAG_PREFIX = "browser-v";

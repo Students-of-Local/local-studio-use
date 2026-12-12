@@ -11,7 +11,7 @@ extension HandsRouter {
         switch resolve(ref, session: session) {
         case .failure(let e): return .failure(e)
         case .success(let (w, scope)):
-            // The menu takes the keyboard and its cancel posts Escape: it waits while Donovan uses the app, as a posted key does (231 r1 first-F2).
+            // The menu takes the keyboard and its cancel posts Escape: it waits while the user uses the app, as a posted key does (231 r1 first-F2).
             if let e = awaitUse(w, verb: "click", delivery: .posted, wait: req.int("wait"), session: session) { return .failure(e) }
             let token = AgentActivity.shared.begin(pid: w.pid, window: w.id)
             defer { AgentActivity.shared.end(token) }
@@ -19,7 +19,7 @@ extension HandsRouter {
             var answer: Result<[String: JSONValue], HandsError> = .failure(HandsError(.engineError, "the right click didn't run", suggestion: "Try again.", retry: .safe))
             let reply = HandsEngine.shared.transaction(window: w, check: acting) { [self] cancelled in
                 // Rule 1, read when the work runs, not when it was queued: work ahead of it on this process's queue can hold it
-                // for up to the budget, long enough for Donovan to put the agent workspace away (231 r1 first-F1).
+                // for up to the budget, long enough for the user to put the agent workspace away (231 r1 first-F1).
                 guard let frame = BackgroundAX.serverWindow(w.id)?.frame else {
                     answer = .failure(HandsError(.windowNotFound, "window \(w.id) is gone", suggestion: "Run `computer_windows`.", retry: .afterSnapshot))
                     return .ok(.null)

@@ -36,10 +36,10 @@ public struct HandsTool: Equatable, Sendable {
 public enum HandsTools {
     static let refParam = HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.", required: true, positional: true)
 
-    /// Not agent tools: lending an app is Donovan's decision (see `HandsParse.askedForLend`).
+    /// Not agent tools: lending an app is the user's decision (see `HandsParse.askedForLend`).
     public static let userOnly: Set<String> = ["lend", "return"]
 
-    /// Every action takes it: how long to wait while Donovan is using the app (`InUseRule`, `InUseWait`).
+    /// Every action takes it: how long to wait while the user is using the app (`InUseRule`, `InUseWait`).
     public static let waitParam = HandsParam("wait", .integer, "Seconds to wait, 0 to \(InUseRule.maxWait) (default \(Int(InUseRule.defaultWait))), when the person is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.")
 
     /// Every agent verb, for the help lines: made from `all`, so a verb is never left out of them.
@@ -186,7 +186,7 @@ public struct HandsRequest: Codable, Equatable, Sendable {
 public enum HandsParse {
     /// Reads `snapshot --app TextEdit -i` into a request. Unknown flags, missing values and
     /// missing required arguments come back as `bad_arguments` with the usage.
-    /// What an agent gets for `lend` or `return`: they are Donovan's, not tools.
+    /// What an agent gets for `lend` or `return`: they are the user's, not tools.
     public static func askedForLend(_ app: String?) -> HandsError {
         let name = app ?? "the app"
         return HandsError(.needsLend, "agents can't lend apps; \(name) is not on the agent workspace",

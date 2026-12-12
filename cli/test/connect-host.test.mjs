@@ -937,7 +937,7 @@ test("the service install does not block the event loop, and a hung service mana
 	mkdirSync(home, { recursive: true });
 	const keys = ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "LOCAL_STUDIO_BROWSER_DIR", "LOCAL_STUDIO_BROWSER_DIR"];
 	const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-	// The folders a desktop session sets (Parish1 sets all four). With only HOME swapped, the install wrote the user's
+	// Desktop sessions often set all four XDG variables. With only HOME swapped, the install wrote the user's
 	// real agent launcher with this test file as its script, and every agent that started Local Studio ran this suite.
 	const real = join(root, "slow-real");
 	for (const k of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) {
@@ -1060,12 +1060,12 @@ test("a limit sentence still reaches the panel as written", async () => {
 });
 
 test("joinHub passes a device name to the hub, and the default name is a valid one", () => {
-	for (const host of ["dbaney-thinkpad-x1-carbon-gen-11-workstation-2.local", "My Mac's iMac.local", "!!!", "", "a_b.c"]) {
+	for (const host of ["workstation-thinkpad-x1-carbon-gen-11-dev-2.local", "My Mac's iMac.local", "!!!", "", "a_b.c"]) {
 		const name = defaultDeviceName(host);
 		assert.match(name, /^[A-Za-z0-9._ -]{1,40}$/, host);
 		assert.equal(parseConnect({ type: "connect", id: 1, method: "joinHub", params: { hubUrl: "https://h.example.com", code: "TK-ABCD-EFGH", name } }).ok, true, host);
 	}
-	assert.equal(defaultDeviceName("dbaney-thinkpad-x1-carbon-gen-11-workstation-2.local").length <= 40, true);
+	assert.equal(defaultDeviceName("workstation-thinkpad-x1-carbon-gen-11-dev-2.local").length <= 40, true);
 	assert.equal(defaultDeviceName("!!!"), "device");
 });
 

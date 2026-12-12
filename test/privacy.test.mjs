@@ -134,7 +134,7 @@ test("bug reports drop web addresses, emails, keys and home paths, and never tra
 	const log = Array.from({ length: 30 }, (_, i) => i).reduce((l, i) => addEntry(l, new Error(`e${i}`)), []);
 	assert.equal(log.length, 20, "the log is a short ring buffer");
 	assert.match(reportText("1.2.3", log, "Mozilla/5.0"), /e29/);
-	assert.equal(new URL(NEW_ISSUE_URL).origin + new URL(NEW_ISSUE_URL).pathname, "https://github.com/baney75/local-studio/issues/new", "reports go to a repository that takes issues");
+	assert.equal(new URL(NEW_ISSUE_URL).origin + new URL(NEW_ISSUE_URL).pathname, "https://github.com/gildrb/local-studio/issues/new", "reports go to a repository that takes issues");
 	assert.equal(new URL(NEW_ISSUE_URL).search, "?labels=bug", "the issue page URL carries no report text");
 });
 

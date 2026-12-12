@@ -40,7 +40,7 @@ public struct SavedAccessMode {
     public var current: AgentAccessMode { AgentAccessMode(saved: read()).forRemote }
 }
 
-/// How much of this Mac agents may use, picked by Donovan in Settings > Agents and kept until he changes it.
+/// How much of this Mac agents may use, picked by the user in Settings > Agents and kept until he changes it.
 /// Every mode keeps the background-only rules: no app activation, no raised window, no global keys or clicks,
 /// no action while he is using an app (it waits until the app has been out of the front `UserUse.quiet` seconds; reads
 /// never wait), and never an Open or Save panel.
@@ -65,7 +65,7 @@ public enum AgentAccessMode: String, CaseIterable, Codable, Sendable {
         }
     }
 
-    /// Whether moving from `old` to this mode gives agents more than they had: only Donovan's real click
+    /// Whether moving from `old` to this mode gives agents more than they had: only the user's real click
     /// on a consent sheet does that. Narrowing never asks.
     public func widens(from old: AgentAccessMode) -> Bool { rank > old.rank }
 

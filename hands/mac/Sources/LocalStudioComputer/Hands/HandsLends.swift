@@ -3,7 +3,7 @@ import HandsCore
 
 /// The apps lent to agents right now, shared between the hands (which check scope against it) and
 /// Spaces (which parks a lent app's windows instead of hiding them, and writes state.json). Only
-/// Donovan lends: the menu, the launcher, or `agent lend` from a terminal he types in.
+/// The user lends: the menu, the launcher, or `agent lend` from a terminal he types in.
 final class HandsLends {
     static let shared = HandsLends()
     private let lock = NSLock()
@@ -66,7 +66,7 @@ final class HandsLends {
     var hasAny: Bool { !current().active(now: Date()).isEmpty }
 }
 
-/// When Donovan last used each app, for `in_use`.
+/// When the user last used each app, for `in_use`.
 final class UserActivity {
     static let shared = UserActivity()
     private let lock = NSLock()

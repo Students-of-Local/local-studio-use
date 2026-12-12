@@ -215,7 +215,7 @@ test("allow and status validate their input before touching the bridge", () => {
 		assert.equal(run(args).code, 2, `local-studio-browser ${args.join(" ")} should be a usage error`);
 	}
 	// A URL is reduced to its host; with no browser the command then fails with the next step.
-	const { code, out } = run(["allow", "https://GitHub.com/baney75"]);
+	const { code, out } = run(["allow", "https://GitHub.com/gildrb"]);
 	assert.equal(code, 1);
 	assert.match(out, /isn't connected/);
 });

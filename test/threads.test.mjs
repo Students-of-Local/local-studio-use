@@ -95,7 +95,7 @@ test("redaction removes keys, tokens and private keys but keeps commit ids and U
 	const { redactSecrets } = await import("../src/privacy/bug-reports.ts");
 	const token = ["ghp", "abcdefghijklmnopqrstuvwxyz0123456789"].join("_");
 	const out = redactSecrets(
-		`${token} Bearer ${"abcdefghijklmnop"}0123456789 ${"AKIA"}ABCDEFGHIJKLMNOP\n${PEM("MIIE")}\ncommit 9e37df3ef79b6c0e4cf95a8c30f4f272d913e9e0 at https://github.com/baney75/local-studio/pull/40`,
+		`${token} Bearer ${"abcdefghijklmnop"}0123456789 ${"AKIA"}ABCDEFGHIJKLMNOP\n${PEM("MIIE")}\ncommit 9e37df3ef79b6c0e4cf95a8c30f4f272d913e9e0 at https://github.com/gildrb/local-studio/pull/40`,
 	);
 	assert.doesNotMatch(out, /ghp_|abcdefghijklmnop0123|AKIAABCD|MIIE/);
 	assert.match(out, /Bearer \[secret\]/);
@@ -107,7 +107,7 @@ test("redaction removes keys, tokens and private keys but keeps commit ids and U
 	const hexOut = redactSecrets(`DD_API_KEY=${hex32} and seed ${hex64}`);
 	assert.doesNotMatch(hexOut, new RegExp(`${hex32}|${hex64}`), "a key written in hex was kept");
 	assert.match(hexOut, /DD_API_KEY=\[secret\] and seed \[secret\]/);
-	assert.match(out, /https:\/\/github\.com\/baney75\/local-studio\/pull\/40/);
+	assert.match(out, /https:\/\/github\.com\/gildrb\/local-studio\/pull\/40/);
 });
 
 test("thread ids can't name anything outside the threads folder", () => {
