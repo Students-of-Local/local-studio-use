@@ -1810,3 +1810,241 @@ test("revealing a native label retires the select ref but a hidden ARIA target s
 	field.getRootNode = () => ({ getElementById: (id) => id === "explicit" ? extra : null });
 	assert.equal((await read()).name, "Backup");
 });
+
+function actionPage(t) {
+	const { button, read, resolve } = labelledPage(t);
+	delete button["aria-labelledby"];
+	Object.assign(button, { localName: "button", textContent: "" });
+	return { button, read, resolve };
+}
+
+test("a button's image alt can change without a text node changing", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	const image = { nodeType: 1, localName: "img", alt: "Archive message", getAttribute(name) { return this[name] ?? null; } };
+	button.childNodes = [image];
+	button.querySelector = () => image;
+	const old = await read();
+	assert.equal(old.name, "Archive message");
+	image.alt = "Delete message";
+	assert.throws(() => resolve(old.ref), /now shows something else.*read_page/);
+	const fresh = await read();
+	assert.equal(fresh.name, "Delete message");
+	assert.notEqual(fresh.ref, old.ref);
+	assert.equal(resolve(fresh.ref), button);
+});
+
+test("a link follows a nested label, skips hidden text and respects its own ARIA name", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	const icon = { nodeType: 1, localName: "span", "aria-label": "Print", getAttribute(name) { return this[name] ?? null; } };
+	const hidden = { nodeType: 1, localName: "span", textContent: "Other", getAttribute(name) { return name === "aria-hidden" ? "true" : null; } };
+	Object.assign(button, { tagName: "A", localName: "a", textContent: "Other page", childNodes: [icon, hidden, { nodeType: 3, textContent: " page" }] });
+	const old = await read();
+	assert.equal(old.name, "Print page");
+	icon["aria-label"] = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Delete page");
+	button["aria-label"] = "Show menu";
+	const explicit = await read();
+	icon["aria-label"] = "Edit";
+	assert.equal(resolve(explicit.ref), button);
+	assert.equal(explicit.name, "Show menu");
+});
+
+for (const type of ["submit", "reset", "button", "image"]) {
+	test(`a renamed ${type} input retires the button reference`, async (t) => {
+		const { field, read, resolve } = nativeField(t, []);
+		const caption = type === "image" ? "alt" : "value";
+		Object.assign(field, { type, [caption]: "Buy now" });
+		const old = await read();
+		assert.equal(old.role, "button");
+		assert.equal(old.name, "Buy now");
+		field[caption] = "Cancel order";
+		assert.throws(() => resolve(old.ref), /now shows something else/);
+		const next = await read();
+		assert.equal(next.name, "Cancel order");
+		assert.notEqual(next.ref, old.ref);
+		assert.equal(resolve(next.ref), field);
+	});
+}
+
+test("button labels that differ after 120 characters need separate references", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	button.textContent = "A".repeat(120) + "B";
+	const old = await read();
+	button.textContent += "C";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	const fresh = await read();
+	assert.equal(fresh.name, old.name);
+	assert.notEqual(fresh.ref, old.ref);
+});
+
+test("a hidden or editable descendant cannot supply the action name", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	const edit = { nodeType: 1, localName: "span", isContentEditable: true, textContent: "Draft" };
+	const hidden = { nodeType: 1, localName: "span", textContent: "Hidden", hasAttribute: (k) => k === "hidden" };
+	Object.assign(button, { tagName: "DIV", localName: "div", role: "button", title: "Compose", childNodes: [hidden, edit], textContent: "HiddenDraft" });
+	const old = await read();
+	assert.equal(old.name, "Compose");
+	edit.textContent = "Changed";
+	button.textContent = "HiddenChanged";
+	assert.equal(resolve(old.ref), button);
+	assert.equal((await read()).ref, old.ref);
+});
+
+test("a button whose caption is CSS text needs a new reference when that text changes", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	let caption = "Expand row";
+	button.ownerDocument.defaultView.getComputedStyle = (_, pseudo) => ({ content: pseudo === "::before" ? JSON.stringify(caption) : "none" });
+	const old = await read();
+	assert.equal(old.name, caption);
+	caption = "Collapse row";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, caption);
+});
+
+test("a fixed ARIA name cannot hide a changed action caption", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	Object.assign(button, { "aria-label": "Row action", textContent: "Save" });
+	const old = await read();
+	button.textContent = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	const fresh = await read();
+	assert.equal(fresh.name, old.name);
+	assert.notEqual(fresh.ref, old.ref);
+});
+
+test("a submit caption takes precedence over a native form label", async (t) => {
+	const { field, read, resolve } = nativeField(t, [{ textContent: "Order" }]);
+	Object.assign(field, { type: "submit", value: "Buy now" });
+	const old = await read();
+	assert.equal(old.name, "Buy now");
+	field.value = "Cancel order";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+});
+
+test("a nested icon can take its name from another element without following cycles", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	delete button["aria-labelledby"];
+	const icon = { nodeType: 1, localName: "span", "aria-labelledby": "action", getAttribute(name) { return this[name] ?? null; }, getRootNode: button.getRootNode };
+	button.childNodes = [icon];
+	const old = await read();
+	assert.equal(old.name, "More");
+	labels.set("action", { textContent: "Manage" });
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Manage");
+	labels.set("action", icon);
+	icon.textContent = "Menu";
+	assert.equal((await read()).name, "Menu");
+});
+
+test("submit and reset inputs without a value describe the browser's default action", async (t) => {
+	const { field, read } = nativeField(t, []);
+	delete field.value;
+	field.type = "submit";
+	assert.equal((await read()).name, "Submit");
+	field.type = "reset";
+	assert.equal((await read()).name, "Reset");
+	field.value = "";
+	assert.equal((await read()).name, "");
+});
+
+test("checking a text field reference never reads its value", async (t) => {
+	const { field, read, resolve } = nativeField(t, [{ textContent: "Room" }]);
+	const old = await read();
+	Object.defineProperty(field, "value", { get() { throw new Error("unexpected value read"); } });
+	assert.equal(resolve(old.ref), field);
+});
+
+test("adding or removing an empty value changes the default button caption", async (t) => {
+	const { field, read, resolve } = nativeField(t, []);
+	for (const type of ["submit", "reset"]) {
+		field.type = type;
+		delete field.value;
+		const old = await read();
+		field.value = "";
+		assert.throws(() => resolve(old.ref), /now shows something else/);
+		const blank = await read();
+		assert.notEqual(blank.ref, old.ref);
+		delete field.value;
+		assert.throws(() => resolve(blank.ref), /now shows something else/);
+		assert.notEqual((await read()).ref, blank.ref);
+	}
+});
+
+test("a nested CSS caption follows both pseudo elements in order", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	let action = "Archive";
+	const icon = { nodeType: 1, localName: "span", ownerDocument: button.ownerDocument };
+	button.childNodes = [icon];
+	button.ownerDocument.defaultView.getComputedStyle = (el, pseudo) => ({
+		content: el === icon && pseudo ? JSON.stringify(pseudo === "::before" ? action : " message") : "none"
+	});
+	const old = await read();
+	assert.equal(old.name, "Archive message");
+	action = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Delete message");
+});
+
+test("nested ID labels cannot read editable content into an action", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	delete button["aria-labelledby"];
+	const draft = { isContentEditable: true, textContent: "Draft" };
+	labels.set("draft", draft);
+	button.childNodes = [{ nodeType: 1, localName: "span", getAttribute: (n) => n === "aria-labelledby" ? "draft" : null, getRootNode: button.getRootNode }];
+	const old = await read();
+	assert.equal(old.name, "");
+	draft.textContent = "Changed";
+	assert.equal(resolve(old.ref), button);
+});
+
+test("a nested ARIA name cannot mask a changed visible caption", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	Object.assign(button, { tagName: "DIV", localName: "div", role: " button " });
+	const icon = { nodeType: 1, localName: "span", textContent: "Save", getAttribute: (n) => n === "aria-label" ? "Row action" : null };
+	button.childNodes = [icon];
+	const old = await read();
+	assert.equal(old.name, "Row action");
+	icon.textContent = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.notEqual((await read()).ref, old.ref);
+});
+
+for (const source of ["fixed ARIA", "referenced CSS", "SVG title", "editable role", "referenced select"]) {
+	test(`an action has a stable name and caption with ${source}`, async (t) => {
+		const { button, labels, read, resolve } = labelledPage(t);
+		delete button["aria-labelledby"];
+		let caption = "Archive";
+		const text = { nodeType: 1, localName: "span", ownerDocument: button.ownerDocument, textContent: "Draft" };
+		button.childNodes = [text];
+		button.ownerDocument.defaultView.getComputedStyle = (node, pseudo) => ({
+			display: node.localName === "title" ? "none" : "inline",
+			content: pseudo === "::before" && ((source === "fixed ARIA" && node === button) || (source === "referenced CSS" && node === text)) ? JSON.stringify(caption) : "none"
+		});
+		if (source === "fixed ARIA") button["aria-label"] = "Row action";
+		if (source === "referenced CSS") {
+			labels.set("action", text);
+			button["aria-labelledby"] = "action";
+			button.childNodes = [];
+			text.textContent = " message";
+		}
+		if (source === "SVG title") {
+			const svg = { nodeType: 1, localName: "svg", childNodes: [text] };
+			Object.assign(text, { localName: "title", parentElement: svg, textContent: caption });
+			button.childNodes = [svg];
+		}
+		if (source === "editable role") text.getAttribute = (n) => n === "role" ? " textbox " : null;
+		if (source === "referenced select") {
+			text.getRootNode = button.getRootNode;
+			text.getAttribute = (n) => n === "aria-labelledby" ? "choice" : null;
+			text.textContent = "";
+			labels.set("choice", { localName: "select", get selectedOptions() { throw new Error("unexpected selection read"); } });
+		}
+		const old = await read();
+		assert.equal(old.name, ({ "fixed ARIA": "Row action", "referenced CSS": "Archive message", "SVG title": "Archive" })[source] ?? "");
+		caption = "Delete";
+		if (source === "SVG title" || source === "editable role") text.textContent = caption;
+		if (source === "editable role" || source === "referenced select") assert.equal(resolve(old.ref), button);
+		else assert.throws(() => resolve(old.ref), /now shows something else/);
+	});
+}
