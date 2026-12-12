@@ -13,7 +13,12 @@ final class ArgumentTests: XCTestCase {
             return .success(.object([:]))
         })
         mcp.refuse = { _ in refuse }
-        let response = try XCTUnwrap(mcp.handle(request.text).flatMap(JSONValue.parse)?["result"])
+        let wire = try XCTUnwrap(mcp.handle(request.text))
+        let response = try XCTUnwrap(JSONValue.parse(wire)?["result"])
+        if response["isError"]?.bool == true {
+            XCTAssertFalse(wire.contains("private"))
+            XCTAssertFalse(wire.contains("78468394"))
+        }
         let text = try XCTUnwrap(response["content"]?.array?.first?["text"]?.string)
         let env = try XCTUnwrap(HandsEnvelope.decode(text))
         if name == "run_steps", !env.ok {
@@ -33,7 +38,6 @@ final class ArgumentTests: XCTestCase {
                 let e = try XCTUnwrap(env.error)
                 XCTAssertEqual(e.code, .badArguments)
                 XCTAssertTrue(e.message.contains(key))
-                XCTAssertFalse(env.line.contains("private"))
             }
         }
         for value: JSONValue in [.null, .array([]), "private", false, 3] {
@@ -42,10 +46,24 @@ final class ArgumentTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty)
     }
 
+    func testRejectedScalarsStayOutOfTheErrorReply() throws {
+        for key in ["format", "since", "max_elements"] {
+            let value: JSONValue = key == "max_elements" ? .int(-78468394) : "private"
+            let env = try call("snapshot", .object(["window": 1, key: value]))
+            XCTAssertEqual(env.error?.code, .badArguments)
+            XCTAssertTrue(env.error?.message.contains(key) == true)
+        }
+        let env = try call("click", .object(["ref": 1, "wait": 78468394]))
+        XCTAssertEqual(env.error?.code, .badArguments)
+        XCTAssertTrue(env.error?.message.contains("wait") == true)
+        XCTAssertTrue(calls.isEmpty)
+    }
+
     func testMalformedLastStepRunsNothing() throws {
         let good: JSONValue = .object(["tool": "click", "ref": 1])
         let prefix = Array(repeating: good, count: RunSteps.maxSteps - 1)
         let malformed: [JSONValue] = [
+            .null, .array(["private"]),
             .object(["tool": "type", "args": .object(["ref": 5, "text": .object(["data": "private"])])]),
             .object(["tool": "click", "ref": "1", "args": .array(["private"])]),
             .object(["tool": "click", "ref": "1", "args": .null]),
@@ -60,7 +78,6 @@ final class ArgumentTests: XCTestCase {
             XCTAssertEqual(e.retry, .safe)
             XCTAssertTrue(e.message.contains("step 32"))
             XCTAssertTrue(e.suggestion.contains("Nothing ran."))
-            XCTAssertFalse(env.line.contains("private"))
             XCTAssertTrue(calls.isEmpty)
         }
     }

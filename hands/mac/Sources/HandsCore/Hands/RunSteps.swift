@@ -20,7 +20,8 @@ public enum RunSteps {
         var out: [HandsRequest] = []
         for (i, step) in list.enumerated() {
             let n = i + 1
-            guard var args = step.object, let raw = args.removeValue(forKey: "tool")?.string else { return .failure(bad("step \(n) has no tool")) }
+            guard var args = step.object else { return .failure(bad("step \(n) must be an object with a tool")) }
+            guard let raw = args.removeValue(forKey: "tool")?.string else { return .failure(bad("step \(n) has no tool")) }
             var name = raw.hasPrefix("computer_") ? String(raw.dropFirst("computer_".count)) : raw
             name = name.replacingOccurrences(of: "_", with: "-")
             guard verbs.contains(name) else {
