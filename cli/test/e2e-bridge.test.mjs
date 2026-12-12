@@ -2484,17 +2484,18 @@ test("cross-origin frames: read, click and fill inside a same-site and a cross-s
 <div style="position:relative;width:420px;height:170px"><iframe src="http://localhost:${port}/inner?k=under" style="width:400px;height:160px;border:0"></iframe><div style="position:absolute;left:0;top:0;width:420px;height:60px;background:rgba(0,0,0,.2)">Cookie wall</div></div>`;
 		// Frames a person can't see are not read: see-through, hidden, a pixel, kept off the page, under a wall, in a see-through box.
 		extraPages["/xo-hidden"] = `<!doctype html><title>Local Studio hidden frames</title>
-<iframe src="http://localhost:${port}/inner?k=seen" style="width:300px;height:120px;border:0"></iframe>
-<iframe src="http://localhost:${port}/inner?k=op" style="width:300px;height:120px;border:0;opacity:0"></iframe>
-<iframe src="http://localhost:${port}/inner?k=vis" style="width:300px;height:120px;border:0;visibility:hidden"></iframe>
+<style>body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }</style>
+<iframe src="http://localhost:${port}/inner?k=seen" style="width:100%;height:120px;border:0"></iframe>
+<iframe src="http://localhost:${port}/inner?k=op" style="width:100%;height:120px;border:0;opacity:0"></iframe>
+<iframe src="http://localhost:${port}/inner?k=vis" style="width:100%;height:120px;border:0;visibility:hidden"></iframe>
 <iframe src="http://localhost:${port}/inner?k=tiny" style="width:1px;height:1px;border:0"></iframe>
 <iframe src="http://localhost:${port}/inner?k=off" style="position:absolute;left:-9999px;top:0;width:300px;height:120px;border:0"></iframe>
-<div style="opacity:0"><iframe src="http://localhost:${port}/inner?k=box" style="width:300px;height:120px;border:0"></iframe></div>
-<div style="position:relative;width:300px;height:120px"><iframe src="http://localhost:${port}/inner?k=wall" style="width:300px;height:120px;border:0"></iframe><div style="position:absolute;inset:0;background:#fff">Sign in to continue</div></div>
-<iframe src="http://localhost:${port}/inner?k=faint" style="width:300px;height:120px;border:0;opacity:0.01"></iframe>
-<iframe src="http://localhost:${port}/inner?k=filt" style="width:300px;height:120px;border:0;filter:opacity(0)"></iframe>
-<div id="shadowed"></div><script>document.getElementById("shadowed").attachShadow({ mode: "open" }).innerHTML = '<iframe src="http://localhost:${port}/inner?k=shad" style="width:300px;height:120px;border:0"></iframe>';</script>
-<div style="margin-top:3000px;position:relative;width:300px;height:120px"><iframe src="http://localhost:${port}/inner?k=low" style="width:300px;height:120px;border:0"></iframe><div style="position:absolute;inset:0;background:#fff">Sign in</div></div>`;
+<div style="opacity:0"><iframe src="http://localhost:${port}/inner?k=box" style="width:100%;height:120px;border:0"></iframe></div>
+<div style="position:relative;width:100%;height:120px"><iframe src="http://localhost:${port}/inner?k=wall" style="width:100%;height:120px;border:0"></iframe><div style="position:absolute;inset:0;background:#fff">Sign in to continue</div></div>
+<iframe src="http://localhost:${port}/inner?k=faint" style="width:100%;height:120px;border:0;opacity:0.01"></iframe>
+<iframe src="http://localhost:${port}/inner?k=filt" style="width:100%;height:120px;border:0;filter:opacity(0)"></iframe>
+<div id="shadowed"></div><script>document.getElementById("shadowed").attachShadow({ mode: "open" }).innerHTML = '<iframe src="http://localhost:${port}/inner?k=shad" style="width:100%;height:120px;border:0"></iframe>';</script>
+<div style="margin-top:3000px;position:relative;width:100%;height:120px"><iframe src="http://localhost:${port}/inner?k=low" style="width:100%;height:120px;border:0"></iframe><div style="position:absolute;inset:0;background:#fff">Sign in</div></div>`;
 		// A see-through frame under a shown one, the same box and first in the page: it never stands in for it.
 		extraPages["/xo-ghost"] = `<!doctype html><title>Local Studio ghost frame</title>
 <div style="position:relative;width:300px;height:120px"><iframe src="http://localhost:${port}/inner?k=ghost" style="position:absolute;left:0;top:0;width:300px;height:120px;border:0;opacity:0"></iframe><iframe src="http://localhost:${port}/inner?k=over" style="position:absolute;left:0;top:0;width:300px;height:120px;border:0"></iframe></div>`;
@@ -2638,6 +2639,15 @@ test("cross-origin frames: read, click and fill inside a same-site and a cross-s
 		assert.doesNotMatch(after, /Paid under|Name is Eve/);
 
 		await go("xo-hidden");
+		// A hidden control below the fold would pass for the wrong reason. Check the outer boxes before polling.
+		const misplaced = await js(`[...document.querySelectorAll("iframe"), document.getElementById("shadowed").shadowRoot.querySelector("iframe")].flatMap(frame => {
+			const key = new URL(frame.src).searchParams.get("k");
+			const { left, top, right, bottom } = frame.getBoundingClientRect();
+			const fits = key === "low" ? top >= innerHeight : key === "off" ? right <= 0
+				: left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+			return fits ? [] : [{ key, left, top, right, bottom, innerWidth, innerHeight }];
+		})`);
+		assert.deepEqual(misplaced, [], "xo-hidden frame outside its intended position");
 		let hidden = "";
 		await until(async () => {
 			hidden = await tool("read_page", {});
