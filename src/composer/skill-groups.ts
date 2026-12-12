@@ -21,7 +21,7 @@ export const SKILL_GROUPS: ReadonlyArray<{ name: string; skills: readonly string
 		skills: ["branding", "design-library", "pcb-design", "mechanism-design", "video-editing"],
 	},
 	{ name: "Mail and accounts", skills: ["email-organization", "proton", "proton-pass"] },
-	{ name: "Sites", skills: ["youtube", "instagram", "rumble", "x-search"] },
+	{ name: "Sites", skills: ["youtube", "instagram", "rumble", "x-search", "reddit"] },
 	{ name: "Places", skills: ["maps", "map-data"] },
 	{ name: "Local Studio", skills: ["connector", "bug", "fix", "rsi", "adversarial-review"] },
 ];

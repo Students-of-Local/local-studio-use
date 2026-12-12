@@ -13,6 +13,7 @@ export const TAB_METHODS = new Set([
 	"text",
 	"html",
 	"inspect",
+	"site.extract",
 	"find",
 	"click",
 	"hover",

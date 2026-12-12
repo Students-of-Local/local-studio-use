@@ -52,6 +52,7 @@ import { type DialogAnswer, dialogAnswerArrive, dialogAnswerEnd, dialogUnheard }
 import { DOWNLOAD_NOTE, downloadsSince } from "../browser/downloads.js";
 import type { FrameRule } from "../browser/frames.js";
 import { injectScript } from "../browser/inject.js";
+import { defaultPacingGuard, type PacedAction, type PaceMode } from "../browser/pacing.js";
 import {
 	type Aim,
 	fillElement,
@@ -81,6 +82,7 @@ import {
 	unsettledNote,
 	WAIT_SETTLE,
 } from "../browser/settle.js";
+import { type ExtractKind, extractFromTab } from "../browser/site-scripts.js";
 import { isPdfTab, pdfText } from "../offscreen/pdf-client.js";
 import { clearChanges, noteChange } from "../site-edits/changes.js";
 import { parseFilterValue } from "../site-edits/feed-match.js";
@@ -291,6 +293,23 @@ const DOWNLOAD_WAIT_MS = 2000;
 
 /** A tab's URL, or "" once it is gone. */
 const tabUrl = async (id: number) => (await chrome.tabs.get(id).catch(() => undefined))?.url ?? "";
+
+const EXTRACT_KINDS = new Set<ExtractKind>(["auto", "feed", "article", "table", "links", "metadata"]);
+
+function parsePaceMode(params: Params): PaceMode {
+	const raw = str(params, "pace");
+	if (raw === undefined || raw === "auto") return "auto";
+	if (raw === "none") return "none";
+	throw new BridgeError(ERR.BAD_PARAMS, 'pace must be "auto" or "none"');
+}
+
+/** Polite adaptive spacing on ban-sensitive hosts; 0ms on localhost, non-paced hosts, first action, or pace:"none". */
+async function paceIfNeeded(ctx: HandlerContext, params: Params, url: string, action: PacedAction): Promise<void> {
+	if (ctx.batch) return;
+	const mode = parsePaceMode(params);
+	if (mode === "none") return;
+	await defaultPacingGuard.wait(url, action, { mode, aborted: ctx.aborted });
+}
 
 /** Same document, apart from the hash: `https://a.example#x` is on `https://a.example/`. */
 function sameDocument(url: string, from: string): boolean {
@@ -864,7 +883,10 @@ export const handlers: Record<string, Handler> = {
 
 	"tabs.create": async (ctx, params) => {
 		const url = str(params, "url");
-		if (url) await ctx.checkUrl(url);
+		if (url) {
+			await ctx.checkUrl(url);
+			await paceIfNeeded(ctx, params, url, "navigate");
+		}
 		const { tab, ready, note } = await openCapturedTab(ctx, url, 20000, true);
 		return refuseGuardedLanding(ctx, tab.id!, { ...(await tabSummary(tab.id!, !ready)), ...(note ? { note } : {}) });
 	},
@@ -937,7 +959,10 @@ export const handlers: Record<string, Handler> = {
 	navigate: async (ctx, params) => {
 		const url = requireStr(params, "url");
 		const history = url === "back" || url === "forward";
-		if (!history) await ctx.checkUrl(url);
+		if (!history) {
+			await ctx.checkUrl(url);
+			await paceIfNeeded(ctx, params, url, "navigate");
+		}
 		// The first navigate of a session opens its tab (blank, with capture on) and loads the URL into it.
 		if (!history && num(params, "tabId") === undefined && !(await ctx.session.currentTab())) {
 			const since = await settleStart();
@@ -1194,6 +1219,25 @@ export const handlers: Record<string, Handler> = {
 		return { ...page, api, capturing: networkCapturing(tabId) };
 	},
 
+	"site.extract": async (ctx, params) => {
+		const rawKind = str(params, "kind") ?? "auto";
+		if (!EXTRACT_KINDS.has(rawKind as ExtractKind)) {
+			throw new BridgeError(ERR.BAD_PARAMS, "kind must be one of auto, feed, article, table, links, metadata");
+		}
+		// Never attach chrome.debugger: extractFromTab runs userScripts first and falls back to isolated-world CDP only if gated.
+		const tabId = await resolveTab(ctx, params, false);
+		await paceIfNeeded(ctx, params, await tabUrl(tabId), "extract");
+		const result = await extractFromTab(tabId, {
+			kind: rawKind as ExtractKind,
+			maxItems: num(params, "maxItems"),
+			maxChars: num(params, "maxChars"),
+		});
+		if (result.guard?.kind === "rate_limit") {
+			defaultPacingGuard.recordRateLimit(result.url, result.guard.retryAfterMs);
+		}
+		return result;
+	},
+
 	find: async (ctx, params) => {
 		const query = requireStr(params, "query").toLowerCase();
 		const tabId = await resolveTab(ctx, params, false);
@@ -1204,6 +1248,7 @@ export const handlers: Record<string, Handler> = {
 	click: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
 		ctx.mark?.("resolve");
+		await paceIfNeeded(ctx, params, await tabUrl(tabId), "click");
 		// The look and network/veil setup run together; the point is found right before the input
 		// goes out, so a layout that moved during the look can't misplace the click.
 		const [before] = await Promise.all([changesBefore(ctx, tabId, params), actionStart(ctx, tabId)]);
@@ -1294,6 +1339,7 @@ export const handlers: Record<string, Handler> = {
 		if (params.paste === true) return pasteText(ctx, params);
 		const text = requireStr(params, "text");
 		const tabId = await resolveTab(ctx, params, true);
+		await paceIfNeeded(ctx, params, await tabUrl(tabId), "type");
 		const t = target(params);
 		/** Set just before the first key event goes out: after that the page may hold some of the text. */
 		let keysStarted = false;
@@ -1381,6 +1427,7 @@ export const handlers: Record<string, Handler> = {
 
 	scroll: async (ctx, params) => {
 		const tabId = await resolveTab(ctx, params, true);
+		await paceIfNeeded(ctx, params, await tabUrl(tabId), "scroll");
 		const x = num(params, "x");
 		const y = num(params, "y");
 		const dx = num(params, "dx") ?? 0;

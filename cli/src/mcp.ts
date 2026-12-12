@@ -1218,6 +1218,22 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		},
 		(args) => call("inspect", args),
 	);
+	server.registerTool(
+		"extract_page",
+		{
+			title: "Extract structured data",
+			description:
+				"Read-only structured JSON in one isolated call (zero debugger attach with User Scripts): feed, article, table, links, metadata; site rules for X, Reddit, HN, GitHub, YouTube; flags walls. Example: {\"kind\":\"auto\"}",
+			inputSchema: {
+				tabId,
+				kind: z.enum(["auto", "feed", "article", "table", "links", "metadata"]).optional().describe("Extract kind (default auto)"),
+				maxItems: z.number().int().min(1).max(100).optional().describe("Max items (default 30)"),
+				maxChars: z.number().int().min(500).max(40000).optional().describe("Max JSON chars (default 16000)"),
+				pace: z.enum(["auto", "none"]).optional().describe("Pacing: auto or none"),
+			},
+		},
+		(args) => call("site.extract", args),
+	);
 
 	// Library tools work without the browser: they talk to doi.org, OpenAlex and Crossref.
 	async function library<T>(fn: () => Promise<T> | T): Promise<{ content: Content[]; isError?: boolean }> {
