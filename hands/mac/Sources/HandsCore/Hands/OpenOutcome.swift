@@ -106,10 +106,13 @@ public enum CloseReadback {
                             now: () -> Date = Date.init, sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
                             listed: () -> Bool, inModel: () -> Bool) -> Bool {
         let end = now().addingTimeInterval(timeout)
+        var poll = AdaptivePoll(initial: min(0.02, interval), max: interval)
         while !mainThread {
             if !listed() { return true }
-            if now() >= end { break }
-            sleep(interval)
+            let remaining = end.timeIntervalSince(now())
+            if remaining <= 0 { break }
+            let delay = poll.nextDelay(remaining: remaining)
+            if delay > 0 { sleep(delay) }
         }
         if mainThread, !listed() { return true }
         return !inModel()

@@ -266,8 +266,10 @@ public struct UserUse: Equatable, Sendable {
     /// Whether `pid` is in front (`frontNow`, read from the system), or left it less than `quiet` seconds ago.
     public func inUse(_ pid: Int32, frontNow: Int32?, now: Date) -> Bool { state(pid, frontNow: frontNow, now: now).busy }
 
-    /// The same, with how long ago it left and how soon it is free.
+    /// The same, with how long ago it left and how soon it is free. Fails closed to `.unknown` when the frontmost app
+    /// cannot be read from the system.
     public func state(_ pid: Int32, frontNow: Int32?, now: Date) -> InUseState {
+        guard let frontNow else { return .unknown }
         if frontNow == pid { return .front }
         if let t = leftAt[pid] {
             let ago = now.timeIntervalSince(t)
@@ -400,6 +402,23 @@ public enum PanelDetector {
                                   children: (E) -> (list: [E], readable: Bool)) -> Bool {
         let asWindow = readsAsWindow(bundle: bundle, identifier: string(root, "AXIdentifier"))
         let node = AXTreeRead.node(root, depth: 1, deep: asWindow ? false : nil, string: string, children: children)
+        return !node.readable || windowIsOffLimits(node, asWindow: asWindow)
+    }
+
+    /// Batched panel check: reads each node's attributes and children in one IPC call.
+    public static func inspectBatched<E>(_ root: E, bundle: String,
+                                         roleSubrole: (E) -> (role: String?, subrole: String?),
+                                         readNode: (E, _ needChildren: Bool) -> AXTreeRead.BatchedNode<E>) -> Bool {
+        let rootRaw = readNode(root, true)
+        let asWindow = readsAsWindow(bundle: bundle, identifier: rootRaw.identifier)
+        var usedRoot = false
+        let node = AXTreeRead.nodeBatched(root, depth: 1, deep: asWindow ? false : nil, roleSubrole: roleSubrole) { el, needChildren in
+            if !usedRoot {
+                usedRoot = true
+                return rootRaw
+            }
+            return readNode(el, needChildren)
+        }
         return !node.readable || windowIsOffLimits(node, asWindow: asWindow)
     }
 

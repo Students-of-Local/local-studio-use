@@ -33,12 +33,12 @@ enum AccessibilityGrant {
 
     /// The steps, for the person, in System Settings' own words.
     static func suggestion(_ program: Program) -> String {
-        let open = "Ask the person to open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
+        let helper = "Run 'local-studio-computer grant' to open System Settings with a drag-and-drop helper, or ask the person to open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
         let why = program.path == ownPath ? "" : " macOS asks about \(program.name) because local-studio-computer runs under it."
         let add = program.plain
             ? " If it isn't listed, click +, press Cmd-Shift-G, paste that path and click Open." + (program.path == ownPath ? " It is signed ad hoc, so after each update macOS treats it as new: if it is listed and on already, select it, click - and add it again." : "")
             : " If it isn't listed, click + and choose it."
-        return open + why + add + " Then try again."
+        return helper + why + add + " Then try again."
     }
 
     /// `hands/grants` and `grants --json`, live: every grant the helper looks at, and the ones it can't work without that are

@@ -2,11 +2,16 @@ import AppKit
 import ApplicationServices
 import HandsCore
 
-/// Reads an accessibility element into the shape the panel check needs. Only reads. The bounded read and its fail-closed
-/// rule are `AXTreeRead` in the core: a sheet or dialog any part of which was cut off is unreadable, so it is refused.
+/// Reads an accessibility element into the shape the panel check needs. Only reads. Uses batched
+/// `AXUIElementCopyMultipleAttributeValues` fetches so each node costs 1 IPC instead of 5-6, preserving
+/// `AXTreeRead`'s exact bounded read and fail-closed sheet/dialog rules.
 enum HandsAXTree {
     static let perLevel = AXTreeRead.perLevel
     static let timeout: Float = 0.25
+
+    private static let nodeAttributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute]
+    private static let nodeAttributesWithChildren = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXChildrenAttribute]
+    private static let roleSubroleAttributes = [kAXRoleAttribute, kAXSubroleAttribute]
 
     /// The timeout is set on every element read: it holds only for the element it is set on, so a hung app's sheet read
     /// five levels down waited the system default at each one, on the main thread (#124 round 1 first-F4).
@@ -22,7 +27,10 @@ enum HandsAXTree {
     static func role(_ e: AXUIElement) -> String? { string(e, kAXRoleAttribute) }
 
     /// A label's text.
-    static func text(_ e: AXUIElement) -> String? { role(e) == kAXStaticTextRole as String ? string(e, kAXValueAttribute) : nil }
+    static func text(_ e: AXUIElement) -> String? {
+        let batch = AXBatch.read(e, attributes: [kAXRoleAttribute, kAXValueAttribute], timeout: timeout)
+        return batch.string(kAXRoleAttribute) == (kAXStaticTextRole as String) ? batch.string(kAXValueAttribute) : nil
+    }
 
     /// What the window says it shows, and whether the app answered.
     static func document(_ e: AXUIElement) -> (path: String?, readable: Bool) {
@@ -30,9 +38,48 @@ enum HandsAXTree {
         return (v as? String, r == .success || r == .noValue || r == .attributeUnsupported)
     }
 
+    /// Reads `(role, subrole)` in a single batched IPC call.
+    static func roleAndSubrole(_ e: AXUIElement) -> (role: String?, subrole: String?) {
+        let batch = AXBatch.read(e, attributes: roleSubroleAttributes, timeout: timeout)
+        return (batch.string(kAXRoleAttribute), batch.string(kAXSubroleAttribute))
+    }
+
+    /// Reads a node's panel-relevant attributes (and optionally its children) in a single batched IPC call.
+    /// Only fetches `AXValue` for `AXStaticText` so large text views are never copied needlessly.
+    static func readNode(_ e: AXUIElement, needChildren: Bool) -> AXTreeRead.BatchedNode<AXUIElement> {
+        let attrs = needChildren ? nodeAttributesWithChildren : nodeAttributes
+        let batch = AXBatch.read(e, attributes: attrs, timeout: timeout)
+        let role = batch.string(kAXRoleAttribute)
+        let subrole = batch.string(kAXSubroleAttribute)
+        let identifier = batch.string(kAXIdentifierAttribute)
+        let title = batch.string(kAXTitleAttribute)
+        let value = role == (kAXStaticTextRole as String) ? string(e, kAXValueAttribute) : nil
+        let kids: [AXUIElement]
+        let readable: Bool
+        if needChildren {
+            let entry = batch.entry(kAXChildrenAttribute)
+            switch entry.code {
+            case .success:
+                kids = (entry.value as? [AXUIElement]) ?? []
+                readable = true
+            case .noValue, .attributeUnsupported:
+                kids = []
+                readable = true
+            default:
+                kids = []
+                readable = false
+            }
+        } else {
+            kids = []
+            readable = true
+        }
+        return AXTreeRead.BatchedNode(role: role, subrole: subrole, identifier: identifier, title: title, value: value,
+                                      children: kids, childrenReadable: readable)
+    }
+
     /// The sheets among a window's own children, however many controls come before them, and whether all were looked at.
     static func sheets(_ kids: [AXUIElement]) -> (list: [AXUIElement], whole: Bool) {
-        let read = AXTreeRead.windowChildren(kids, string: { string($0, $1) })
+        let read = AXTreeRead.windowChildrenBatched(kids, roleSubrole: roleAndSubrole)
         return (read.kids.filter { role($0) == "AXSheet" }, read.whole)
     }
 
@@ -48,12 +95,46 @@ enum HandsAXTree {
     /// A window read `depth` levels down; any sheet met on the way, or the window itself when it is a dialog (or `deep`
     /// says so), is read to `AXTreeRead.childDepth` levels and must be read whole.
     static func node(_ e: AXUIElement, depth: Int, deep: Bool? = nil) -> AXNodeInfo {
-        AXTreeRead.node(e, depth: depth, deep: deep, string: { string($0, $1) }, children: { children($0) })
+        AXTreeRead.nodeBatched(e, depth: depth, deep: deep, roleSubrole: roleAndSubrole, readNode: readNode)
     }
 
-    /// Whether a placed window is or holds an Open or Save panel (`PanelDetector.inspect`).
+    /// Whether a placed window is or holds an Open or Save panel (`PanelDetector.inspectBatched`).
     static func offLimits(_ e: AXUIElement, bundle: String) -> Bool {
-        PanelDetector.inspect(e, bundle: bundle, string: { string($0, $1) }, children: { children($0) })
+        PanelDetector.inspectBatched(e, bundle: bundle, roleSubrole: roleAndSubrole, readNode: readNode)
+    }
+
+    /// Combined inspection for `ComputerHost.inspect`: reads AXDocument + root panel attributes + children in one IPC
+    /// instead of separate `document`, `children`, and `offLimits` root calls.
+    static func inspectWindow(_ e: AXUIElement, bundle: String) -> (document: String?, panel: Bool, readable: Bool) {
+        let attrs = ["AXDocument", kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute, kAXTitleAttribute, kAXChildrenAttribute]
+        let batch = AXBatch.read(e, attributes: attrs, timeout: timeout)
+        let docEntry = batch.entry("AXDocument")
+        let docReadable = AXBatchStatus.from(axErrorCode: docEntry.code.rawValue).isReadable
+        let kidsEntry = batch.entry(kAXChildrenAttribute)
+        let kidsReadable = AXBatchStatus.from(axErrorCode: kidsEntry.code.rawValue).isReadable
+        guard docReadable, kidsReadable else { return (nil, false, false) }
+
+        let role = batch.string(kAXRoleAttribute)
+        let rootNode = AXTreeRead.BatchedNode<AXUIElement>(
+            role: role,
+            subrole: batch.string(kAXSubroleAttribute),
+            identifier: batch.string(kAXIdentifierAttribute),
+            title: batch.string(kAXTitleAttribute),
+            value: role == (kAXStaticTextRole as String) ? string(e, kAXValueAttribute) : nil,
+            children: (kidsEntry.value as? [AXUIElement]) ?? [],
+            childrenReadable: true
+        )
+        let asWindow = PanelDetector.readsAsWindow(bundle: bundle, identifier: rootNode.identifier)
+        var usedRoot = false
+        let tree = AXTreeRead.nodeBatched(e, depth: 1, deep: asWindow ? false : nil, roleSubrole: roleAndSubrole) { el, needChildren in
+            if !usedRoot {
+                usedRoot = true
+                return rootNode
+            }
+            return readNode(el, needChildren: needChildren)
+        }
+        let panel = !tree.readable || PanelDetector.windowIsOffLimits(tree, asWindow: asWindow)
+        return (docEntry.value as? String, panel, true)
     }
 }
 
@@ -80,30 +161,34 @@ enum ChildWindowsAX {
         // A system prompt's process is never read for an agent, by any path (rule 3).
         if isSystemPrompt(pid: pid) { return Reading(children: [], sheetsOn: [:]) }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        var raw: CFTypeRef?
-        let answer = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw)
-        guard answer == .success || answer == .noValue else { return Reading(children: [], sheetsOn: [:], complete: false, sheetsRead: []) }
-        let list = (raw as? [AXUIElement]) ?? []
+        // Batch windows + focused window + main window into 1 IPC call on `app`.
+        let appBatch = AXBatch.read(app, attributes: [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute], timeout: 0.25)
+        let windowsEntry = appBatch.entry(kAXWindowsAttribute)
+        guard windowsEntry.code == .success || windowsEntry.code == .noValue else {
+            return Reading(children: [], sheetsOn: [:], complete: false, sheetsRead: [])
+        }
+        let list = (windowsEntry.value as? [AXUIElement]) ?? []
         var placedReadable = true, sheetsRead = Set<UInt32>()
         let running = NSRunningApplication(processIdentifier: pid)
         let name = running?.localizedName ?? "App", bundle = running?.bundleIdentifier ?? ""
         let process = running?.executableURL?.lastPathComponent ?? ""
         var sheetsOn: [UInt32: Int] = [:]
+
         func facts(_ el: AXUIElement, id: UInt32, parent: UInt32?) -> ChildWindowFacts {
-            AXUIElementSetMessagingTimeout(el, 0.25)
-            var t: CFTypeRef?, s: CFTypeRef?, r: CFTypeRef?, m: CFTypeRef?
-            AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &t)
-            AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &s)
-            AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &r)
-            let modal = AXUIElementCopyAttributeValue(el, kAXModalAttribute as CFString, &m) == .success ? (m as? Bool) : nil
+            let batch = AXBatch.read(el, attributes: [kAXTitleAttribute, kAXSubroleAttribute, kAXRoleAttribute, kAXModalAttribute], timeout: 0.25)
+            let title = batch.string(kAXTitleAttribute) ?? ""
+            let subrole = batch.string(kAXSubroleAttribute)
+            let role = batch.string(kAXRoleAttribute)
+            let modalEntry = batch.entry(kAXModalAttribute)
+            let modal = modalEntry.code == .success ? (modalEntry.value as? Bool) : nil
             // A sheet, dialog or alert (modal ones included) is read whole and checked as a possible file panel, or refused.
-            let kind = ChildWindowRule.kind(role: r as? String, subrole: s as? String, modal: modal)
+            let kind = ChildWindowRule.kind(role: role, subrole: subrole, modal: modal)
             let deep = kind == .sheet || kind == .dialog || kind == .alert
-            return ChildWindowFacts(id: id, pid: pid, app: name, bundle: bundle, processName: process, title: (t as? String) ?? "",
-                                    role: r as? String, subrole: s as? String, modal: modal, parent: parent,
+            return ChildWindowFacts(id: id, pid: pid, app: name, bundle: bundle, processName: process, title: title,
+                                    role: role, subrole: subrole, modal: modal, parent: parent,
                                     panel: PanelDetector.childIsOffLimits(HandsAXTree.node(el, depth: 1, deep: deep ? true : nil), kind: kind))
         }
+
         // First every listed window and its attached sheets, then the children with their parents (`ChildCollect`), so a
         // sheet listed before its window still gets that window.
         var listed: [ChildCollect.Listed] = [], elements: [UInt32: AXUIElement] = [:]
@@ -125,6 +210,7 @@ enum ChildWindowsAX {
                 listed.append(.init(id: id, placed: true, sheets: sheets))
             } else {
                 var p: CFTypeRef?
+                AXUIElementSetMessagingTimeout(el, 0.25)
                 let axParent: UInt32? = AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &p) == .success && p != nil
                     && CFGetTypeID(p!) == AXUIElementGetTypeID() ? BackgroundAX.windowID(of: p as! AXUIElement) : nil
                 listed.append(.init(id: id, placed: false, axParent: axParent))
@@ -132,21 +218,22 @@ enum ChildWindowsAX {
             }
         }
         // A panel that hides with its app in the background (Fonts) is left out of AXWindows but is the focused window.
-        if let el = focusedElement(app), let id = BackgroundAX.windowID(of: el),
+        let focusedWinEl: AXUIElement? = appBatch.value(kAXFocusedWindowAttribute).flatMap {
+            CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil
+        }
+        if let el = focusedWinEl, let id = BackgroundAX.windowID(of: el),
            HiddenPanel.unlisted(listed: listed.map(\.id) + Array(elements.keys), focused: id) != nil {
             listed.append(.init(id: id, placed: placed.contains(id)))
             elements[id] = el
         }
         let out = ChildCollect.assemble(listed).compactMap { c in elements[c.id].map { facts($0, id: c.id, parent: c.parent) } }
-        // The app's main or focused window now: the parent a child without one is first seen with.
-        func windowAttr(_ a: String) -> UInt32? {
-            var v: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, a as CFString, &v) == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-            return BackgroundAX.windowID(of: v as! AXUIElement)
-        }
+        // The app's main or focused window now: already fetched in `appBatch`.
         let unknown = out.contains { $0.parent == nil }
-        return Reading(children: out, sheetsOn: sheetsOn, main: unknown ? windowAttr(kAXMainWindowAttribute) : nil,
-                       focused: unknown ? windowAttr(kAXFocusedWindowAttribute) : nil,
+        let mainID: UInt32? = unknown ? appBatch.value(kAXMainWindowAttribute).flatMap {
+            CFGetTypeID($0) == AXUIElementGetTypeID() ? BackgroundAX.windowID(of: $0 as! AXUIElement) : nil
+        } : nil
+        let focusedID: UInt32? = unknown ? focusedWinEl.flatMap(BackgroundAX.windowID(of:)) : nil
+        return Reading(children: out, sheetsOn: sheetsOn, main: mainID, focused: focusedID,
                        complete: ChildLook.complete(listed: true, count: list.count, placedReadable: placedReadable), sheetsRead: sheetsRead)
     }
 
@@ -160,20 +247,18 @@ enum ChildWindowsAX {
         return said.isEmpty ? "untitled" : String(said.prefix(200))
     }
 
-    private static func focusedElement(_ app: AXUIElement) -> AXUIElement? {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &v) == .success, let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return (v as! AXUIElement)
-    }
-
     /// Window `id` of `pid` as the app shows it now: in AXWindows, and whether it is the focused window.
+    /// Batched into 1 IPC on `app`.
     private static func find(pid: pid_t, id: UInt32) -> (element: AXUIElement?, inWindows: Bool, focused: Bool) {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        var raw: CFTypeRef?
-        let list = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success ? (raw as? [AXUIElement]) ?? [] : []
+        let batch = AXBatch.read(app, attributes: [kAXWindowsAttribute, kAXFocusedWindowAttribute], timeout: 0.25)
+        let list = (batch.value(kAXWindowsAttribute) as? [AXUIElement]) ?? []
         let listed = list.first { BackgroundAX.windowID(of: $0) == id }
-        let focused = focusedElement(app).flatMap { BackgroundAX.windowID(of: $0) == id ? $0 : nil }
+        let focused: AXUIElement? = batch.value(kAXFocusedWindowAttribute).flatMap {
+            guard CFGetTypeID($0) == AXUIElementGetTypeID() else { return nil }
+            let el = $0 as! AXUIElement
+            return BackgroundAX.windowID(of: el) == id ? el : nil
+        }
         return (listed ?? focused, listed != nil, focused != nil)
     }
 
@@ -186,9 +271,9 @@ enum ChildWindowsAX {
         return HiddenPanel.closed(inWindows: f.inWindows, focused: f.focused)
     }
 
-    /// The process that owns a window number, and its name, from the window server.
+    /// The process that owns a window number, and its name, from the window server (short-cached).
     static func owner(_ id: UInt32) -> (pid: pid_t, name: String)? {
-        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let list = BackgroundAX.allServerWindows()
         for w in list where (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { return nil }
             return (pid, w[kCGWindowOwnerName as String] as? String ?? "")

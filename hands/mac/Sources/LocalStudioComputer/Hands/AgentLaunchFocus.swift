@@ -42,9 +42,22 @@ final class AgentLaunchFocus {
 
     /// Gives the keyboard to `target` now (`RunningOpen.giveBack` chose it). True when macOS took it.
     func giveBack(to target: pid_t) -> Bool {
-        let result = AXUIElementSetAttributeValue(AXUIElementCreateApplication(target), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        let el = AXUIElementCreateApplication(target)
+        AXUIElementSetMessagingTimeout(el, 0.25)
+        let result = AXUIElementSetAttributeValue(el, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if result == .success { returns += 1 } else { Trace.log("agent open: couldn't give the keyboard back to \(target): \(result.rawValue)") }
         return result == .success
+    }
+
+    /// Immediate synchronous restore if a newly launched app is already frontmost when its launch completes, without
+    /// waiting for an asynchronous workspace activation notification.
+    @discardableResult
+    func restoreIfStoleFocus(pid: pid_t) -> Bool {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        switch state.restoreIfActive(pid: pid, frontNow: front, now: Date()) {
+        case .none: return false
+        case .returnTo(let target): return giveBack(to: target)
+        }
     }
 
     private func activated(_ app: NSRunningApplication) {
@@ -53,7 +66,9 @@ final class AgentLaunchFocus {
         switch state.activated(pid: pid, bundle: app.bundleIdentifier, agentOwned: pid == getpid() || AgentOwned.shared.pids.contains(pid), frontNow: front, now: Date()) {
         case .none: break
         case .returnTo(let target):
-            let result = AXUIElementSetAttributeValue(AXUIElementCreateApplication(target), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            let el = AXUIElementCreateApplication(target)
+            AXUIElementSetMessagingTimeout(el, 0.25)
+            let result = AXUIElementSetAttributeValue(el, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             if result == .success { returns += 1 } else { Trace.log("agent launch focus: couldn't return the keyboard to \(target): \(result.rawValue)") }
         }
     }

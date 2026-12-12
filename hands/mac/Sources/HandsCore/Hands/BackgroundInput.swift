@@ -260,6 +260,8 @@ public struct BackgroundFacts: Equatable, Sendable {
     public var focusedElementWindow: UInt32?
     /// Donovan is in this app.
     public var targetIsFront: Bool
+    /// Whether the frontmost app could be read from macOS. False fails closed so nothing posts blind.
+    public var frontAppKnown: Bool
     public var transports: TransportSupport
     public var block: RouteBlock?
     public var verifier: VerifierPlan
@@ -278,12 +280,13 @@ public struct BackgroundFacts: Equatable, Sendable {
                 windowOwnerPid: Int32?, axWindowResolved: Bool, siblingWindows: Int, condition: WindowCondition,
                 hasSheetOrPanel: Bool, focusedWindow: UInt32?, focusedElementWindow: UInt32?, targetIsFront: Bool,
                 transports: TransportSupport, block: RouteBlock?, verifier: VerifierPlan, pointInsideWindow: Bool = true, pointInTitleBar: Bool = false, focusedElementUnplaced: Bool = false,
-                onAgentWorkspace: Bool = false) {
+                onAgentWorkspace: Bool = false, frontAppKnown: Bool = true) {
         self.onAgentWorkspace = onAgentWorkspace
         self.kind = kind; self.app = app; self.pid = pid; self.window = window; self.scope = scope
         self.pidIsAgentOwned = pidIsAgentOwned; self.windowOwnerPid = windowOwnerPid; self.axWindowResolved = axWindowResolved
         self.siblingWindows = siblingWindows; self.condition = condition; self.hasSheetOrPanel = hasSheetOrPanel
         self.focusedWindow = focusedWindow; self.focusedElementWindow = focusedElementWindow; self.targetIsFront = targetIsFront
+        self.frontAppKnown = frontAppKnown
         self.transports = transports; self.block = block; self.verifier = verifier; self.pointInsideWindow = pointInsideWindow; self.pointInTitleBar = pointInTitleBar
         self.focusedElementUnplaced = focusedElementUnplaced
     }
@@ -453,6 +456,7 @@ public enum BackgroundPlanner {
         // the lend names its windows.
         if f.scope == .agentWorkspace, !f.pidIsAgentOwned { return .failure(BackgroundRefusal.notOurProcess(f.app, pid: f.pid)) }
         if f.windowOwnerPid != f.pid { return .failure(BackgroundRefusal.windowChanged(window: f.window, owner: f.windowOwnerPid, pid: f.pid)) }
+        if !f.frontAppKnown { return .failure(BackgroundRefusal.frontUnknown(f.app)) }
         if f.targetIsFront { return .failure(BackgroundRefusal.inUse(f.app)) }
         if f.condition != .normal { return .failure(BackgroundRefusal.notVisibleToInput(f.app, f.condition)) }
         if f.hasSheetOrPanel { return .failure(BackgroundRefusal.sheet(f.app)) }
