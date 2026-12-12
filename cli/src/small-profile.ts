@@ -11,6 +11,12 @@ import { z } from "zod";
 
 export const MORE_TOOLS = "more_tools";
 
+// Discovery only. A guessed name must never run a tool, especially one that closes tabs.
+const tasks = new Map([
+	["close group", "session_end"], ["open group", "tabs_create"], ["open tab", "tabs_create"],
+	["select tab", "tabs_select"], ["switch tab", "tabs_select"], ["run script", "run_js"], ["run js", "run_js"],
+]);
+
 /** Listed in the small profile: the browser loop and the computer loop, each from first look to checked result. */
 export const SMALL_CORE: ReadonlySet<string> = new Set([
 	"tabs_context",
@@ -163,6 +169,8 @@ export function hideOutsideCore(server: McpServer): () => void {
 				const tool = hidden.get(name);
 				if (!tool) {
 					if (SMALL_CORE.has(name)) return reply(`${name} is already in your tool list: call it directly.`, true);
+					const match = tasks.get(name.toLowerCase().replace(/[_-]+/g, " "));
+					if (match && hidden.has(match)) return reply(`Did you mean ${match}? Nothing ran. See more_tools {"name":"${match}"} for the arguments.`, true);
 					const near = [...hidden.keys()].filter((n) => n.includes(name) || name.includes(n) || n.split("_").some((p) => p.length > 3 && name.includes(p)));
 					return reply(`There's no tool ${JSON.stringify(name)}.${near.length ? ` Did you mean ${near.slice(0, 4).join(", ")}?` : ""} more_tools {} lists them all.`, true);
 				}
@@ -175,6 +183,12 @@ export function hideOutsideCore(server: McpServer): () => void {
 					if (!parsed.success) {
 						const issues = (parsed.error?.issues ?? []).map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`).join("; ");
 						return reply(`${name} can't take those arguments (${issues}). It takes: ${argNames(tool)}.`, true);
+					}
+					// Do not silently drop a mistyped tabId and run a script on the current tab.
+					if (["run_js", "session_end", "session_info", "tabs_select", "tabs_create"].includes(name) && parsed.data && typeof parsed.data === "object") {
+						const given = parsed.data;
+						const stray = Object.keys(args.arguments).find((key) => !Object.hasOwn(given, key));
+						if (stray !== undefined) return reply(`Unknown argument ${JSON.stringify(stray)}. Nothing ran. ${name} takes: ${argNames(tool)}.`, true);
 					}
 					input = parsed.data;
 				}

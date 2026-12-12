@@ -11,6 +11,8 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { build } from "esbuild";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ElicitRequestSchema, ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
@@ -1321,5 +1323,92 @@ test("second-S1 (review of PR 216), F4 (review of PR 227), first-F3, second-S2 (
 	} finally {
 		await client.close().catch(() => {});
 		server.close();
+	}
+});
+
+test("small agents can select a tab and continue a script value once without running it again", async () => {
+	const fx = filesFixture("group");
+	let tabs = [];
+	const host = await filesHost("g", {
+		answer: (method) => {
+			if (method === "tabs.context") return { tabs };
+			if (method === "evaluate") return { value: "x".repeat(51_000) };
+		},
+	});
+	const { client, connect } = await filesClient(host, fx, { env: { LOCAL_STUDIO_BROWSER_PROFILE: "small" } });
+	try {
+		await connect();
+		const context = async () => (await client.callTool({ name: "tabs_context", arguments: {} })).content[0].text;
+		const more = (name, args) => client.callTool({ name: "more_tools", arguments: { name, arguments: args } });
+		const script = { tabId: 41, code: "document.title" };
+		const first = await more("run_js", script);
+		assert.match(first.content[0].text, /offset 50000/);
+		const next = await more("run_js", { ...script, offset: 50_000 });
+		assert.match(next.content[0].text, /^\[Characters 50,000/);
+		for (const change of [{ tabId: 42 }, { code: "other" }, { world: "main" }]) {
+			assert.equal((await more("run_js", { ...script, ...change, offset: 50_000 })).isError, true);
+		}
+		assert.deepEqual(host.methods(), ["evaluate"]);
+		for (const [name, args] of [["tabs_select", { tabId: 42 }], ["session_info", {}]]) {
+			await more("run_js", script);
+			assert.ok(!(await more(name, args)).isError);
+			assert.equal((await more("run_js", { ...script, offset: 50_000 })).isError, true);
+		}
+		assert.equal(host.methods().filter((m) => m === "evaluate").length, 3);
+		assert.match(await context(), /navigate.*group/);
+		tabs = [{ tabId: 41, current: false, title: "Receipt", url: "https://example.com" }];
+		const guide = await context();
+		assert.match(guide, /more_tools .*"tabs_select".*"tabId":41/);
+		assert.match(guide, /"run_js".*"tabId":41/);
+		assert.match(guide, /"session_end".*"close":true/);
+		assert.match(guide, /tabs_create/);
+	} finally {
+		await client.close();
+		host.close();
+	}
+});
+
+test("small profile suggests task names but never dispatches guesses or drops a misspelled target", async () => {
+	const host = await filesHost("typo");
+	const { client, connect } = await filesClient(host, filesFixture("typo"), { env: { LOCAL_STUDIO_BROWSER_PROFILE: "small" } });
+	try {
+		await connect();
+		for (const [name, args, expected] of [
+			["run_js", { code: "document.title", tab: 41 }, "tabId"],
+			["session_end", { closeTabs: true }, "close"],
+			["close group", { close: true }, "session_end"],
+			["open group", {}, "tabs_create"],
+			["select tab", {}, "tabs_select"],
+			["run script", {}, "run_js"],
+		]) {
+			const r = await client.callTool({ name: "more_tools", arguments: { name, arguments: args } });
+			assert.equal(r.isError, true, name);
+			assert.ok(r.content[0].text.includes(expected), r.content[0].text);
+		}
+		assert.deepEqual(host.methods(), []);
+	} finally {
+		await client.close();
+		host.close();
+	}
+});
+
+test("scoped tab tips and more_tools only suggest operations this session can use", async () => {
+	const out = join(root, "scoped-tab-tips.mjs");
+	await build({ entryPoints: [join(dirname(fileURLToPath(import.meta.url)), "..", "src", "mcp.ts")], bundle: true, platform: "node", format: "esm", outfile: out, loader: { ".md": "text", ".pub": "text" }, logLevel: "silent" });
+	const { createMcpServer } = await import(out);
+	const { server, client: bridge } = createMcpServer({ session: "tips", profile: "small", allowedTools: new Set(["tabs_context", "more_tools"]) });
+	bridge.call = async () => ({ tabs: [{ tabId: 41, title: "Receipt", url: "https://example.com/", current: false }] });
+	const [a, b] = InMemoryTransport.createLinkedPair();
+	await server.connect(a);
+	const client = new Client({ name: "scoped-tabs-test", version: "0" });
+	try {
+		await client.connect(b);
+		for (const request of [{ name: "tabs_context", arguments: {} }, { name: "more_tools", arguments: { name: "close group" } }]) {
+			const result = await client.callTool(request);
+			assert.doesNotMatch(result.content[0].text, /tabs_select|run_js|session_end|navigate|tabs_create/);
+		}
+	} finally {
+		await client.close();
+		bridge.close();
 	}
 });
