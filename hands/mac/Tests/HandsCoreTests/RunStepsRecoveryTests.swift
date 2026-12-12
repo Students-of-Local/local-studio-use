@@ -30,23 +30,29 @@ final class RunStepsRecoveryTests: XCTestCase {
     }
 
     func testRefusalKeepsExplicitNoNextCall() {
-        let denied = HandsError(.needsLend, "App not lent", suggestion: "Ask the user", nextCall: .null)
-        let (line, stop) = RunSteps.refused(denied, group: 0..<1, steps: [click])
+        let denied = HandsError(.timeout, "App busy", suggestion: "Wait", retry: .never, nextCall: .null)
+        let (line, stop) = RunSteps.refused(denied, group: 0..<1, steps: [click], window: 42)
         XCTAssertEqual(stop, .failed)
         XCTAssertEqual(line?["error"]?["retry"], "never")
         XCTAssertEqual(line?["error"]?["next_call"], .null)
+    }
+
+    func testTransactionFailedBeforeAnyStepBegan() {
+        let timeout = HandsError(.timeout, "Deadline expired", suggestion: "Check the window")
+        let (lines, stop) = RunSteps.lines(failed: timeout, progress: .init(), group: 0..<1, steps: [click], window: 42)
+        XCTAssertEqual(stop, .failed)
+        XCTAssertNil(lines.first?["may_land"])
+        XCTAssertEqual(lines.first?["error"]?["next_call"], HandsError.call("snapshot", ["window": 42, "since": "latest"]))
     }
 
     func testTimeoutDuringActionNeverSuggestsRepeatingIt() {
         let progress = RunSteps.Progress()
         progress.begin(0)
         let timeout = HandsError(.timeout, "Deadline expired", suggestion: "Check the window")
-        let (lines, stop) = RunSteps.lines(failed: timeout, progress: progress, group: 0..<1, steps: [click])
+        let (lines, stop) = RunSteps.lines(failed: timeout, progress: progress, group: 0..<1, steps: [click], window: 42)
         XCTAssertEqual(stop, .landing)
         XCTAssertEqual(lines.first?["may_land"], true)
         XCTAssertEqual(lines.first?["error"]?["retry"], "never")
-        XCTAssertEqual(lines.first?["error"]?["next_call"], HandsError.call("windows", [:]))
-        let (known, _) = RunSteps.lines(failed: timeout, progress: progress, group: 0..<1, steps: [click], window: 42)
-        XCTAssertEqual(known.first?["error"]?["next_call"], HandsError.call("snapshot", ["window": 42, "since": "latest"]))
+        XCTAssertEqual(lines.first?["error"]?["next_call"], HandsError.call("snapshot", ["window": 42, "since": "latest"]))
     }
 }

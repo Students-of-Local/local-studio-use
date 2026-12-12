@@ -78,7 +78,7 @@ public enum RunSteps {
 
     /// A group refused before it started (its window couldn't be targeted, or the app stayed in use): gone only when the
     /// window or ref is, else that refusal is the group's first step's line, with its code and next call (251 r1 second-S2).
-    public static func refused(_ e: HandsError, group: Range<Int>, steps: [HandsRequest], window: Int? = nil) -> (line: JSONValue?, stop: Stop) {
+    public static func refused(_ e: HandsError, group: Range<Int>, steps: [HandsRequest], window: Int) -> (line: JSONValue?, stop: Stop) {
         if [.windowNotFound, .staleRef].contains(e.code) { return (nil, .gone) }
         return (line(group.lowerBound + 1, steps[group.lowerBound], .failure(e), full: true, window: window), .failed)
     }
@@ -106,7 +106,7 @@ public enum RunSteps {
 
     /// The lines of a group whose transaction failed with `e`: the steps that finished, and the one still running then,
     /// which may still land. Only when no step began does the group's first step carry `e`: then nothing ran.
-    public static func lines(failed e: HandsError, progress: Progress, group: Range<Int>, steps: [HandsRequest], window: Int? = nil) -> (lines: [JSONValue], stop: Stop) {
+    public static func lines(failed e: HandsError, progress: Progress, group: Range<Int>, steps: [HandsRequest], window: Int) -> (lines: [JSONValue], stop: Stop) {
         let (done, running) = progress.state
         if let i = running {
             let why = HandsError(e.code, "step \(i + 1) was still running when the run ran out of time, so it may still land",
