@@ -155,10 +155,9 @@ final class HandsEngine {
         }
         if done.wait(timeout: .now() + budget) == .timedOut {
             box.cancel()
-            return .failed(HandsError(.timeout, "the app didn't answer within \(Int(budget)) s",
-                                      suggestion: mutating ? "It may still land: read the element back with `computer_get` before trying again."
-                                                           : "The app is busy or showing a dialog. Try again in a moment.",
-                                      retry: mutating ? .never : .safe))
+            let message = "The app didn't answer within \(Int(budget)) seconds."
+            if mutating { return .failed(.uncertainAction(message, window: Int(w.id))) }
+            return .failed(HandsError(.timeout, message, suggestion: "The app is busy or showing a dialog. Try again in a moment.", retry: .safe))
         }
         return box.get() ?? .failed(HandsError(.engineError, "the engine gave no answer", suggestion: "Try again.", retry: .never))
     }
@@ -241,8 +240,7 @@ final class HandsEngine {
         case "INVALID_ARGS": mapped = .badArguments
         default: mapped = .engineError
         }
-        let retry = EngineVerdict.retry(for: mapped, verdict: err["disposition"]?["retry"]?.string)
-        return HandsError(mapped, message, suggestion: suggestion, retry: retry)
+        return EngineVerdict.failure(mapped, message: message, suggestion: suggestion, verdict: err["disposition"]?["retry"]?.string)
     }
 
     /// One window's tree with refs. `windowID` is the engine's id for it ("w-4211"). `evidence` reads use

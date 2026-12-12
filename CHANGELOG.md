@@ -52,6 +52,7 @@
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
 ### Fixed
+- Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
 - Browser tools read all labels on a form field and stop if a reused field changes its name.
 - Browser tools use the full referenced label and retire old refs when a button changes its target.

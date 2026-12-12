@@ -85,6 +85,13 @@ public struct HandsError: Codable, Equatable, Error, Sendable {
         self.code = code; self.message = message; self.suggestion = suggestion; self.retry = retry ?? code.defaultRetry; self.nextCall = nextCall
     }
 
+    /// A timeout after delivery became possible. A later snapshot can show a result,
+    /// but the lack of a visible change cannot prove that it is safe to repeat the action.
+    public static func uncertainAction(_ message: String, window: Int? = nil, code: HandsErrorCode = .timeout) -> HandsError {
+        let target = window.map { "window \($0)" } ?? "the target window"
+        return HandsError(code, message, suggestion: "Do not repeat this action. Take a fresh snapshot of \(target) to check the result.", retry: .never)
+    }
+
     /// No reply to a hands request. Connected: the app took it, then timed out or quit before answering (a crash leaves
     /// no listener, so a look at the socket afterwards can't tell), and an action may have landed. Not connected: nothing
     /// listened, so nothing was sent and a retry is safe.
@@ -93,10 +100,9 @@ public struct HandsError: Codable, Equatable, Error, Sendable {
             return HandsError(.notRunning, "Local Studio isn't running, or hasn't finished starting (it needs Accessibility)",
                               suggestion: "Run `local-studio-browser doctor`.", retry: .safe)
         }
-        let acts = HandsTools.tool(verb: verb)?.acts ?? false
-        return HandsError(.timeout, "Local Studio took the request but didn't answer: it may have quit, or still be busy", suggestion: acts
-            ? "The action may have landed: read the element back with `computer_get` before trying again."
-            : "Try again in a moment.", retry: acts ? .never : .safe)
+        let message = "Local Studio took the request but didn't answer."
+        if HandsTools.tool(verb: verb)?.acts == true { return .uncertainAction(message) }
+        return HandsError(.timeout, message, suggestion: "Try again in a moment.", retry: .safe)
     }
 
     /// `{"tool": "snapshot", "arguments": {...}}`: tool is the MCP name without the `computer_` prefix a connector adds.
@@ -147,6 +153,12 @@ public enum EngineVerdict {
         // A timeout or an unresponsive app without the engine's word that nothing was delivered may have landed.
         if code == .timeout, verdict != "safe" { retry = .never }
         return retry
+    }
+
+    public static func failure(_ code: HandsErrorCode, message: String, suggestion: String, verdict: String?) -> HandsError {
+        let policy = retry(for: code, verdict: verdict)
+        if code == .timeout && policy == .never { return .uncertainAction(message) }
+        return HandsError(code, message, suggestion: suggestion, retry: policy)
     }
 
     /// The suggestion an agent sees for an engine error. The engine's `window_not_found` says "Run 'list-windows' to see

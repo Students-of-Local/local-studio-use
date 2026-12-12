@@ -76,10 +76,9 @@ public enum RunSteps {
         return s
     }
 
-    /// A group refused before it started (its window couldn't be targeted, or the app stayed in use): gone only when the
-    /// window or ref is, else that refusal is the group's first step's line, with its code and next call (251 r1 second-S2).
+    /// A stale control still has a window to inspect. Keep its error on the first step of the refused group.
     public static func refused(_ e: HandsError, group: Range<Int>, steps: [HandsRequest], window: Int) -> (line: JSONValue?, stop: Stop) {
-        if [.windowNotFound, .staleRef].contains(e.code) { return (nil, .gone) }
+        if e.code == .windowNotFound { return (nil, .gone) }
         return (line(group.lowerBound + 1, steps[group.lowerBound], .failure(e), full: true, window: window), .failed)
     }
 
@@ -109,8 +108,8 @@ public enum RunSteps {
     public static func lines(failed e: HandsError, progress: Progress, group: Range<Int>, steps: [HandsRequest], window: Int) -> (lines: [JSONValue], stop: Stop) {
         let (done, running) = progress.state
         if let i = running {
-            let why = HandsError(e.code, "step \(i + 1) was still running when the run ran out of time, so it may still land",
-                                 suggestion: "Read the window (the read below) before you send it again", retry: .never)
+            let why = HandsError.uncertainAction("Step \(i + 1) was still running at the deadline and may still take effect.",
+                                                 window: window, code: e.code)
             var o = line(i + 1, steps[i], .failure(why), full: true, window: window).object ?? [:]
             o["may_land"] = .bool(true)
             return (done + [.object(o)], .landing)
@@ -151,23 +150,39 @@ public enum RunSteps {
         var o: [String: JSONValue] = ["steps": .array(lines), "done": .int(done), "of": .int(total), "complete": .bool(stop == nil && done == total)]
         if let stop {
             o["stopped"] = .string(stop.rawValue)
-            o["note"] = .string(note(stop, at: lines.count, total: total))
+            let hasRead = read != nil && read != .null && readError == nil
+            o["note"] = .string(note(stop, lines: lines, total: total, hasRead: hasRead))
         }
         if let read { o["read"] = read }
         if let readError { o["read_error"] = .string(readError.message) }
         return .object(o)
     }
 
-    static func note(_ stop: Stop, at n: Int, total: Int) -> String {
-        let rest = total - n
-        let left = rest > 0 ? "; the \(rest) after it did not run" : ""
+    static func note(_ stop: Stop, lines: [JSONValue], total: Int, hasRead: Bool) -> String {
+        let n = lines.count
+        let remaining: String
+        switch total - n {
+        case 0: remaining = ""
+        case 1: remaining = " Step \(total) did not run."
+        default: remaining = " Steps \(n + 1) through \(total) did not run."
+        }
+        let inspect = hasRead ? "Check the closing snapshot." : "Take a fresh snapshot of the window."
         switch stop {
-        case .failed: return "step \(n) failed\(left). Its error says what to do."
-        case .unverified: return "step \(n) ran but nothing read back shows it landed\(left). Check the read below before going on."
-        case .opened: return "step \(n) raised a dialog or sheet\(left). Answer it (the read below shows it), then continue."
-        case .time: return "the run reached \(Int(deadline)) s, so the last \(rest) did not start. Read, then send them again."
-        case .gone: return "the window of step \(n + 1) went away, so the last \(rest) did not run."
-        case .landing: return "step \(n) was still running when the run ran out of time and may still land\(left). Read the window before sending it again."
+        case .failed:
+            return "Step \(n) failed.\(remaining) Its error says what to do."
+        case .unverified:
+            return "Step \(n) ran, but its result is unconfirmed.\(remaining) Do not repeat this action. \(inspect)"
+        case .opened:
+            let dialog = hasRead ? "Check the closing snapshot." : "Take a fresh snapshot of the dialog or sheet."
+            return "Step \(n) opened a dialog or sheet.\(remaining) \(dialog) Resolve it before continuing."
+        case .time:
+            return "The run stopped after \(Int(deadline)) seconds.\(remaining) \(inspect)"
+        case .gone:
+            return "The window for step \(n + 1) closed.\(remaining)"
+        case .landing:
+            let guidance = lines.last?["error"]?["suggestion"]?.string ?? "Do not repeat this action. \(inspect)"
+            let status = hasRead ? " The closing snapshot may not show a late result." : ""
+            return "Step \(n) may still take effect.\(remaining)\(status) \(guidance)"
         }
     }
 
