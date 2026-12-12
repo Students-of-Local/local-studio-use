@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-12
+
 ### Added
 - Browser agents can search with Local Studio Search on this computer.
 - Linux `shot` captures per-window Wayland buffers (Hyprland exact-handle export; `ext-image-copy-capture` in Full Access).

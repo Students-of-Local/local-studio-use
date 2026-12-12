@@ -18,7 +18,11 @@ your local models, and the extension holds no API key.
 
 ## Install
 
-This repository has no releases yet, so build from source. You need Node 22, git and a Chromium 141+ browser.
+For a packaged build, see [releases](https://github.com/Students-of-Local/local-studio-use/releases)
+and the [release installation guide](docs/updates.md). The release workflow packages Browser and Computer
+together for Apple silicon Macs and for Linux on x64 and arm64.
+
+To build from source, use Node 22, git and a Chromium 141+ browser.
 
 ```bash
 git clone https://github.com/Students-of-Local/local-studio-use && cd local-studio-use
