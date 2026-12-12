@@ -512,6 +512,18 @@ local-studio-link {
 	bottom: calc(100% + 4px);
 }
 
+/* A host app's name over its own menu items (src/host-panel). */
+/* A host's section (src/host-panel) shows in place of the chat, which stays mounted after it, as under Runs. */
+[data-host-section] ~ pi-chat-panel {
+	display: none;
+}
+
+.tk-menu-heading {
+	padding: 0 0.5rem;
+	font-size: 0.75rem;
+	color: var(--muted-foreground);
+}
+
 .tk-menu-item {
 	display: flex;
 	align-items: center;
