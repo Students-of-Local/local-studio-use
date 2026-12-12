@@ -693,3 +693,134 @@ test("the agent's own grouped tab stays grouped when the user references it", as
 	assert.equal(fake.groupOf(opened.id), g, "the agent's tab left its group");
 	assert.equal(s.isLoose(opened.id), false);
 });
+
+test("group cleanup leaves a tab taken back while the worker slept", async () => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const s = await BrowserSession.open("bridge-receipts", "Receipts", 1);
+	const mine = (await s.createTab("https://example.com/mine")).id;
+	const taken = (await s.createTab("https://example.com/taken")).id;
+	const loose = fake.addTab({ url: "https://example.com/user" });
+	await s.adopt(loose, false, { group: false });
+	fake.userSetGroup(taken, -1);
+	assert.deepEqual(await s.end({ close: true }), { closed: true, tabs: [mine], kept: [taken, loose] });
+	assert.equal(fake.hasTab(loose), true);
+	assert.equal(fake.hasTab(mine), false);
+	assert.equal(fake.hasTab(taken), true);
+	assert.equal(fake.groupOf(taken), -1);
+});
+
+test("a handoff during the final close lookup keeps the tab", async (t) => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const session = await BrowserSession.open("bridge-race", "Receipts", 1);
+	const { id } = await session.createTab("https://example.com/receipt");
+	const get = chrome.tabs.get;
+	const remove = t.mock.method(chrome.tabs, "remove");
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		await session.release(tabId);
+		return earlier;
+	}, { times: 1 });
+	await assert.rejects(session.closeTab(id), /not owned/);
+	assert.equal(remove.mock.callCount(), 0);
+	assert.equal(fake.hasTab(id), true);
+});
+
+test("ending a group forgets closed tabs when another client opens one", async (t) => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const s = await BrowserSession.open("bridge-add", "Receipts", 1);
+	const { id } = await s.createTab("https://example.com/receipt");
+	const get = chrome.tabs.get;
+	let next;
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		next = (await s.createTab("https://example.com/next")).id;
+		return earlier;
+	}, { times: 1 });
+	assert.deepEqual(await s.end({ close: true }), { closed: true, tabs: [id] });
+	assert.ok(fake.hasTab(next));
+	assert.deepEqual(fake.table()[s.id]?.tabIds, [next]);
+});
+
+test("a late second end cannot forget a replacement group", async (t) => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const id = "bridge-repeat";
+	const session = await BrowserSession.open(id, "Receipts", 1);
+	await session.createTab("https://example.com/receipt");
+	const get = chrome.tabs.get;
+	let replacement;
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		await session.end({ close: true });
+		const fresh = await BrowserSession.open(id, "Next", 1);
+		replacement = (await fresh.createTab("https://example.com/next")).id;
+		return earlier;
+	}, { times: 1 });
+	await session.end({ close: true });
+	assert.ok(replacement);
+	assert.equal(fake.hasTab(replacement), true);
+	assert.deepEqual(fake.table()[id]?.tabIds, [replacement]);
+});
+
+test("a user move between the first lookup and the close lock wins", async (t) => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const s = await BrowserSession.open("bridge-move", "Receipts", 1);
+	const { id } = await s.createTab("https://example.com/receipt");
+	const get = chrome.tabs.get;
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		fake.userSetGroup(id, -1);
+		return earlier;
+	}, { times: 1 });
+	await assert.rejects(s.closeTab(id), /not owned/);
+	assert.equal(fake.hasTab(id), true);
+	assert.deepEqual(s.tabIds, []);
+});
+
+test("a slow end in another context keeps a replacement group", async (t) => {
+	const fake = installFakeChrome();
+	const worker = await load("worker");
+	const panel = await load("panel");
+	const id = "bridge-reopen";
+	const first = await worker.BrowserSession.open(id, "Receipts", 1);
+	await first.createTab("https://example.com/receipt");
+	const other = await panel.BrowserSession.open(id, "Receipts", 1);
+	const get = chrome.tabs.get;
+	let next;
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		await other.end({ close: true });
+		const fresh = await panel.BrowserSession.open(id, "Next", 1);
+		next = (await fresh.createTab("https://example.com/next")).id;
+		return earlier;
+	}, { times: 1 });
+	await first.end({ close: true });
+	assert.ok(next);
+	assert.deepEqual(fake.table()[id]?.tabIds, [next]);
+	assert.equal(fake.hasTab(next), true);
+});
+
+test("two waiting closes submit one removal", { timeout: 5000 }, async (t) => {
+	const fake = installFakeChrome();
+	const { BrowserSession } = await load("worker");
+	const s = await BrowserSession.open("bridge-together", "Receipts", 1);
+	const { id } = await s.createTab("https://example.com/receipt");
+	const remove = t.mock.method(chrome.tabs, "remove");
+	const get = chrome.tabs.get;
+	let release;
+	const both = new Promise((resolve) => { release = resolve; });
+	let count = 0;
+	t.mock.method(chrome.tabs, "get", async (tabId) => {
+		const earlier = await get(tabId);
+		if (++count === 2) release();
+		await both;
+		return earlier;
+	}, { times: 2 });
+	await Promise.all([s.closeTab(id), s.closeTab(id)]);
+	assert.equal(remove.mock.callCount(), 1);
+	assert.equal(fake.hasTab(id), false);
+});

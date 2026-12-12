@@ -94,6 +94,8 @@ export interface SessionMeta {
 /** The most tabs one agent session may hold; tabs_create past it fails with what to do. */
 export const MAX_SESSION_TABS = 15;
 
+export class TabStateError extends Error {}
+
 export class TabLimitError extends Error {
 	constructor() {
 		super(
@@ -228,7 +230,7 @@ async function mutateTable<T>(fn: (tx: TableTx) => T | Promise<T>): Promise<T> {
 }
 
 /** Read the table under the lock (no write): a decision that must not race a writer. */
-function readTableLocked<T>(fn: (table: SessionTable) => T): Promise<T> {
+function readTableLocked<T>(fn: (table: SessionTable) => T | Promise<T>): Promise<T> {
 	return withTableLock(async () => fn(await readTable()));
 }
 
@@ -570,10 +572,13 @@ function pickColor(table: SessionTable): `${chrome.tabGroups.Color}` {
 	return GROUP_COLORS.find((c) => !used.has(c)) ?? GROUP_COLORS[Object.keys(table).length % GROUP_COLORS.length];
 }
 
-async function tabExists(tabId: number): Promise<chrome.tabs.Tab | undefined> {
+async function tabExists(tabId: number, confirmMissing = false): Promise<chrome.tabs.Tab | undefined> {
 	try {
 		return await chrome.tabs.get(tabId);
-	} catch {
+	} catch (err) {
+		// A failed lookup cannot prove a tab is gone. Only forget it on Chrome's missing-tab error.
+		if (confirmMissing && !(err instanceof Error && /^No tab with id\b/.test(err.message)))
+			throw new TabStateError(`Could not check tab ${tabId}. Call tabs_context again before changing any tabs.`);
 		return undefined;
 	}
 }
@@ -850,7 +855,7 @@ export class BrowserSession {
 		await this.refresh();
 		const seen = this.state;
 		const dead = new Set<number>();
-		for (const id of seen.tabIds) if (!(await tabExists(id))) dead.add(id);
+		for (const id of seen.tabIds) if (!(await tabExists(id, true))) dead.add(id);
 		const homeDead = seen.homeTabId !== undefined && !(await tabExists(seen.homeTabId));
 		// A group belongs to exactly one session. (Re-finding a group by title used to hand a
 		// fresh session another agent's group whenever their labels matched.)
@@ -1218,41 +1223,115 @@ export class BrowserSession {
 		await chrome.tabs.ungroup(tabId).catch(() => undefined);
 	}
 
-	async closeTab(tabId: number): Promise<void> {
+	/** A rejected removal is not a handoff. Keep the tab in the session until the browser confirms it closed. */
+	private async removeTab(tabId: number, ending = false): Promise<boolean> {
 		await this.refresh();
-		if (!this.state.tabIds.includes(tabId)) throw new Error(`Tab ${tabId} is not owned by this session`);
-		const done = touch(tabId);
-		await this.release(tabId);
-		try {
-			await chrome.tabs.remove(tabId);
-		} catch {
-			/* already closed */
+		if (this.ended || !this.state.tabIds.includes(tabId) || (ending && this.isLoose(tabId))) return false;
+		if (isAgentSession(this.id) && this.state.grouped?.includes(tabId)) {
+			// The worker may have slept through the user taking this tab out of the group.
+			const tab = await tabExists(tabId, true);
+			if (!tab) return true;
+			if (tab.groupId !== this.state.groupId) {
+				await this.userTook(tabId, tab);
+				return false;
+			}
 		}
-		done();
+		// A release or another end can finish during tabs.get. Serialize the final decision with handoff.
+		let moved: chrome.tabs.Tab | undefined;
+		const removed = await readTableLocked(async (table) => {
+			const owner = table[this.id];
+			if (this.ended || !owner?.tabIds.includes(tabId) || (ending && owner.loose?.includes(tabId))) return false;
+			// The tab can move or finish closing while we wait for another writer.
+			const latest = await tabExists(tabId, true);
+			if (!latest) return true;
+			if (isAgentSession(owner.id) && owner.grouped?.includes(tabId) && latest.groupId !== owner.groupId) {
+				moved = latest;
+				return false;
+			}
+			const done = touch(tabId);
+			try {
+				await chrome.tabs.remove(tabId);
+			} catch {
+				agentTouching.delete(tabId);
+				throw new TabStateError(
+					`Could not confirm that tab ${tabId} closed. Check tabs_context for the remaining tabs before trying again.`,
+				);
+			}
+			done();
+			return true;
+		});
+		if (moved) await this.userTook(tabId, moved);
+		return removed;
+	}
+
+	async closeTab(tabId: number): Promise<void> {
+		if (!(await this.removeTab(tabId)))
+			throw new Error(`Tab ${tabId} is not owned by this session. Check tabs_context.`);
+		await this.release(tabId);
 	}
 
 	/**
 	 * End the session: close its tabs (`close`; never the user's own, loose ones) or hand them to the user, and
-	 * forget it. A client still holding it opens a fresh one on its next call; `notice` tells that agent why.
+	 * forget it. For a close, `tabs` lists only confirmed closures. `kept` lists tabs we left alone.
+	 * A client still holding it opens a fresh one on its next call; `notice` tells that agent why.
 	 */
-	async end(options: { close?: boolean; notice?: string } = {}): Promise<{ tabs: number[]; closed: boolean }> {
+	async end(
+		options: { close?: boolean; notice?: string } = {},
+	): Promise<{ tabs: number[]; closed: boolean; kept?: number[] }> {
 		await this.refresh();
-		const tabs = [...this.state.tabIds];
-		for (const id of tabs) {
-			const done = touch(id);
-			await detachTab(id, true);
-			const loose = this.isLoose(id);
-			if (options.close && !loose) await chrome.tabs.remove(id).catch(() => undefined);
-			else await this.ungroup(id, loose);
-			done();
+		const tabs: number[] = [];
+		const removed = new Set<number>();
+		const original = this.tabIds;
+		const started = this.state.createdAt;
+		try {
+			for (const id of original) {
+				await detachTab(id, true);
+				const loose = this.isLoose(id);
+				if (options.close && !loose) {
+					if (!(await this.removeTab(id, true))) continue;
+					removed.add(id);
+				} else {
+					const done = touch(id);
+					try {
+						await this.ungroup(id, loose);
+					} finally {
+						done();
+					}
+					if (options.close) continue;
+				}
+				tabs.push(id);
+			}
+		} catch (err) {
+			// Forget only confirmed removals. A later retry must not submit those ids again.
+			if (removed.size)
+				await this.update((s) => {
+					s.tabIds = s.tabIds.filter((id) => !removed.has(id));
+					s.grouped = s.grouped?.filter((id) => !removed.has(id));
+					if (s.currentTabId !== undefined && removed.has(s.currentTabId)) s.currentTabId = undefined;
+				});
+			throw err;
 		}
 		await mutateTable(({ table }) => {
-			delete table[this.state.id];
+			// A second end may resume after a new session has already reused this id.
+			if (this.ended) return;
+			const stored = table[this.id];
+			if (stored && stored.createdAt === started) {
+				// A concurrent open belongs to the next task. Forget only the original group.
+				const keep = (id: number) => !original.includes(id);
+				stored.tabIds = stored.tabIds.filter(keep);
+				if (!stored.tabIds.length) delete table[this.id];
+				else {
+					stored.grouped = stored.grouped?.filter(keep);
+					stored.loose = stored.loose?.filter(keep);
+					fixCurrent(stored);
+				}
+			}
 			this.ended = true;
 		});
 		this.forget();
 		if (options.notice) await addNotice(this.state.id, options.notice);
-		return { tabs, closed: Boolean(options.close) };
+		const kept = options.close ? original.filter((id) => !removed.has(id)) : [];
+		return { tabs, closed: Boolean(options.close), ...(kept.length ? { kept } : {}) };
 	}
 
 	/** The stored session with this id, without creating one; undefined when there is none. */

@@ -422,6 +422,12 @@ async function resolveTab(ctx: HandlerContext, params: Params, attach: boolean):
 	}
 	const tab = attach ? await ctx.session.attachedCurrentTab() : await ctx.session.requireCurrentTab();
 	if (tab.id === undefined) throw new BridgeError(ERR.NO_TAB, "You have no tab yet: navigate opens one.");
+	// A second client can change the shared session's selection while this call resolves it.
+	if (tabId !== undefined && tab.id !== tabId)
+		throw new BridgeError(
+			ERR.NOT_ACTIONABLE,
+			`The selected tab changed while resolving tab ${tabId}. Nothing was sent. Check tabs_context and choose the intended tab again.`,
+		);
 	ctx.claimTab?.(tab.id);
 	// Backstop for a landing the commit watcher has not caught: no tool reads or acts on the approval page.
 	await refuseGuardedLanding(ctx, tab.id, { url: tab.url ?? "" });
