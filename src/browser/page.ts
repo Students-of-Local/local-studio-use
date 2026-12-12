@@ -353,17 +353,48 @@ function refPrint(el: Element, part?: "aria"): string {
 	const a = (n: string) => el.getAttribute(n) ?? "";
 	// Snapshots and later actions inject this function separately. Read the same name in both,
 	// even when only the text of a label outside a reused button has changed.
-	const ids = a("aria-labelledby").trim();
+	const ids = a("aria-labelledby");
 	const aria = a("aria-label").trim();
 	let label = "";
 	if (ids) {
 		const root = el.getRootNode() as Document | ShadowRoot;
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		label = Array.from(new Set(ids.split(/\s+/)))
+		const hidden = (node: Element) => {
+			if (node.getAttribute?.("aria-hidden")?.toLowerCase() === "true" || node.hasAttribute?.("hidden")) return true;
+			const style = node.ownerDocument?.defaultView?.getComputedStyle(node);
+			return style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse";
+		};
+		const alternative = (target: Element) => {
+			// An explicitly referenced hidden label still names a control. Within a visible
+			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
+			const includeHidden = hidden(target);
+			const parts: string[] = [];
+			const pending: Node[] = [target];
+			while (pending.length) {
+				const node = pending.pop();
+				if (!node) break;
+				if (node.nodeType === 3) {
+					parts.push(node.textContent ?? "");
+					continue;
+				}
+				if (node !== target && node.nodeType !== 1) continue;
+				const child = node as Element;
+				if (child !== target && !includeHidden && hidden(child)) continue;
+				if (child.localName === "script" || child.localName === "style") continue;
+				const named = child.getAttribute?.("aria-label")?.trim();
+				if (named) parts.push(named);
+				else if (child.localName === "img") parts.push(child.getAttribute("alt") ?? "");
+				else if (!child.childNodes?.length) parts.push(child.textContent ?? "");
+				else for (let i = child.childNodes.length - 1; i >= 0; i--) pending.push(child.childNodes[i]);
+			}
+			return parts.join(" ");
+		};
+		// HTML ID references use ASCII whitespace. A nonbreaking space is part of the ID.
+		label = Array.from(new Set(ids.match(/[^\t\n\f\r ]+/g)))
 			.map((id) => {
 				const target = root.getElementById?.(id);
-				return target?.getAttribute?.("aria-label")?.trim() || target?.textContent || "";
+				return target ? alternative(target) : "";
 			})
 			.join(" ")
 			.replace(/\s+/g, " ")
@@ -398,7 +429,7 @@ function refPrint(el: Element, part?: "aria"): string {
 	// row, and only the row's text or key tells them apart. A grid cell is not the row; with no
 	// row element, the nearest ancestor that carries a row key stands in.
 	const KEYS = ["data-key", "data-id", "data-index", "aria-rowindex", "aria-posinset"];
-	const key = (n: Element | null | undefined) => (n ? KEYS.map((k) => n.getAttribute(k) ?? "").join(",") : "");
+	const key = (n: Element | null | undefined) => (n ? KEYS.map((k) => n.getAttribute(k) ?? "") : "");
 	const row =
 		el.parentElement?.closest("tr,li,[role=row],[role=listitem],[role=option],[role=article]") ??
 		el.parentElement?.closest(KEYS.map((k) => `[${k}]`).join(","));
@@ -424,7 +455,7 @@ function refPrint(el: Element, part?: "aria"): string {
 		}
 		rowHash = h.toString(36);
 	}
-	return [
+	return JSON.stringify([
 		tag,
 		role,
 		aria,
@@ -438,7 +469,7 @@ function refPrint(el: Element, part?: "aria"): string {
 		key(el),
 		key(row),
 		rowHash,
-	].join("|");
+	]);
 }
 
 /**

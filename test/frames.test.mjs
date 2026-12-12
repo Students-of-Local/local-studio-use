@@ -1566,9 +1566,8 @@ test("snapshot uses the referenced label in the control's own tree and falls bac
 });
 
 test("a reused button whose external label changes needs a new ref before acting", async (t) => {
-	const { page, labels, read } = labelledPage(t);
+	const { labels, read, resolve } = labelledPage(t);
 	const old = await read();
-	const resolve = (ref) => vm.runInContext(`(() => { ${elementCode({ ref })} return el; })()`, page);
 	assert.equal(resolve(old.ref).tagName, "BUTTON");
 	labels.set("project", { textContent: "Project B" });
 	assert.throws(() => resolve(old.ref), /now shows something else.*read_page/);
@@ -1593,7 +1592,8 @@ function labelledPage(t) {
 		if (!result.ok) throw new Error(result.error);
 		return result.value;
 	} });
-	return { page, button, labels, read: async () => (await snapshot(83, { filter: "interactive" })).nodes[0] };
+	const resolve = (ref) => vm.runInContext(`(() => { ${elementCode({ ref })} return el; })()`, page);
+	return { page, button, labels, resolve, read: async () => (await snapshot(83, { filter: "interactive" })).nodes[0] };
 }
 
 test("the display limit cannot make two long project labels share a ref", async (t) => {
@@ -1612,4 +1612,68 @@ test("the display limit cannot make two long project labels share a ref", async 
 	page.document.querySelectorAll = () => [replacement];
 	labels.set("project", { textContent: prefix + "C" });
 	assert.throws(() => vm.runInContext(`(() => { ${elementCode({ ref: fresh.ref })} })()`, page), /read_page/);
+});
+
+test("referenced image alt changes retire the ref before the next snapshot", async (t) => {
+	const { labels, read, resolve } = labelledPage(t);
+	const image = { nodeType: 1, localName: "img", alt: "Project A", textContent: "", getAttribute(name) { return this[name] ?? null; } };
+	labels.set("project", image);
+	const old = await read();
+	image.alt = "Project B";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More Project A");
+	assert.equal((await read()).name, "More Project B");
+});
+
+test("referenced descendants can switch accessible names without changing textContent", async (t) => {
+	const { labels, read, resolve } = labelledPage(t);
+	const span = (text, hidden) => ({ nodeType: 1, localName: "span", textContent: text, "aria-hidden": hidden, getAttribute(name) { return this[name] ?? null; } });
+	const a = span("Project A", "false");
+	const b = span("Project B", "true");
+	labels.set("project", { childNodes: [a, b], textContent: "Project AProject B" });
+	const old = await read();
+	a["aria-hidden"] = "true";
+	b["aria-hidden"] = "false";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More Project A");
+	assert.equal((await read()).name, "More Project B");
+});
+
+test("literal pipes cannot move between a label and title without retiring the ref", async (t) => {
+	const { labels, button, read, resolve } = labelledPage(t);
+	button.title = "Gamma";
+	labels.set("project", { textContent: "Alpha|Beta" });
+	const old = await read();
+	button.title = "Beta|Gamma";
+	labels.set("project", { textContent: "Alpha" });
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "More Alpha");
+});
+
+test("only ASCII whitespace separates referenced IDs", async (t) => {
+	const { labels, button, read, resolve } = labelledPage(t);
+	const id = "\u00a0project\u00a0A\u00a0";
+	button["aria-labelledby"] = `action\t\n\r\f ${id}`;
+	labels.set(id, { textContent: "First" });
+	const old = await read();
+	labels.set(id, { textContent: "Second" });
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More First");
+	assert.equal((await read()).name, "More Second");
+});
+
+test("a detached ref recovers only an exact name at the display limit", async (t) => {
+	const { labels, page, button, read, resolve } = labelledPage(t);
+	const name = "A".repeat(120);
+	button["aria-labelledby"] = "project";
+	labels.set("project", { textContent: name });
+	const old = await read();
+	assert.equal(old.name, name);
+	button.isConnected = false;
+	const replacement = { ...button, isConnected: true };
+	page.document.querySelectorAll = () => [replacement];
+	labels.set("project", { textContent: name + "B" });
+	assert.throws(() => resolve(old.ref), /read_page/);
+	labels.set("project", { textContent: name });
+	assert.equal(resolve(old.ref), replacement);
 });
