@@ -283,8 +283,11 @@ export class BridgeClient {
 
 	private async dial(target: string, timeoutMs: number): Promise<Dialed> {
 		if (process.platform !== "win32") assertSecurePath(target, "socket");
+		return this.handshake(connect(target), target, timeoutMs);
+	}
+
+	private handshake(socket: Socket, target: string, timeoutMs: number): Promise<Dialed> {
 		return new Promise<Dialed>((resolve, reject) => {
-			const socket = connect(target);
 			const parser = new FrameParser(MAX_FRAME_FROM_EXTENSION);
 			let welcomed = false;
 			const timer = setTimeout(() => {
@@ -331,7 +334,8 @@ export class BridgeClient {
 					name: this.options.name,
 					session: this.options.session,
 					...(this.options.auto ? { auto: true } : {}),
-					...(this.options.named ? { named: true } : {}),
+					// False identifies a temporary process. Omission means the intent is unknown.
+					named: this.options.named,
 					...(this.options.project ? { project: this.options.project } : {}),
 					version: VERSION,
 					...(this.options.tier ? { tier: this.options.tier } : {}),

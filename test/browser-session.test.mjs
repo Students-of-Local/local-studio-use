@@ -142,6 +142,8 @@ test("prune running while the panel opens a tab does not drop that tab", async (
 
 test("prune still drops closed tabs and forgets abandoned bridge sessions", async () => {
 	const fake = installFakeChrome();
+	const create = chrome.tabs.create;
+	chrome.tabs.create = async (options) => chrome.tabs.update((await create(options)).id, { lastAccessed: Date.now() });
 	const { BrowserSession, pruneSessions } = await load("worker");
 	const a = await BrowserSession.open("bridge-claude-a", "claude", 1);
 	const tab = await a.createTab("https://a.example/");

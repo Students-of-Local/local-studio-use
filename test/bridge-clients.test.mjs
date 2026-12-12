@@ -4,10 +4,10 @@
 // client is using.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { pruneSessions as coldPrune } from "../src/browser/session.ts?ctx=cold";
 import { installFakeChrome } from "./fake-chrome.mjs";
 
-async function startBridge() {
-	const fake = installFakeChrome();
+async function startBridge(fake = installFakeChrome()) {
 	const native = await import(`../src/bridge/native.ts?ctx=${Math.random()}`);
 	// startBridge schedules a prune 20 s out; don't let that timer hold the test process open.
 	const realSetTimeout = globalThis.setTimeout;
@@ -21,7 +21,7 @@ async function startBridge() {
 	} finally {
 		globalThis.setTimeout = realSetTimeout;
 	}
-	const port = fake.ports[0];
+	const port = fake.ports.at(-1);
 	let nextId = 1;
 	const request = async (clientId, method, params = {}) => {
 		const id = nextId++;
@@ -41,6 +41,328 @@ async function startBridge() {
 	const disconnect = (clientId) => port.deliver({ type: "client_disconnected", clientId });
 	return { fake, port, request, settle, connect, disconnect, events, native };
 }
+
+async function cleanupFixture(t) {
+	const bridge = await startBridge();
+	let now = Date.now();
+	t.mock.method(Date, "now", () => now);
+	const createTab = chrome.tabs.create;
+	chrome.tabs.create = async (options) => chrome.tabs.update((await createTab(options)).id, { lastAccessed: Date.now() });
+	const alarms = [];
+	chrome.alarms.create = (name, { when }) => alarms.push({ name, when });
+	const elapse = (ms) => { now += ms; };
+	const advance = async (ms, alarm) => {
+		elapse(ms);
+		// Drive the same periodic sweep even if the one-shot alarm never arrived.
+		for (let i = 0; i < (alarm ? 1 : 10); i++)
+			for (const listener of chrome.alarms.onAlarm.listeners) await listener(alarm ?? { name: "local-studio-bridge-keepalive" });
+		await bridge.settle();
+	};
+	const create = async (clientId, props = {}) => {
+		const { result, error } = await bridge.request(clientId, "tabs.create");
+		assert.equal(error, undefined, JSON.stringify(error));
+		await chrome.tabs.update(result.tabId, { url: "https://example.com/report", ...props });
+		return result.tabId;
+	};
+	const leave = (id) => {
+		bridge.disconnect(id);
+		return bridge.settle();
+	};
+	return { ...bridge, advance, elapse, alarms, create, leave };
+}
+
+test("cleanup gives a returning project a full new grace, then closes only its unused background tabs", async (t) => {
+	const { fake, connect, leave, create, advance, alarms } = await cleanupFixture(t);
+	connect("a", "reports", { auto: true });
+	const [disposable, second, moved] = await Promise.all([create("a"), create("a"), create("a")]);
+	const protectedTabs = [{ pinned: true }, { audible: true }, { active: true }, { windowId: 2 }];
+	const keep = await Promise.all(protectedTabs.map((props) => create("a", props)));
+	fake.userSetGroup(moved, -1);
+	const adopted = fake.addTab({ url: "about:blank", groupId: fake.groupOf(disposable) });
+	const { BrowserSession } = await import("../src/browser/session.ts");
+	const session = await BrowserSession.openOwnerOf(disposable);
+	await session.adopt(adopted, false);
+	const released = await create("a");
+	await session.release(released);
+	await session.adopt(released, false);
+	await leave("a");
+	await advance(119_999);
+	assert.ok(fake.hasTab(disposable));
+	connect("b", "reports", { auto: true });
+	await leave("b"); // No tools called before it left again.
+	await advance(1);
+	assert.ok(fake.hasTab(disposable), "the first deadline must not close a reconnected tab");
+	const deadline = alarms.find((alarm) => alarm.when === Date.now() + 119_999);
+	assert.ok(deadline, "scheduled the renewed deadline");
+	await advance(119_999, deadline);
+	assert.equal(fake.hasTab(disposable), false);
+	assert.equal(fake.hasTab(second), false);
+	for (const id of [...keep, moved, adopted, released]) assert.ok(fake.hasTab(id), "protected tab " + id);
+});
+
+test("cleanup preserves legacy, remote, named and renamed sessions including new tabs after a rename", async (t) => {
+	const { fake, connect, leave, create, advance, request } = await cleanupFixture(t);
+	const keep = [];
+	for (const [id, hello] of Object.entries({ old: {}, remote: { named: false, remote: true }, user: { named: true } })) {
+		connect(id, id, hello);
+		keep.push(await create(id));
+		await leave(id);
+	}
+	connect("a", "tmp", { named: false });
+	keep.push(await create("a"));
+	connect("admin");
+	assert.equal((await request("admin", "sessions.rename", { from: "tmp", to: "saved" })).error, undefined);
+	keep.push(await create("a"));
+	await leave("a");
+	await advance(180_000);
+	for (const id of keep) assert.ok(fake.hasTab(id), "protected tab " + id);
+});
+
+test("cleanup honors a shared name before lazy creation in either disconnect order, for that group only", async (t) => {
+	const { fake, connect, leave, create, request, advance } = await cleanupFixture(t);
+	const keep = [];
+	for (const [first, last] of [["named", "temp"], ["temp", "named"]]) {
+		connect("temp", first, { named: false });
+		connect("named", first, { named: true });
+		keep.push(await create("temp"));
+		assert.equal(fake.table()["bridge-claude-" + first].keepOnDisconnect, true, "the first tab is protected");
+		await leave(first);
+		await leave(last);
+	}
+	connect("a", "reuse", { named: false });
+	connect("b", "reuse", { named: true });
+	await leave("b");
+	keep.push(await create("a"));
+	assert.equal(fake.table()["bridge-claude-reuse"].keepOnDisconnect, true, "a name survives until the first call");
+	assert.equal((await request("a", "session.end")).error, undefined);
+	const next = await create("a");
+	await leave("a");
+	await advance(120_000);
+	for (const id of keep) assert.ok(fake.hasTab(id), "kept named group tab " + id);
+	assert.equal(fake.hasTab(next), false, "the next group is temporary again");
+});
+
+test("cleanup rechecks a returning owner during the final tab read and retries a refused close", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "proc", { named: false });
+	const [seen, released, id] = await Promise.all([create("a"), create("a"), create("a")]);
+	const { BrowserSession } = await import("../src/browser/session.ts");
+	const session = await BrowserSession.openOwnerOf(id);
+	connect("shared", "proc", { named: false });
+	await leave("a");
+	await advance(180_000);
+	assert.ok(fake.hasTab(id), "another client is still working");
+	await leave("shared");
+	const get = chrome.tabs.get;
+	chrome.tabs.get = async (tabId) => {
+		const tab = await get(tabId);
+		if (tabId === id) connect("b", "proc", { named: false });
+		if (tabId === seen) for (const fn of chrome.tabs.onActivated.listeners) fn({ tabId, windowId: 1 });
+		if (tabId === released) void session.release(released);
+		return tab;
+	};
+	await advance(120_000);
+	assert.ok(fake.hasTab(id) && fake.hasTab(seen) && fake.hasTab(released));
+	chrome.tabs.get = get;
+	await leave("b");
+	const remove = chrome.tabs.remove;
+	chrome.tabs.remove = async () => { throw new Error("tab strip busy"); };
+	await advance(120_000);
+	assert.ok(fake.table()["bridge-claude-proc"].tabIds.includes(id));
+	chrome.tabs.remove = remove;
+	await advance(1);
+	assert.equal(fake.hasTab(id), false);
+	assert.ok(fake.hasTab(seen) && fake.hasTab(released));
+});
+
+test("cleanup re-arms a cold worker alarm, honors a reconnect and forgets proof on browser restart", async (t) => {
+	const { fake, connect, leave, create, advance, elapse, alarms } = await cleanupFixture(t);
+	for (const key of ["idle", "resumed"]) {
+		connect(key, key, { named: false });
+		await create(key);
+		await leave(key);
+	}
+	const [idle, resumed] = (await chrome.tabs.query({})).map((tab) => tab.id);
+	const due = alarms[0];
+	elapse(120_000);
+	chrome.alarms.onAlarm.listeners.length = 0;
+	const worker = await startBridge(fake);
+	await advance(0, due);
+	const deferred = alarms.find((alarm) => alarm.when === Date.now() + 20_000);
+	assert.ok(deferred && fake.hasTab(idle), "the worker must wait for client announcements and wake again");
+	worker.connect("back", "resumed", { named: false });
+	await advance(20_000, deferred);
+	assert.ok(!fake.hasTab(idle) && fake.hasTab(resumed));
+	worker.disconnect("back");
+	await worker.settle();
+	await chrome.storage.session.remove(Object.keys(fake.session()));
+	await chrome.tabs.update(resumed, { url: "about:blank" });
+	await advance(200_000);
+	assert.ok(fake.hasTab(resumed), "a tab number from local storage is not proof");
+});
+
+test("cleanup keeps tabs with a second owner or an unprovable last visit", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "visits", { named: false });
+	const shared = await create("a");
+	const missingNow = await create("a", { lastAccessed: undefined });
+	const changed = await create("a", { lastAccessed: Date.now() + 10 });
+	const original = chrome.tabs.create;
+	chrome.tabs.create = async (options) => chrome.tabs.update((await original(options)).id, { lastAccessed: undefined });
+	const missingBoth = await create("a");
+	const missingThen = await create("a", { lastAccessed: Date.now() });
+	await leave("a");
+	const table = fake.table();
+	table.panel = { id: "panel", tabIds: [shared], windowId: 1 };
+	await chrome.storage.local.set({ browser_sessions: table });
+	await advance(120_000);
+	for (const id of [shared, missingNow, missingThen, missingBoth, changed]) assert.ok(fake.hasTab(id), "protected tab " + id);
+	for (const owner of ["panel", "bridge-claude-visits"]) assert.ok(fake.table()[owner].tabIds.includes(shared));
+});
+
+test("cleanup protects a direct group move even if the final lookup returns a stale tab", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "move", { named: false });
+	const id = await create("a");
+	const group = chrome.tabs.group;
+	chrome.tabs.group = async (options) => {
+		const own = await group(options);
+		for (const fn of chrome.tabs.onUpdated.listeners) fn(options.tabIds[0], { groupId: 73 });
+		return own;
+	};
+	const early = await create("a");
+	await leave("a");
+	const get = chrome.tabs.get;
+	chrome.tabs.get = async (tabId) => {
+		const stale = await get(tabId);
+		if (tabId !== id) return stale;
+		fake.userSetGroup(tabId, 72);
+		for (const fn of chrome.tabs.onUpdated.listeners) fn(tabId, { groupId: 72 }, { ...stale, groupId: 72 });
+		return stale;
+	};
+	await advance(120_000);
+	assert.ok(fake.hasTab(id), "the positive group change takes precedence over the stale read");
+	assert.ok(fake.hasTab(early), "a move before the group reply also cancels cleanup");
+});
+
+test("cleanup vetoes cross-window group moves during a stale lookup and after a round trip", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "windows", { named: false });
+	const [detached, attached, back] = await Promise.all([create("a"), create("a"), create("a")]);
+	await leave("a");
+	const move = async (id, destination, event) => {
+		const previous = (await get(id)).windowId;
+		await chrome.tabs.update(id, { windowId: destination });
+		for (const fn of chrome.tabs[event].listeners) fn(id, { oldWindowId: previous, newWindowId: destination });
+	};
+	const get = chrome.tabs.get;
+	await move(back, 2, "onDetached");
+	await move(back, 1, "onAttached");
+	chrome.tabs.get = async (id) => {
+		const stale = await get(id);
+		if (id !== back) await move(id, 2, id === detached ? "onDetached" : "onAttached");
+		return stale;
+	};
+	await advance(120_000);
+	for (const id of [detached, attached, back]) assert.ok(fake.hasTab(id), "moved tab " + id);
+});
+
+test("cleanup cannot reuse an old deadline if reconnect cancellation fails and the host drops", async (t) => {
+	const { fake, port, connect, leave, create, settle, advance } = await cleanupFixture(t);
+	const ids = [];
+	const attempts = { busy: 0, stuck: 0, blocked: 0 };
+	for (const key of Object.keys(attempts)) {
+		connect(key, key, { named: false });
+		ids.push(await create(key));
+		await leave(key);
+	}
+	const storage = chrome.storage.session;
+	const remove = storage.remove;
+	const set = storage.set;
+	storage.set = async (values) => {
+		if ("agent-left:bridge-claude-blocked" in values) throw new Error("writes unavailable");
+		return set(values);
+	};
+	storage.remove = async (key) => {
+		for (const name of Object.keys(attempts))
+			if (key === "agent-left:bridge-claude-" + name && (++attempts[name] === 1 || name !== "busy")) throw new Error("busy");
+		return remove(key);
+	};
+	for (const name of Object.keys(attempts)) connect(name, name, { named: false });
+	await settle();
+	for (const fn of port.onDisconnect.listeners) fn();
+	await advance(180_000);
+	for (const id of ids) assert.ok(fake.hasTab(id), "a host outage is not a new departure");
+	assert.deepEqual(attempts, { busy: 2, stuck: 2, blocked: 2 });
+	assert.equal(fake.session()["agent-left:bridge-claude-stuck"], null, "invalidate the deadline across worker restarts");
+	assert.equal(typeof fake.session()["agent-left:bridge-claude-blocked"], "number", "the old timer still exists");
+	storage.remove = remove;
+	storage.set = set;
+	await coldPrune(new Set()); // A separate worker with no in-memory cancellation state.
+	for (const id of ids) assert.ok(fake.hasTab(id), "a worker restart cannot revive a cancelled timer");
+	const next = fake.ports.at(-1);
+	for (const name of Object.keys(attempts)) {
+		next.deliver({ type: "client_connected", clientId: name, client: { name: "claude", session: name, named: false } });
+		next.deliver({ type: "client_disconnected", clientId: name });
+	}
+	await settle();
+	await advance(119_999);
+	for (const id of ids) assert.ok(fake.hasTab(id));
+	await advance(1);
+	for (const id of ids) assert.equal(fake.hasTab(id), false);
+});
+
+test("cleanup retries a failed deadline write without restarting the grace", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "busy", { named: false });
+	const id = await create("a");
+	const set = chrome.storage.session.set;
+	let attempts = 0;
+	chrome.storage.session.set = async (values) => {
+		if (Object.keys(values).some((key) => key.startsWith("agent-left:")) && ++attempts === 1) throw new Error("busy");
+		return set(values);
+	};
+	await leave("a");
+	await advance(120_000);
+	assert.equal(attempts, 2);
+	assert.equal(fake.hasTab(id), false);
+});
+
+test("cleanup waits for the last queued call to finish before starting grace", async (t) => {
+	const { fake, connect, leave, create, settle, advance } = await cleanupFixture(t);
+	connect("q", "waiting", { named: false });
+	const id = await create("q");
+	const gate = Promise.withResolvers();
+	const original = chrome.tabs.create;
+	chrome.tabs.create = (params) => gate.promise.then(() => original(params));
+	const waiting = Promise.all([create("q"), create("q")]);
+	await leave("q");
+	await advance(180_000);
+	assert.ok(fake.hasTab(id));
+	gate.resolve();
+	const ids = [id, ...(await waiting)];
+	await settle();
+	await advance(119_999);
+	for (const tab of ids) assert.ok(fake.hasTab(tab));
+	await advance(1);
+	for (const tab of ids) assert.equal(fake.hasTab(tab), false);
+});
+
+test("cleanup never treats a native host outage as the last client leaving", async (t) => {
+	const { fake, port, connect, create, settle, advance } = await cleanupFixture(t);
+	connect("a", "outage", { auto: true });
+	const id = await create("a");
+	for (const fn of port.onDisconnect.listeners) fn();
+	await advance(180_000);
+	assert.ok(fake.hasTab(id));
+	const next = fake.ports.at(-1);
+	assert.notEqual(next, port);
+	next.deliver({ type: "client_connected", clientId: "b", client: { name: "claude", session: "outage", auto: true } });
+	next.deliver({ type: "client_disconnected", clientId: "b" });
+	await settle();
+	await advance(120_000);
+	assert.equal(fake.hasTab(id), false);
+});
 
 test("an old client hanging up leaves the session its successor shares untouched", async () => {
 	const { fake, request, settle, connect, disconnect } = await startBridge();

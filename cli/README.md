@@ -12,6 +12,14 @@ Nothing listens on the network. The browser spawns the native host; the host own
 socket in `/tmp/local-studio-browser-<user>/` (0700 directory, 0600 socket) that only your
 user can reach. The client refuses sockets and directories it does not own.
 
+Two minutes after the last temporary local client disconnects and its calls finish, Browser closes
+unused background tabs it can still identify as its own. Reconnecting resets the timer. A sleeping
+browser can delay cleanup. A host outage alone leaves the group open. If your client stays connected
+between tasks, close each disposable tab with `tabs_close` when its task ends.
+Keep a tab by viewing it or dragging it out. Keep the group with `mcp --session research`,
+`LOCAL_STUDIO_BROWSER_SESSION` or `sessions rename <old> research`. Use `session_end` with `{"close":true}`
+only when every tab in the group can go, including tabs from earlier work.
+
 ## Install
 
 ```bash
@@ -36,7 +44,7 @@ it needs no extra step. Reload the extension once after the first install.
 | `local-studio-browser setup [--yes] [--no-wait] [--timeout <s>]` | first-time setup, end to end |
 | `local-studio-browser status [--json]` | is the extension connected, which sites are allowed, which browsers have the host |
 | `local-studio-browser doctor [--json]` | check Node, the build, host manifests, the connection and harness configs; exits 1 on a failure |
-| `local-studio-browser mcp [--session <name>]` | stdio MCP server exposing the browser tools; without `--session` (or `LOCAL_STUDIO_BROWSER_SESSION`) the session is the project's (git root), so a restarted harness resumes its tabs |
+| `local-studio-browser mcp [--session <name>]` | stdio MCP server exposing the browser tools; without `--session` (or `LOCAL_STUDIO_BROWSER_SESSION`) the session is the project's (git root), so a restarted harness can resume its tabs during the two-minute grace period |
 | `local-studio-browser sessions [list\|show\|rename\|end\|release\|focus\|collapse\|expand] [--json]` | agent sessions and their tab groups (see the main README, "Sessions and tab groups") |
 | `local-studio-browser tabs [session] [--json]` | every agent tab, by session |
 | `local-studio-browser vm list [--json]` | list windowless Linux guests on an Apple silicon Mac. Pick a `running` guest for work. If a helper gives no valid status, the guest appears as `unknown`. Retry the listing before starting another guest. |
