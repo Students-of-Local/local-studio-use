@@ -14,14 +14,16 @@ import { contrast, mix } from "../src/appearance/palettes.ts";
 import { appearanceVariables } from "../src/appearance/tokens.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (file) => readFileSync(join(root, file), "utf8");
+// Multiline template strings use LF even when Git checked out the SVG and module with CRLF.
+const lf = (text) => text.replaceAll("\r\n", "\n");
+const read = (file) => lf(readFileSync(join(root, file), "utf8"));
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 
 test("the logo in the code is the one in docs/brand", () => {
 	// build.mjs reads docs/brand; importing it renders nothing.
-	assert.equal(LOCAL_STUDIO_MARK, SVG.mark);
-	assert.equal(LOCAL_STUDIO_MARK_MONO, SVG.mono);
+	assert.equal(LOCAL_STUDIO_MARK, lf(SVG.mark));
+	assert.equal(LOCAL_STUDIO_MARK_MONO, lf(SVG.mono));
 	// The public Local Studio site's favicon path, independent of either copy in this repository.
 	const cloud = /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 525 525">\s*<path fill="#346BF1" fill-rule="evenodd" d="([^"]+)"\s*\/>\s*<\/svg>$/;
 	const d = cloud.exec(LOCAL_STUDIO_MARK)?.[1];
@@ -30,7 +32,7 @@ test("the logo in the code is the one in docs/brand", () => {
 	assert.equal(LOCAL_STUDIO_MARK_MONO, LOCAL_STUDIO_MARK.replace("#346BF1", "currentColor"));
 });
 
-test("the script bar uses the same blue mark in both appearances", () => {
+test("the script bar embeds the full color mark", () => {
 	const script = createOverlayScript("Read this page");
 	assert.ok(script.includes(JSON.stringify(LOCAL_STUDIO_MARK)));
 	assert.ok(!script.includes(JSON.stringify(LOCAL_STUDIO_MARK_MONO)));
@@ -78,7 +80,7 @@ test("a flat logo needs no ids and copies of a gradient SVG keep independent ids
 	const b = uniqueSvgIds(sample);
 	const ids = (svg) => [...svg.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
 	const refs = (svg) => [...svg.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]);
-	assert.ok(ids(a).length > 0, "the icon defines its gradient");
+	assert.ok(ids(a).length > 0, "the fixture defines its gradient");
 	assert.notDeepEqual(ids(a), ids(b));
 	for (const svg of [a, b]) for (const ref of refs(svg)) assert.ok(ids(svg).includes(ref), `url(#${ref}) points into its own copy`);
 	assert.equal(uniqueSvgIds(LOCAL_STUDIO_MARK_MONO), LOCAL_STUDIO_MARK_MONO, "an SVG without ids is left as it is");
