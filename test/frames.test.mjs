@@ -1954,3 +1954,58 @@ test("checking a text field reference never reads its value", async (t) => {
 	Object.defineProperty(field, "value", { get() { throw new Error("unexpected value read"); } });
 	assert.equal(resolve(old.ref), field);
 });
+
+test("adding or removing an empty value changes the default button caption", async (t) => {
+	const { field, read, resolve } = nativeField(t, []);
+	for (const type of ["submit", "reset"]) {
+		field.type = type;
+		delete field.value;
+		const old = await read();
+		field.value = "";
+		assert.throws(() => resolve(old.ref), /now shows something else/);
+		const blank = await read();
+		assert.notEqual(blank.ref, old.ref);
+		delete field.value;
+		assert.throws(() => resolve(blank.ref), /now shows something else/);
+		assert.notEqual((await read()).ref, blank.ref);
+	}
+});
+
+test("a nested CSS caption follows both pseudo elements in order", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	let action = "Archive";
+	const icon = { nodeType: 1, localName: "span", ownerDocument: button.ownerDocument };
+	button.childNodes = [icon];
+	button.ownerDocument.defaultView.getComputedStyle = (el, pseudo) => ({
+		content: el === icon && pseudo ? JSON.stringify(pseudo === "::before" ? action : " message") : "none"
+	});
+	const old = await read();
+	assert.equal(old.name, "Archive message");
+	action = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Delete message");
+});
+
+test("nested ID labels cannot read editable content into an action", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	delete button["aria-labelledby"];
+	const draft = { isContentEditable: true, textContent: "Draft" };
+	labels.set("draft", draft);
+	button.childNodes = [{ nodeType: 1, localName: "span", getAttribute: (n) => n === "aria-labelledby" ? "draft" : null, getRootNode: button.getRootNode }];
+	const old = await read();
+	assert.equal(old.name, "");
+	draft.textContent = "Changed";
+	assert.equal(resolve(old.ref), button);
+});
+
+test("a nested ARIA name cannot mask a changed visible caption", async (t) => {
+	const { button, read, resolve } = actionPage(t);
+	Object.assign(button, { tagName: "DIV", localName: "div", role: " button " });
+	const icon = { nodeType: 1, localName: "span", textContent: "Save", getAttribute: (n) => n === "aria-label" ? "Row action" : null };
+	button.childNodes = [icon];
+	const old = await read();
+	assert.equal(old.name, "Row action");
+	icon.textContent = "Delete";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.notEqual((await read()).ref, old.ref);
+});

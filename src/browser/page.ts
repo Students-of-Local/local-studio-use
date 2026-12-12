@@ -356,7 +356,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 	const ids = a("aria-labelledby");
 	const aria = a("aria-label").trim();
 	const tag = el.tagName.toLowerCase();
-	const role = a("role");
+	const role = a("role").trim().split(/\s+/)[0];
 	const editable =
 		tag === "input" ||
 		tag === "textarea" ||
@@ -373,7 +373,11 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 			));
 	// Only button inputs use the value as a caption. Leave editable values out of the print.
 	const input = tag === "input" ? (el as HTMLInputElement) : null;
-	const caption = input && /^(submit|button|reset)$/.test(input.type) ? input.value : "";
+	let caption = input && /^(submit|button|reset)$/.test(input.type) ? input.value : "";
+	if (input && /^(submit|reset)$/.test(input.type) && !caption && el.getAttribute("value") === null) {
+		if (input.type === "submit") caption = "Submit";
+		if (input.type === "reset") caption = "Reset";
+	}
 	const alt = input?.type === "image" ? a("alt").trim() : "";
 	// The browser resolves both wrapping and explicit labels in tree order, including
 	// duplicate IDs where only one field actually belongs to a label.
@@ -383,15 +387,24 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 			: null;
 	let label = "";
 	let fromContents = false;
+	const nestedCaptions: string[] = [];
 	if (ids || native?.length || (action && !aria)) {
+		// Simple quoted CSS content only. Ignore images, counters and other expressions.
+		const generated = (node: Element, pseudo: string) => {
+			const style = node.ownerDocument?.defaultView?.getComputedStyle(node, pseudo);
+			const text = style?.content;
+			return style?.display !== "none" && style?.visibility !== "hidden" && text?.match(/^"[^"]*"$/)
+				? text.slice(1, -1)
+				: "";
+		};
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		const alternative = (target: Element, wrappedField?: Element, contents = false): string => {
+		const alternative = (target: Element, wrappedField?: Element, mode?: "contents" | "caption"): string => {
 			// An explicitly referenced hidden label still names a control. Within a visible
 			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
 			let includeHidden = false;
 			const parts: string[] = [];
-			const pending: (Node | " ")[] = [target];
+			const pending: (Node | string)[] = [target];
 			while (pending.length) {
 				const node = pending.pop();
 				if (!node) break;
@@ -400,8 +413,8 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 					parts.push(" ");
 					continue;
 				}
-				if (node === " " || node.nodeType === 3) {
-					parts.push(node === " " ? node : (node.textContent ?? ""));
+				if (typeof node === "string" || node.nodeType === 3) {
+					parts.push(typeof node === "string" ? node : (node.textContent ?? ""));
 					continue;
 				}
 				if (node !== target && node.nodeType !== 1) continue;
@@ -409,7 +422,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 				const tag = child.localName;
 				if (tag === "script" || tag === "style") continue;
 				if (
-					contents &&
+					action &&
 					child !== el &&
 					((child as HTMLElement).isContentEditable ||
 						tag === "textarea" ||
@@ -433,13 +446,22 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 				}
 				// Follow ID references inside an action once. An ID target is already
 				// being used as a name and cannot start another chain.
-				const refs = contents && child !== el && child.getAttribute?.("aria-labelledby");
-				const named = (refs && referenced(child, refs)) || child.getAttribute?.("aria-label")?.trim();
+				const refs = mode === "contents" && child !== el && child.getAttribute?.("aria-labelledby");
+				const named =
+					mode !== "caption" && ((refs && referenced(child, refs)) || child.getAttribute?.("aria-label")?.trim());
+				if (mode && child !== el && !named && tag !== "img") {
+					parts.push(generated(child, "::before"));
+					const after = generated(child, "::after");
+					if (after) pending.push(after);
+				}
 				if (tag === "select") {
 					for (const option of (child as HTMLSelectElement).selectedOptions ?? [])
 						parts.push(" ", option.getAttribute?.("aria-label")?.trim() || option.label, " ");
-				} else if (named) parts.push(named);
-				else if (tag === "img") parts.push(" ", child.getAttribute("alt") ?? "", " ");
+				} else if (named) {
+					parts.push(named);
+					// The visible caption can change under a fixed ARIA name.
+					if (mode === "contents" && !labelOnly) nestedCaptions.push(alternative(child, undefined, "caption"));
+				} else if (tag === "img") parts.push(" ", child.getAttribute("alt") ?? "", " ");
 				else {
 					const assigned =
 						tag === "slot" ? (child as HTMLSlotElement).assignedNodes?.({ flatten: true }) : undefined;
@@ -470,28 +492,12 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 				.trim();
 		}
 		if (action && !aria && !label) {
-			// Chromium serializes plain generated text as a quoted string. Ignore counters,
-			// images and other CSS expressions rather than exposing their source as a name.
-			const generated = (pseudo: string) => {
-				const style = el.ownerDocument.defaultView?.getComputedStyle(el, pseudo);
-				const text = style?.content;
-				return style?.display !== "none" && text?.match(/^"[^"]*"$/) ? text.slice(1, -1) : "";
-			};
-			const body = el.childElementCount === 0 ? (el.textContent ?? "") : alternative(el, undefined, true);
-			label = (generated("::before") + body + generated("::after")).replace(/\s+/g, " ").trim();
+			const body = el.childElementCount === 0 ? (el.textContent ?? "") : alternative(el, undefined, "contents");
+			label = (generated(el, "::before") + body + generated(el, "::after")).replace(/\s+/g, " ").trim();
 			fromContents = true;
 		}
 	}
-	// Use the action as a fallback when the browser supplies a localized caption.
-	if (info) {
-		const fallback =
-			input && /^(submit|reset)$/.test(input.type) && el.getAttribute("value") === null
-				? input.type === "submit"
-					? "Submit"
-					: "Reset"
-				: undefined;
-		info.label = label || aria || caption || alt || fallback || (action ? a("title") : undefined);
-	}
+	if (info) info.label = label || aria || caption || alt || (action ? a("title") : undefined);
 	if (labelOnly) return "";
 	const squash = (t: string | null) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
 	// A pane that scrolls (a list, a feed, a virtual grid) changes its text every time it scrolls or
@@ -506,7 +512,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 			/* no style here: treat it as an ordinary element */
 		}
 	}
-	const text = editable || fromContents || pane ? "" : squash(el.textContent);
+	const text = editable || pane || fromContents ? "" : squash(el.textContent);
 	// The row a control sits in: a virtualized list reuses a row's "Delete" button for another
 	// row, and only the row's text or key tells them apart. A grid cell is not the row; with no
 	// row element, the nearest ancestor that carries a row key stands in.
@@ -550,7 +556,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 		a("type"),
 		a("href"),
 		compact(caption || alt),
-		text,
+		nestedCaptions.length ? compact(JSON.stringify(nestedCaptions)) : text,
 		key(el),
 		key(row),
 		rowHash,
