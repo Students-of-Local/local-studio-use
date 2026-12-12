@@ -365,7 +365,7 @@ function refPrint(el: Element, part?: "label"): string {
 		const root = el.getRootNode() as Document | ShadowRoot;
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		const alternative = (target: Element) => {
+		const alternative = (target: Element, wrappedField?: Element) => {
 			// An explicitly referenced hidden label still names a control. Within a visible
 			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
 			let includeHidden = false;
@@ -375,7 +375,7 @@ function refPrint(el: Element, part?: "label"): string {
 				const node = pending.pop();
 				if (!node) break;
 				// The wrapped field separates words without contributing its value or options.
-				if (node === el && node !== target) {
+				if (node === wrappedField) {
 					parts.push(" ");
 					continue;
 				}
@@ -427,7 +427,12 @@ function refPrint(el: Element, part?: "label"): string {
 			.join(" ")
 			.replace(/\s+/g, " ")
 			.trim();
-		if (!label && native?.length) label = Array.from(native, alternative).join(" ").replace(/\s+/g, " ").trim();
+		if (!label && native?.length) {
+			label = Array.from(native, (target) => alternative(target, el))
+				.join(" ")
+				.replace(/\s+/g, " ")
+				.trim();
+		}
 	}
 	if (part === "label") return label || aria;
 	const role = a("role");

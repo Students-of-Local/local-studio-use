@@ -1782,3 +1782,15 @@ test("native labels do not transfer to an unrelated field sharing the same id", 
 	page.document.querySelector = () => ({ textContent: "First" });
 	assert.equal((await read()).name, "Second");
 });
+
+test("an ARIA reference to an ancestor includes the button's own text", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	Object.assign(button, { nodeType: 1, localName: "button", textContent: "Remove", "aria-labelledby": "group" });
+	const project = { nodeType: 3, textContent: " Project A" };
+	labels.set("group", { childNodes: [button, project] });
+	const old = await read();
+	assert.equal(old.name, "Remove Project A");
+	project.textContent = " Project B";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Remove Project B");
+});
