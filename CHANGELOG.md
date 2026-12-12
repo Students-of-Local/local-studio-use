@@ -53,6 +53,7 @@
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
 ### Fixed
+- Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
 - Browser tools read all labels on a form field and stop if a reused field changes its name.

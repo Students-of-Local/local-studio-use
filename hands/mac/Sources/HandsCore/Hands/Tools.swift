@@ -274,12 +274,21 @@ public enum HandsParse {
         for (k, v) in arguments {
             guard let p = tool.params.first(where: { $0.name == k }) else { return .failure(usage(tool, "unknown argument \(k)")) }
             switch p.kind {
-            case .string: args[k] = v.string.map(JSONValue.string) ?? .string(v.text)
+            case .string:
+                // The protocol also accepts numbers (including bare row refs) and booleans as text.
+                switch v {
+                case .string: args[k] = v
+                case .int(let n): args[k] = .string(String(n))
+                case .bool(let b): args[k] = .string(String(b))
+                case .double: args[k] = .string(v.text)
+                case .null, .array, .object: return .failure(usage(tool, "\(k) takes a string, number or boolean"))
+                }
             case .stringList:
                 guard let a = v.array, a.allSatisfy({ $0.string != nil }) else { return .failure(usage(tool, "\(k) takes a list of strings")) }
                 args[k] = v
             case .objectList:
-                guard let a = v.array ?? v.string.flatMap(JSONValue.parse)?.array, a.allSatisfy({ $0.object != nil }) else { return .failure(usage(tool, "\(k) takes a list of objects")) }
+                // RunSteps.parse checks each object in order and identifies the first bad step.
+                guard let a = v.array ?? v.string.flatMap(JSONValue.parse)?.array else { return .failure(usage(tool, "\(k) takes a list of objects")) }
                 args[k] = .array(a)
             case .integer:
                 guard let n = v.int else { return .failure(usage(tool, "\(k) takes a number")) }
@@ -300,22 +309,22 @@ public enum HandsParse {
             return .failure(usage(tool, r.bool("paste") ? "pass text or paste: true, not both" : "text is missing (or pass paste: true)"))
         }
         if let w = r.int("wait"), !(0...InUseRule.maxWait).contains(w) {
-            return .failure(usage(tool, "wait is seconds from 0 to \(InUseRule.maxWait), not \(w)"))
+            return .failure(usage(tool, "wait is seconds from 0 to \(InUseRule.maxWait)"))
         }
         if tool.verb == "arrange" {
             guard let layout = r.string("layout").flatMap({ AgentArrange.Layout(rawValue: $0.lowercased()) }) else {
-                return .failure(usage(tool, "layout is full, halves, thirds, grid or frames, not \(r.string("layout") ?? "")"))
+                return .failure(usage(tool, "layout is full, halves, thirds, grid or frames"))
             }
             let items = r.args["windows"]?.array?.compactMap(\.string) ?? []
             if layout == .frames {
                 if items.isEmpty { return .failure(usage(tool, "frames needs id=x,y,width,height for each window")) }
-                if let bad = items.first(where: { AgentArrange.parseFrame($0) == nil }) { return .failure(usage(tool, "\(bad) isn't id=x,y,width,height")) }
-            } else if let bad = items.first(where: { UInt32($0) == nil }) {
-                return .failure(usage(tool, "\(bad) isn't a window id"))
+                if items.contains(where: { AgentArrange.parseFrame($0) == nil }) { return .failure(usage(tool, "each window needs id=x,y,width,height")) }
+            } else if items.contains(where: { UInt32($0) == nil }) {
+                return .failure(usage(tool, "windows takes a list of window ids"))
             }
         }
         if tool.verb == "move", let f = r.string("frame"), AgentArrange.parseFrame("0=" + f) == nil {
-            return .failure(usage(tool, "frame is x,y,width,height, not \(f)"))
+            return .failure(usage(tool, "frame is x,y,width,height"))
         }
         if tool.verb == "click" {
             // A ref names its own window, so a window beside it is harmless; text or role beside it would be a second target.
@@ -329,9 +338,9 @@ public enum HandsParse {
             return .failure(usage(tool, "say which window: app or window"))
         }
         if tool.verb == "snapshot" {
-            if let f = r.string("format"), f != "rows", f != "json" { return .failure(usage(tool, "format is rows or json, not \(f)")) }
-            if let s = r.string("since"), s != "latest" { return .failure(usage(tool, "since takes \"latest\", not \(s)")) }
-            if let m = r.int("max_elements"), m < 1 { return .failure(usage(tool, "max_elements is 1 or more, not \(m)")) }
+            if let f = r.string("format"), f != "rows", f != "json" { return .failure(usage(tool, "format is rows or json")) }
+            if let s = r.string("since"), s != "latest" { return .failure(usage(tool, "since takes \"latest\"")) }
+            if let m = r.int("max_elements"), m < 1 { return .failure(usage(tool, "max_elements is 1 or more")) }
             if r.string("format") == "json", let p = ["query", "since", "max_elements"].first(where: { r.args[$0] != nil }) {
                 return .failure(usage(tool, "\(p) works with format rows only"))
             }
