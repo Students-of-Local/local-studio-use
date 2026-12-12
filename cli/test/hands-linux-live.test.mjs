@@ -277,6 +277,8 @@ test("snapshot exposes table dimensions, cell coordinates in json, and root subt
 test("snapshot since latest lists only what changed", { skip }, async () => {
 	await rows({ window: win });
 	await ok("set_value", { ref: await refOf(/textfield "Note"/), value: "changed", wait: 0 });
+	// find must not overwrite the window diff baseline used by since: "latest".
+	await ok("find", { window: win, role: "button", name: "save" });
 	const diff = await rows({ window: win, since: "latest" });
 	assert.match(diff, /changes since your last read/);
 	assert.match(diff, /textfield "Note" ="changed"/);
@@ -298,6 +300,24 @@ test("run_steps acts in order and reads the window once at the end", { skip }, a
 	assert.equal(data.read.text_below, true);
 	assert.equal(result.content.length, 2);
 	await statusBecomes("saved: batched");
+
+	// When a step opens a dialog, run_steps stops and reads the dialog window directly.
+	const openBtn = await refOf(/button "Open Dialog"/);
+	const dlgRun = await ok("run_steps", {
+		steps: [
+			{ tool: "click", args: { ref: openBtn } },
+			{ tool: "click", args: { ref: save } },
+		],
+		wait: 0,
+	});
+	assert.equal(dlgRun.data.complete, false);
+	assert.equal(dlgRun.data.done, 1);
+	const dialogWin = dlgRun.data.steps[0].opened?.[0]?.window;
+	assert.equal(typeof dialogWin, "number", JSON.stringify(dlgRun.data));
+	assert.equal(dlgRun.data.read.window, dialogWin, JSON.stringify(dlgRun.data));
+	assert.match(dlgRun.result.content[1].text, /Fixture dialog/);
+	await ok("click", { window: dialogWin, text: "OK", wait: 0 });
+	await statusBecomes("dialog closed");
 });
 
 test("click_at acts on the element under a window point", { skip }, async () => {
