@@ -6,8 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { installFakeChrome } from "./fake-chrome.mjs";
 
-async function startBridge() {
-	const fake = installFakeChrome();
+async function startBridge(fake = installFakeChrome()) {
 	const native = await import(`../src/bridge/native.ts?ctx=${Math.random()}`);
 	// startBridge schedules a prune 20 s out; don't let that timer hold the test process open.
 	const realSetTimeout = globalThis.setTimeout;
@@ -21,7 +20,7 @@ async function startBridge() {
 	} finally {
 		globalThis.setTimeout = realSetTimeout;
 	}
-	const port = fake.ports[0];
+	const port = fake.ports.at(-1);
 	let nextId = 1;
 	const request = async (clientId, method, params = {}) => {
 		const id = nextId++;
@@ -46,6 +45,8 @@ async function cleanupFixture(t) {
 	const bridge = await startBridge();
 	let now = Date.now();
 	t.mock.method(Date, "now", () => now);
+	const createTab = chrome.tabs.create;
+	chrome.tabs.create = async (options) => chrome.tabs.update((await createTab(options)).id, { lastAccessed: Date.now() });
 	const alarms = [];
 	chrome.alarms.create = (name, { when }) => alarms.push({ name, when });
 	const elapse = (ms) => { now += ms; };
@@ -149,24 +150,90 @@ test("cleanup rechecks a returning owner during the final tab read and retries a
 	assert.ok(fake.hasTab(seen) && fake.hasTab(released));
 });
 
-test("cleanup resumes in a fresh worker but loses authority on a browser restart", async (t) => {
-	const { fake, connect, leave, create, advance, elapse } = await cleanupFixture(t);
-	connect("a", "worker", { named: false });
-	const id = await create("a");
-	await leave("a");
-	await advance(119_999);
-	const newWorker = await import("../src/browser/session.ts?worker=cleanup");
-	elapse(1);
-	assert.equal((await newWorker.pruneSessions(new Set())).closedTabs, 1);
-	assert.equal(fake.hasTab(id), false);
-	connect("b", "restart", { named: false });
-	const reused = await create("b");
-	await leave("b");
+test("cleanup re-arms a cold worker alarm, honors a reconnect and forgets proof on browser restart", async (t) => {
+	const { fake, connect, leave, create, advance, elapse, alarms } = await cleanupFixture(t);
+	for (const key of ["idle", "resumed"]) {
+		connect(key, key, { named: false });
+		await create(key);
+		await leave(key);
+	}
+	const [idle, resumed] = (await chrome.tabs.query({})).map((tab) => tab.id);
+	const due = alarms[0];
+	elapse(120_000);
+	chrome.alarms.onAlarm.listeners.length = 0;
+	const worker = await startBridge(fake);
+	await advance(0, due);
+	const deferred = alarms.find((alarm) => alarm.when === Date.now() + 20_000);
+	assert.ok(deferred && fake.hasTab(idle), "the worker must wait for client announcements and wake again");
+	worker.connect("back", "resumed", { named: false });
+	await advance(20_000, deferred);
+	assert.ok(!fake.hasTab(idle) && fake.hasTab(resumed));
+	worker.disconnect("back");
+	await worker.settle();
 	await chrome.storage.session.remove(Object.keys(fake.session()));
-	await chrome.tabs.update(reused, { url: "about:blank" });
-	elapse(200_000);
-	assert.equal((await newWorker.pruneSessions(new Set())).closedTabs, 0);
-	assert.ok(fake.hasTab(reused), "a tab number from local storage is not proof");
+	await chrome.tabs.update(resumed, { url: "about:blank" });
+	await advance(200_000);
+	assert.ok(fake.hasTab(resumed), "a tab number from local storage is not proof");
+});
+
+test("cleanup keeps tabs with a second owner or an unprovable last visit", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "visits", { named: false });
+	const shared = await create("a");
+	const missingNow = await create("a", { lastAccessed: undefined });
+	const changed = await create("a", { lastAccessed: Date.now() + 10 });
+	const original = chrome.tabs.create;
+	chrome.tabs.create = async (options) => chrome.tabs.update((await original(options)).id, { lastAccessed: undefined });
+	const missingBoth = await create("a");
+	const missingThen = await create("a", { lastAccessed: Date.now() });
+	await leave("a");
+	const table = fake.table();
+	table.panel = { id: "panel", tabIds: [shared], windowId: 1 };
+	await chrome.storage.local.set({ browser_sessions: table });
+	await advance(120_000);
+	for (const id of [shared, missingNow, missingThen, missingBoth, changed]) assert.ok(fake.hasTab(id), "protected tab " + id);
+	for (const owner of ["panel", "bridge-claude-visits"]) assert.ok(fake.table()[owner].tabIds.includes(shared));
+});
+
+test("cleanup protects a direct group move even if the final lookup returns a stale tab", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "move", { named: false });
+	const id = await create("a");
+	const group = chrome.tabs.group;
+	chrome.tabs.group = async (options) => {
+		const own = await group(options);
+		for (const fn of chrome.tabs.onUpdated.listeners) fn(options.tabIds[0], { groupId: 73 });
+		return own;
+	};
+	const early = await create("a");
+	await leave("a");
+	const get = chrome.tabs.get;
+	chrome.tabs.get = async (tabId) => {
+		const stale = await get(tabId);
+		if (tabId !== id) return stale;
+		fake.userSetGroup(tabId, 72);
+		for (const fn of chrome.tabs.onUpdated.listeners) fn(tabId, { groupId: 72 }, { ...stale, groupId: 72 });
+		return stale;
+	};
+	await advance(120_000);
+	assert.ok(fake.hasTab(id), "the positive group change takes precedence over the stale read");
+	assert.ok(fake.hasTab(early), "a move before the group reply also cancels cleanup");
+});
+
+test("cleanup retries a failed deadline write without restarting the grace", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "busy", { named: false });
+	const id = await create("a");
+	const set = chrome.storage.session.set;
+	let attempts = 0;
+	chrome.storage.session.set = async (values) => {
+		if (Object.keys(values).some((key) => key.startsWith("agent-left:")) && ++attempts === 1) throw new Error("busy");
+		return set(values);
+	};
+	await leave("a");
+	await advance(120_000);
+	assert.equal(attempts, 2);
+	assert.equal(fake.hasTab(id), false);
 });
 
 test("cleanup waits for the last queued call to finish before starting grace", async (t) => {

@@ -1536,8 +1536,12 @@ export function startBridge(): void {
 	watchAgentTabs();
 	chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
 	chrome.alarms.onAlarm.addListener((alarm) => {
-		if (alarm.name.startsWith(CLEANUP_ALARM) && Date.now() - WORKER_STARTED_AT >= 20_000)
+		if (alarm.name.startsWith(CLEANUP_ALARM)) {
+			// A one-shot alarm can itself wake the worker. Give returning clients their startup grace.
+			const ready = WORKER_STARTED_AT + 20_000;
+			if (Date.now() < ready) return chrome.alarms.create(alarm.name, { when: ready });
 			return prune("departure").catch(() => undefined);
+		}
 		if (alarm.name === ALARM_NAME) {
 			if (!port) trace("alarm: port closed, reconnecting");
 			connect();

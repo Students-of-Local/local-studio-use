@@ -353,25 +353,35 @@ function isBlankUrl(url: string | undefined): boolean {
 const createdKey = (id: number) => `agent-created:${id}`;
 const departureKey = (id: string) => `agent-left:${id}`;
 type LiveSessions = { has(id: string, tabId?: number): boolean };
-type CreatedTab = { owner: string; group: number; window: number; accessed?: number };
+type CreatedTab = { owner: string; group: number; window: number; accessed: number };
 
 // A gesture may arrive during an asynchronous read, before storage has caught up.
-const claimed = new Set<number>();
+const tabOrigin = new Map<number, "joining" | "claimed" | number>();
+
+// The first group event can precede the group() reply. Later moves, even directly
+// to another group or before this worker has seen a proof, revoke ownership at once.
+function observeGroup(id: number, group: number): void {
+	const first = tabOrigin.get(id);
+	if (first === "joining" && group >= 0) tabOrigin.set(id, group);
+	else if (first !== group) protectTab(id);
+}
+
 function protectTab(id: number): void {
-	if (claimed.has(id)) return;
-	claimed.add(id);
+	if (tabOrigin.get(id) === "claimed") return;
+	tabOrigin.set(id, "claimed");
 	void chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
 }
 
 export function watchAgentTabs(): void {
-	claimed.clear();
+	tabOrigin.clear();
 	chrome.tabs.onActivated.addListener(({ tabId }) => protectTab(tabId));
 	chrome.tabs.onRemoved.addListener((id) => {
-		claimed.delete(id);
+		tabOrigin.delete(id);
 		void chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
 	});
 	chrome.tabs.onUpdated.addListener((id, change) => {
-		if (change.pinned || change.audible || change.groupId === -1) protectTab(id);
+		if (change.pinned || change.audible) protectTab(id);
+		else if (change.groupId !== undefined) observeGroup(id, change.groupId);
 	});
 }
 
@@ -389,11 +399,15 @@ export function clientLifetime(id: string, mode: "resume" | "keep" | number, liv
 			return false;
 		}
 		const s = (await readTable())[id];
-		if (s?.tabIds.length && !s.keepOnDisconnect && !live.has(id)) {
+		if (!s?.tabIds.length || s.keepOnDisconnect || live.has(id)) return false;
+		try {
 			await chrome.storage.session.set({ [key]: mode });
-			return true;
+		} catch {
+			// Retry once under the same ownership lock, with the original deadline.
+			if (live.has(id)) return false;
+			await chrome.storage.session.set({ [key]: mode });
 		}
-		return false;
+		return true;
 	});
 }
 
@@ -412,9 +426,9 @@ async function closeDeparted(owner: string, id: number, live: LiveSessions): Pro
 		if (proof?.owner !== owner || proof.group !== s.groupId || proof.window !== s.windowId) return false;
 		const tab = await chrome.tabs.get(id);
 		if (tab.id !== id || tab.groupId !== proof.group || tab.windowId !== proof.window) return false;
-		if (tab.active !== false || tab.pinned !== false || tab.audible || tab.lastAccessed !== proof.accessed)
-			return false;
-		if (claimed.has(id) || live.has(owner, id)) return false;
+		if (tab.active !== false || tab.pinned !== false || tab.audible) return false;
+		if (!Number.isFinite(proof.accessed) || tab.lastAccessed !== proof.accessed) return false;
+		if (tabOrigin.get(id) === "claimed" || live.has(owner, id)) return false;
 		// A direct session with no bridge client retains the old blank-only sweep.
 		if (s.agent ? !(typeof due === "number" && due <= Date.now()) : !isBlankUrl(tab.url ?? tab.pendingUrl))
 			return false;
@@ -1073,13 +1087,18 @@ export class BrowserSession {
 		const windowId = await this.targetWindowId();
 		const tab = await chrome.tabs.create({ url: url ?? "about:blank", windowId, active: false });
 		if (tab.id === undefined) throw new Error("Failed to create tab");
-		await this.adopt(tab.id);
+		const { id, lastAccessed: accessed } = tab;
+		const track = isAgentSession(this.id) && !this.state.keepOnDisconnect && !tab.active;
+		if (track && !tabOrigin.has(id)) tabOrigin.set(id, "joining");
+		await this.adopt(id);
 		const { id: owner, groupId: group, keepOnDisconnect } = this.state;
-		if (!claimed.has(tab.id) && isAgentSession(owner) && !keepOnDisconnect && group !== undefined && !tab.active) {
-			const proof: CreatedTab = { owner, group, window: tab.windowId, accessed: tab.lastAccessed };
-			await chrome.storage.session.set({ [createdKey(tab.id)]: proof }).catch(() => undefined);
-			if (claimed.has(tab.id)) await chrome.storage.session.remove(createdKey(tab.id)).catch(() => undefined);
-		}
+		if (!track || keepOnDisconnect || group === undefined || !this.state.grouped?.includes(id)) return tab;
+		if (typeof accessed !== "number" || !Number.isFinite(accessed)) return tab;
+		observeGroup(id, group);
+		if (tabOrigin.get(id) !== group) return tab;
+		const proof: CreatedTab = { owner, group, window: tab.windowId, accessed };
+		await chrome.storage.session.set({ [createdKey(id)]: proof }).catch(() => undefined);
+		if (tabOrigin.get(id) !== group) await chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
 		return tab;
 	}
 
