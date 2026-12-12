@@ -300,3 +300,38 @@ test("an entry that runs a launcher that is gone is rewritten to the current lau
 	}
 	assert.ok(!calls.includes(`-- ${old} mcp`), "nothing is added that points at the old path");
 });
+
+test("setup --yes auto-wires Gemini CLI, pi, and clean JSON configs while leaving JSONC comments untouched", () => {
+	writeFileSync(harnessLog, "");
+	fakeHarness("gemini");
+	mkdirSync(join(home, ".cursor"), { recursive: true });
+	const cursorFile = join(home, ".cursor", "mcp.json");
+	writeFileSync(cursorFile, JSON.stringify({ mcpServers: { other: { command: "/bin/echo", args: [] } } }, null, 2));
+	mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+	const opencodeFile = join(home, ".config", "opencode", "opencode.json");
+	const jsoncRaw = '{\n  // keep my comment\n  "mcp": {}\n}\n';
+	writeFileSync(opencodeFile, jsoncRaw);
+	mkdirSync(join(home, ".codeium", "windsurf"), { recursive: true });
+	const windsurfFile = join(home, ".codeium", "windsurf", "mcp_config.json");
+	try {
+		const { code, out } = run(["setup", "--agents", "--yes"]);
+		assert.equal(code, 0, out);
+		const calls = readFileSync(harnessLog, "utf8");
+		assert.ok(calls.includes(`gemini mcp add --scope user local-studio ${launcher()} mcp`), calls);
+
+		const cursor = JSON.parse(readFileSync(cursorFile, "utf8"));
+		assert.deepEqual(cursor.mcpServers.other, { command: "/bin/echo", args: [] }, "existing servers stay intact");
+		assert.deepEqual(cursor.mcpServers["local-studio"], { command: launcher(), args: ["mcp"] });
+
+		const windsurf = JSON.parse(readFileSync(windsurfFile, "utf8"));
+		assert.deepEqual(windsurf.mcpServers["local-studio"], { command: launcher(), args: ["mcp"] });
+
+		assert.equal(readFileSync(opencodeFile, "utf8"), jsoncRaw, "JSONC with comments is never clobbered");
+		assert.ok(out.includes(`OpenCode: add this to ${opencodeFile}`), out);
+	} finally {
+		rmSync(join(bin, "gemini"), { force: true });
+		rmSync(join(home, ".cursor"), { recursive: true, force: true });
+		rmSync(join(home, ".config", "opencode"), { recursive: true, force: true });
+		rmSync(join(home, ".codeium"), { recursive: true, force: true });
+	}
+});
