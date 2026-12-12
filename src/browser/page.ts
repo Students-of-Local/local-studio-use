@@ -349,9 +349,28 @@ export function refLive(el: Element): boolean {
  * label attributes, link target and, for anything but a text field, its first 80 characters
  * of text. A list that reuses a row's node for another row changes it. Self-contained.
  */
-function refPrint(el: Element): string {
-	const tag = el.tagName.toLowerCase();
+function refPrint(el: Element, part?: "aria"): string {
 	const a = (n: string) => el.getAttribute(n) ?? "";
+	// Snapshots and later actions inject this function separately. Read the same name in both,
+	// even when only the text of a label outside a reused button has changed.
+	const ids = a("aria-labelledby").trim();
+	const aria = a("aria-label").trim();
+	let label = "";
+	if (ids) {
+		const root = el.getRootNode() as Document | ShadowRoot;
+		// ID references stay inside this document or shadow tree. A reference to the control
+		// itself contributes its own name, as in "Remove" followed by the project's name.
+		label = Array.from(new Set(ids.split(/\s+/)))
+			.map((id) => {
+				const target = root.getElementById?.(id);
+				return target?.getAttribute?.("aria-label")?.trim() || target?.textContent || "";
+			})
+			.join(" ")
+			.replace(/\s+/g, " ")
+			.trim();
+	}
+	if (part === "aria") return label || aria;
+	const tag = el.tagName.toLowerCase();
 	const role = a("role");
 	const editable =
 		tag === "input" ||
@@ -385,6 +404,10 @@ function refPrint(el: Element): string {
 		el.parentElement?.closest(KEYS.map((k) => `[${k}]`).join(","));
 	// The row's own text, not what is typed into it, so focus and typing leave it alone; all of
 	// it, hashed, so rows that share a long prefix still differ.
+	const hashText = (h: number, t: string) => {
+		for (let k = 0; k < t.length; k++) h = Math.imul(h ^ t.charCodeAt(k), 0x01000193) >>> 0;
+		return h;
+	};
 	let rowHash = "";
 	if (row) {
 		const typed = (n: Node | null) => {
@@ -397,15 +420,15 @@ function refPrint(el: Element): string {
 		for (let n = walk.nextNode(); n; n = walk.nextNode()) {
 			if (typed(n)) continue;
 			const t = (n.nodeValue ?? "").replace(/\s+/g, " ").trim();
-			for (let k = 0; k < t.length; k++) h = Math.imul(h ^ t.charCodeAt(k), 0x01000193) >>> 0;
-			h = Math.imul(h ^ 32, 0x01000193) >>> 0;
+			h = Math.imul(hashText(h, t) ^ 32, 0x01000193) >>> 0;
 		}
 		rowHash = h.toString(36);
 	}
 	return [
 		tag,
 		role,
-		a("aria-label"),
+		aria,
+		label.length > 120 ? label.slice(0, 120) + hashText(0x811c9dc5, label).toString(36) : label,
 		a("title"),
 		a("name"),
 		a("placeholder"),
@@ -778,7 +801,7 @@ export function pageSnapshot(
 	maxTextChars: number,
 	filter: string,
 	live: (el: Element) => boolean,
-	print: (el: Element) => string,
+	print: typeof refPrint,
 	keepStale = false,
 	frameShown: (el: Element) => "shown" | "hidden" | "away",
 	frameNotes: Record<"shown" | "hidden" | "away" | "loading", string>,
@@ -948,18 +971,8 @@ export function pageSnapshot(
 	};
 	const nameOf = (el: Element): string => {
 		const root = el.getRootNode() as Document | ShadowRoot;
-		const byId = (id: string) => root.getElementById?.(id) ?? el.ownerDocument.getElementById(id);
-		const aria = el.getAttribute("aria-label");
-		if (aria) return aria.trim();
-		const labelledBy = el.getAttribute("aria-labelledby");
-		if (labelledBy) {
-			const t = labelledBy
-				.split(/\s+/)
-				.map((id) => byId(id)?.textContent ?? "")
-				.join(" ")
-				.trim();
-			if (t) return t;
-		}
+		const aria = print(el, "aria");
+		if (aria) return aria;
 		const tag = tagOf(el);
 		if (tag === "input" || tag === "textarea" || tag === "select") {
 			const f = field(el);
@@ -1267,10 +1280,11 @@ export function pageSnapshot(
 		}
 		const tag = tagOf(el);
 		const f = field(el);
+		const name = nameOf(el);
 		const node: Record<string, unknown> = {
 			ref,
 			role: roleOf(el),
-			name: nameOf(el).slice(0, 120),
+			name: name.slice(0, 120),
 			x: Math.round(b.left + b.width / 2),
 			y: Math.round(b.top + b.height / 2),
 			width: Math.round(b.width),
@@ -1300,7 +1314,8 @@ export function pageSnapshot(
 		if (states.length && !node.states) node.states = states;
 		if (at.frame) node.frame = at.frame.slice(0, 120);
 		nodes.push(node);
-		const m = { role: node.role as string, name: node.name as string, ctx: rowText(el), alike: false };
+		// A truncated name alone cannot prove that a rebuilt control is the same one.
+		const m = { role: node.role as string, name: name.length <= 120 ? name : "", ctx: rowText(el), alike: false };
 		meta.delete(ref);
 		meta.set(ref, m);
 		const key = `${m.role}\u0000${m.name}\u0000${m.ctx}`;
@@ -1330,7 +1345,7 @@ export function pageSnapshot(
 					out.cut = true;
 					return;
 				}
-				if (roleOf(el) === role && nameOf(el).slice(0, 120) === name && isVisible(el)) out.push(el);
+				if (roleOf(el) === role && nameOf(el) === name && isVisible(el)) out.push(el);
 			}
 			for (const el of Array.from(root.querySelectorAll("*"))) {
 				const sr = (el as Element & { shadowRoot?: ShadowRoot | null }).shadowRoot;

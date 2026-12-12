@@ -9,7 +9,7 @@ installFakeChrome();
 const { crossOriginFrames, frameTag, splitFrameRef } = await import("../src/browser/frames.ts");
 /** A rule that bars no frame, as the side panel's does. */
 const open = () => undefined;
-const { refLive } = await import("../src/browser/page.ts");
+const { refLive, elementCode, snapshot } = await import("../src/browser/page.ts");
 
 test("a frame ref is the frame's tag and the ref inside it; a top-page ref is not split", () => {
 	const tag = frameTag("D9EB0E2832BA70621CD63AE11B150CE9");
@@ -1547,4 +1547,69 @@ test("review r1 first-F3: type into a frame ref refuses before any key when its 
 	assert.ok(!sent.some((c) => c.method === "Input.dispatchKeyEvent" || c.method === "Input.insertText"), "no key or text went out");
 	const pasted = await clickInFrame(49, () => ({ moved: true, pressed: "" }), "type", { text: "secret words", paste: true });
 	assert.match(String(pasted.result?.message), /did not reach it: nothing in its frame got it .* Nothing was pasted/);
+});
+
+test("snapshot uses the referenced label in the control's own tree and falls back to aria-label", async (t) => {
+	const { button, labels, read } = labelledPage(t);
+	button["aria-label"] = "More";
+	assert.equal((await read()).name, "More Project A");
+	labels.set("action", button);
+	button["aria-labelledby"] = "action project project";
+	assert.equal((await read()).name, "More Project A");
+	labels.clear();
+	assert.equal((await read()).name, "More");
+	// A shadow root must not borrow a label with the same id from the outer document.
+	button.getRootNode = () => ({ getElementById: () => null });
+	button.ownerDocument.getElementById = () => ({ textContent: "Wrong project" });
+	delete button["aria-label"];
+	assert.equal((await read()).name, "Menu");
+});
+
+test("a reused button whose external label changes needs a new ref before acting", async (t) => {
+	const { page, labels, read } = labelledPage(t);
+	const old = await read();
+	const resolve = (ref) => vm.runInContext(`(() => { ${elementCode({ ref })} return el; })()`, page);
+	assert.equal(resolve(old.ref).tagName, "BUTTON");
+	labels.set("project", { textContent: "Project B" });
+	assert.throws(() => resolve(old.ref), /now shows something else.*read_page/);
+	const fresh = await read();
+	assert.notEqual(fresh.ref, old.ref);
+	assert.equal(fresh.name, "More Project B");
+	assert.equal(resolve(fresh.ref).tagName, "BUTTON");
+});
+
+function labelledPage(t) {
+	const page = crossPage();
+	const labels = new Map([["action", { textContent: "More" }], ["project", { textContent: " Project   A " }]]);
+	const button = { ...page.document.querySelectorAll("*")[0], tagName: "BUTTON", "aria-labelledby": "action project", textContent: "Menu",
+		getAttribute(name) { return this[name] ?? null; } };
+	page.document.getElementById = (id) => labels.get(id) ?? null;
+	page.document.querySelectorAll = () => [button];
+	t.mock.method(chrome.tabs, "get", async () => ({ url: "https://shop.example/" }));
+	const send = chrome.debugger.sendCommand;
+	t.after(() => { chrome.debugger.sendCommand = send; });
+	fakeTab(83, { trees: {}, evaluate: async (_, expression) => {
+		const result = await vm.runInContext(expression, page);
+		if (!result.ok) throw new Error(result.error);
+		return result.value;
+	} });
+	return { page, button, labels, read: async () => (await snapshot(83, { filter: "interactive" })).nodes[0] };
+}
+
+test("the display limit cannot make two long project labels share a ref", async (t) => {
+	const { page, button, labels, read } = labelledPage(t);
+	const prefix = "Project ".repeat(20);
+	labels.set("project", { textContent: prefix + "A" });
+	const old = await read();
+	labels.set("project", { textContent: prefix + "B" });
+	assert.throws(() => vm.runInContext(`(() => { ${elementCode({ ref: old.ref })} })()`, page), /now shows something else/);
+	const fresh = await read();
+	assert.equal(old.name, fresh.name);
+	assert.equal(fresh.name.length, 120);
+	assert.notEqual(fresh.ref, old.ref);
+	button.isConnected = false;
+	const replacement = { ...button, isConnected: true };
+	page.document.querySelectorAll = () => [replacement];
+	labels.set("project", { textContent: prefix + "C" });
+	assert.throws(() => vm.runInContext(`(() => { ${elementCode({ ref: fresh.ref })} })()`, page), /read_page/);
 });
