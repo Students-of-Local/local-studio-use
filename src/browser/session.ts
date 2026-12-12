@@ -230,7 +230,7 @@ async function mutateTable<T>(fn: (tx: TableTx) => T | Promise<T>): Promise<T> {
 }
 
 /** Read the table under the lock (no write): a decision that must not race a writer. */
-function readTableLocked<T>(fn: (table: SessionTable) => T): Promise<T> {
+function readTableLocked<T>(fn: (table: SessionTable) => T | Promise<T>): Promise<T> {
 	return withTableLock(async () => fn(await readTable()));
 }
 
@@ -1097,17 +1097,22 @@ export class BrowserSession {
 				return false;
 			}
 		}
-		const done = touch(tabId);
-		try {
-			await chrome.tabs.remove(tabId);
-		} catch {
-			agentTouching.delete(tabId);
-			throw new TabStateError(
-				`Could not confirm that tab ${tabId} closed. Check tabs_context for the remaining tabs before trying again.`,
-			);
-		}
-		done();
-		return true;
+		// A release or another end can finish during tabs.get. Serialize the final decision with handoff.
+		return readTableLocked(async (table) => {
+			const owner = table[this.id];
+			if (this.ended || !owner?.tabIds.includes(tabId) || (ending && owner.loose?.includes(tabId))) return false;
+			const done = touch(tabId);
+			try {
+				await chrome.tabs.remove(tabId);
+			} catch {
+				agentTouching.delete(tabId);
+				throw new TabStateError(
+					`Could not confirm that tab ${tabId} closed. Check tabs_context for the remaining tabs before trying again.`,
+				);
+			}
+			done();
+			return true;
+		});
 	}
 
 	async closeTab(tabId: number): Promise<void> {
@@ -1149,6 +1154,8 @@ export class BrowserSession {
 			throw err;
 		}
 		await mutateTable(({ table }) => {
+			// A second end may resume after a new session has already reused this id.
+			if (this.ended) return;
 			delete table[this.state.id];
 			this.ended = true;
 		});

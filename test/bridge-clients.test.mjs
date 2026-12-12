@@ -471,6 +471,7 @@ for (const method of ["tabs.close", "session.end"]) {
 		const b = (await call("tabs.create")).result.tabId;
 		const group = fake.groupOf(b);
 		const params = method === "tabs.close" ? { tabId: b } : { close: true };
+		if (method === "session.end") assert.equal((await call("tabs.select", { tabId: a })).result.tabId, a);
 		const attempts = [];
 		const remove = chrome.tabs.remove;
 		const get = chrome.tabs.get;
@@ -491,6 +492,9 @@ for (const method of ["tabs.close", "session.end"]) {
 		const whole = method === "session.end";
 		assert.deepEqual(attempts, whole ? [a, b] : [b]);
 		assert.equal(fake.groupOf(b), group);
+		const persisted = Object.values(fake.table()).find((s) => s.tabIds.includes(b));
+		assert.deepEqual(persisted.tabIds, whole ? [b] : [a, b]);
+		if (whole) assert.equal(persisted.currentTabId, undefined);
 		assert.equal((await call("tabs.context")).error?.code, "interrupted");
 		blocked = false;
 		assert.deepEqual((await call("tabs.context")).result.tabs.map((tab) => tab.tabId), whole ? [b] : [a, b]);
