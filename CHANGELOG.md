@@ -53,7 +53,6 @@
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
 ### Fixed
-- `vm list` checks guests in parallel and marks unresponsive guests as `unknown` instead of `down`.
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
@@ -62,6 +61,7 @@
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
 - Failed Mac computer steps now say whether to retry and which window to read first.
+- `vm list` checks guests in parallel and marks unresponsive guests as `unknown` instead of `down`.
 
 ## [1.4.1] - 2026-11-25
 

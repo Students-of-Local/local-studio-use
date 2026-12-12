@@ -264,7 +264,9 @@ function guestFixture(t) {
 	return { add, list, seen };
 }
 
-test("vm list distinguishes a stopped guest from an inconclusive status", async (t) => {
+const noUnixSockets = process.platform === "win32" ? "guest helpers use Unix sockets" : false;
+
+test("vm list distinguishes a stopped guest from an inconclusive status", { skip: noUnixSockets }, async (t) => {
 	const { add, list, seen } = guestFixture(t);
 	assert.deepEqual(await list(), []);
 	const session = await add("a", (s) => s.end('{"ok":true,"state":"running","boot":"session"}\n'));
@@ -288,27 +290,34 @@ test("vm list distinguishes a stopped guest from an inconclusive status", async 
 	assert.doesNotMatch(plain, /private text/);
 });
 
-test("vm list overlaps at most eight probes and keeps name order when replies race", async (t) => {
+test("vm list overlaps at most eight probes and keeps name order when replies race", { skip: noUnixSockets }, async (t) => {
 	const { add, list, seen } = guestFixture(t);
-	let busy = 0;
-	let peak = 0;
 	const names = [..."abcdefghijkl"];
+	const pending = [];
+	const reply = (s) => s.end('{"ok":true,"state":"running"}\n');
 	for (const name of [...names].reverse()) {
 		await add(name, (socket) => {
-			peak = Math.max(peak, ++busy);
-			setTimeout(() => {
-				busy--;
-				socket.end('{"ok":true,"state":"running"}\n');
-			}, name === "a" ? 40 : 10);
+			if (seen.length > 8) return reply(socket);
+			pending.push(socket);
+			if (pending.length === 8) {
+				// Keep the first batch open together, then deliberately answer in reverse order.
+				for (const waiting of pending.reverse()) reply(waiting);
+			}
 		});
 	}
-	const rows = await list();
+	const timer = t.mock.method(globalThis, "setTimeout");
+	const result = list();
+	// Each request starts a deadline before yielding to the socket. A ninth must wait.
+	const deadlines = timer.mock.calls.map((call) => call.arguments[1]);
+	timer.mock.restore();
+	const rows = await result;
+	assert.deepEqual(deadlines, Array(8).fill(2000));
 	assert.deepEqual(rows.map((r) => r.name), names);
+	assert.ok(rows.every((r) => r.state === "running"));
 	assert.deepEqual(seen.sort(), names);
-	assert.ok(peak > 1 && peak <= 8, `peak concurrent probes: ${peak}`);
 });
 
-test("vm list times out a silent or trickling helper and still shows a ready guest", { timeout: 15000 }, async (t) => {
+test("vm list times out a silent or trickling helper and still shows a ready guest", { skip: noUnixSockets, timeout: 15000 }, async (t) => {
 	const { add, list } = guestFixture(t);
 	let forced = false;
 	for (const name of ["a", "b"]) {
