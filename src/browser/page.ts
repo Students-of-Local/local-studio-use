@@ -349,14 +349,19 @@ export function refLive(el: Element): boolean {
  * label attributes, link target and, for anything but a text field, its first 80 characters
  * of text. A list that reuses a row's node for another row changes it. Self-contained.
  */
-function refPrint(el: Element, part?: "aria"): string {
+function refPrint(el: Element, part?: "label"): string {
 	const a = (n: string) => el.getAttribute(n) ?? "";
 	// Snapshots and later actions inject this function separately. Read the same name in both,
 	// even when only the text of a label outside a reused button has changed.
 	const ids = a("aria-labelledby");
 	const aria = a("aria-label").trim();
+	const tag = el.tagName.toLowerCase();
+	// The browser resolves both wrapping and explicit labels in tree order, including
+	// duplicate IDs where only one field actually belongs to a label.
+	const native =
+		!aria && (tag === "input" || tag === "textarea" || tag === "select") ? (el as HTMLInputElement).labels : null;
 	let label = "";
-	if (ids) {
+	if (ids || native?.length) {
 		const root = el.getRootNode() as Document | ShadowRoot;
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
@@ -369,6 +374,11 @@ function refPrint(el: Element, part?: "aria"): string {
 			while (pending.length) {
 				const node = pending.pop();
 				if (!node) break;
+				// The wrapped field separates words without contributing its value or options.
+				if (node === el && node !== target) {
+					parts.push(" ");
+					continue;
+				}
 				if (node === " " || node.nodeType === 3) {
 					parts.push(node === " " ? node : (node.textContent ?? ""));
 					continue;
@@ -417,9 +427,9 @@ function refPrint(el: Element, part?: "aria"): string {
 			.join(" ")
 			.replace(/\s+/g, " ")
 			.trim();
+		if (!label && native?.length) label = Array.from(native, alternative).join(" ").replace(/\s+/g, " ").trim();
 	}
-	if (part === "aria") return label || aria;
-	const tag = el.tagName.toLowerCase();
+	if (part === "label") return label || aria;
 	const role = a("role");
 	const editable =
 		tag === "input" ||
@@ -1019,19 +1029,11 @@ export function pageSnapshot(
 		return "generic";
 	};
 	const nameOf = (el: Element): string => {
-		const root = el.getRootNode() as Document | ShadowRoot;
-		const aria = print(el, "aria");
-		if (aria) return aria;
+		const label = print(el, "label");
+		if (label) return label;
 		const tag = tagOf(el);
 		if (tag === "input" || tag === "textarea" || tag === "select") {
 			const f = field(el);
-			const id = el.id;
-			if (id) {
-				const label = root.querySelector(`label[for="${CSS.escape(id)}"]`);
-				if (label?.textContent?.trim()) return label.textContent.trim();
-			}
-			const parentLabel = el.closest("label");
-			if (parentLabel?.textContent?.trim()) return parentLabel.textContent.trim();
 			if (tag === "input" && (f.type === "checkbox" || f.type === "radio")) {
 				// No label of its own (TodoMVC's item toggle). Text a person would call its name, best first.
 				const clean = (t: string | null | undefined) => (t ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
