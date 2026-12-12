@@ -103,3 +103,38 @@ for (const id of ids) {
 		}
 	});
 }
+
+const computerGuide = readFileSync(join(plugins, "computer-use", "skills", "computer-use", "SKILL.md"), "utf8");
+const calls = new Map([...computerGuide.matchAll(/`(computer_\w+|more_tools) (\{[^`]*\})`/g)].map(([, tool, args]) => [tool, args]));
+
+test("computer-use: a Mac click can yield to a busy window and read the same window", () => {
+	const example = (tool) => {
+		assert.ok(calls.has(tool), `missing runnable ${tool} example`);
+		return JSON.parse(calls.get(tool));
+	};
+	assert.deepEqual(example("computer_status"), {});
+	assert.deepEqual(example("computer_windows"), {});
+	const click = example("computer_click");
+	assert.equal(click.wait, 0);
+	assert.deepEqual(example("computer_snapshot"), { window: click.window });
+
+	// Feed just the arguments to the synthetic helper. A valid click reaches its read-only refusal.
+	const input = ["click", "snapshot"].map((name, id) =>
+		JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: example(`computer_${name}`) } }),
+	);
+	const reply = execFileSync(process.execPath, [join(here, "helpers", "fake-hands.mjs"), "mcp"], {
+		input: input.join("\n") + "\n",
+		encoding: "utf8",
+		env: { FAKE_HANDS_ACCESS: "read_only" },
+	});
+	const codes = reply.trim().split("\n").map((line) => JSON.parse(JSON.parse(line).result.content[0].text).error.code);
+	assert.deepEqual(codes, ["permission_denied", "window_not_found"]);
+	assert.doesNotMatch(computerGuide, /never take focus/i);
+	for (const field of ["in_use", "complete", "done", "may_land"]) assert.ok(computerGuide.includes(`\`${field}\``), field);
+	assert.deepEqual(example("more_tools"), { name: "computer_run_steps" });
+});
+
+test("computer-use: the optional guest examples only list and inspect a running guest", () => {
+	const examples = [...computerGuide.matchAll(/`local-studio-browser vm ([^`]+)`/g)].map(([, args]) => args);
+	assert.deepEqual(examples, ["list --json", "exec build -- uname -s"]);
+});
