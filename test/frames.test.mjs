@@ -1794,3 +1794,19 @@ test("an ARIA reference to an ancestor includes the button's own text", async (t
 	assert.throws(() => resolve(old.ref), /now shows something else/);
 	assert.equal((await read()).name, "Remove Project B");
 });
+
+test("revealing a native label retires the select ref but a hidden ARIA target still names it", async (t) => {
+	let hidden = true;
+	const extra = { textContent: "Backup", hasAttribute: (key) => key === "hidden" && hidden };
+	const { field, read, resolve } = nativeField(t, [{ textContent: "Plan" }, extra]);
+	Object.assign(field, { tagName: "SELECT", selectedOptions: [{ label: "Basic" }] });
+	const old = await read();
+	assert.equal(old.name, "Plan");
+	hidden = false;
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Plan Backup");
+	hidden = true;
+	field["aria-labelledby"] = "explicit";
+	field.getRootNode = () => ({ getElementById: (id) => id === "explicit" ? extra : null });
+	assert.equal((await read()).name, "Backup");
+});

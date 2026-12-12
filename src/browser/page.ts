@@ -394,7 +394,7 @@ function refPrint(el: Element, part?: "label"): string {
 					style?.display === "none" ||
 					style?.visibility === "hidden" ||
 					style?.visibility === "collapse";
-				if (child === target) includeHidden = hidden;
+				if (child === target && !wrappedField) includeHidden = hidden;
 				else if (hidden && !includeHidden) continue;
 				// Adjacent inline text stays joined. A block separates what comes before and after it.
 				const display = style?.display;
