@@ -8,3 +8,8 @@ this page keeps timing out when I load it, can you see what's happening
 grab the latest posts from my signed-in feed tab
 make this site dark every time I open it
 hide the shorts and the sidebar on youtube for good
+open these two pages in a new tab group and leave my other tabs alone
+switch back to the first tab and count the links with a page script
+run JavaScript in the background tab I picked
+give me the draft tab and close the other tabs from this task
+close the group you opened for this task
