@@ -169,7 +169,7 @@ extension HandsRouter {
         /// route; one Donovan brought forward is not blamed.
         func frontFailure() -> HandsError? { frontVerdict(w, kind: kind, spanFront(), events: tap.snapshot) }
         func stop() -> HandsError? {
-            if cancelled() { return HandsError(.timeout, "the caller stopped waiting", suggestion: "Read the element back before trying again.", retry: .never) }
+            if cancelled() { return .uncertainAction("The caller stopped waiting.", window: Int(w.id)) }
             return AgentAccessGate.actingRefusal(mode: access) ?? frontFailure()
         }
 
