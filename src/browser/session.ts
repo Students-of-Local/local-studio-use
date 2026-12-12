@@ -1098,9 +1098,17 @@ export class BrowserSession {
 			}
 		}
 		// A release or another end can finish during tabs.get. Serialize the final decision with handoff.
-		return readTableLocked(async (table) => {
+		let moved: chrome.tabs.Tab | undefined;
+		const removed = await readTableLocked(async (table) => {
 			const owner = table[this.id];
 			if (this.ended || !owner?.tabIds.includes(tabId) || (ending && owner.loose?.includes(tabId))) return false;
+			// The tab can move or finish closing while we wait for another writer.
+			const latest = await tabExists(tabId, true);
+			if (!latest) return true;
+			if (isAgentSession(owner.id) && owner.grouped?.includes(tabId) && latest.groupId !== owner.groupId) {
+				moved = latest;
+				return false;
+			}
 			const done = touch(tabId);
 			try {
 				await chrome.tabs.remove(tabId);
@@ -1113,6 +1121,8 @@ export class BrowserSession {
 			done();
 			return true;
 		});
+		if (moved) await this.userTook(tabId, moved);
+		return removed;
 	}
 
 	async closeTab(tabId: number): Promise<void> {
@@ -1129,8 +1139,10 @@ export class BrowserSession {
 		await this.refresh();
 		const tabs: number[] = [];
 		const removed = new Set<number>();
+		const original = this.tabIds;
+		const started = this.state.createdAt;
 		try {
-			for (const id of this.tabIds) {
+			for (const id of original) {
 				await detachTab(id, true);
 				const loose = this.isLoose(id);
 				if (options.close && !loose) {
@@ -1156,7 +1168,9 @@ export class BrowserSession {
 		await mutateTable(({ table }) => {
 			// A second end may resume after a new session has already reused this id.
 			if (this.ended) return;
-			delete table[this.state.id];
+			const stored = table[this.id];
+			if (stored && stored.createdAt === started && stored.tabIds.every((id) => original.includes(id)))
+				delete table[this.id];
 			this.ended = true;
 		});
 		this.forget();
