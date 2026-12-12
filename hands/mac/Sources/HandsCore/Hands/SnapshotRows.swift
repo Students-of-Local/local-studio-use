@@ -145,8 +145,12 @@ public enum SnapshotRows {
 
     /// The two lines a full read starts with: what was read, and how to act on a row.
     public static func header(snapshot: String, window: UInt32, title: String, app: String, refs: Int) -> String {
-        "snapshot \(snapshot) · window \(window) \(quoted(title)) (\(app)) · \(refs) refs\n"
-            + "act by row number {\"ref\":\"5\"} or full ref @\(snapshot):e5"
+        heading(snapshot: snapshot, window: window, title: title, app: app, refs: refs)
+            + "\nact by row number {\"ref\":\"5\"} or full ref @\(snapshot):e5"
+    }
+
+    private static func heading(snapshot: String, window: UInt32, title: String, app: String, refs: Int) -> String {
+        "snapshot \(snapshot) · window \(window) \(quoted(title)) (\(app)) · \(refs) refs"
     }
 
     /// The rows a query keeps: those whose role, name or value contains one of its `|`-separated words (any case),
@@ -169,16 +173,19 @@ public enum SnapshotRows {
                               notes: [String] = [], query: String?, max: Int?, also: String = "") -> String {
         let q = (query ?? "").trimmingCharacters(in: .whitespaces)
         let picked = select(rows, query: q)
+        let limit = Swift.max(1, max ?? defaultMax)
+        let fullRef = "use full ref @\(snapshot):eN for row [N]"
         var lines: [String]
-        if q.isEmpty {
+        if q.isEmpty, picked.count > limit {
+            lines = [heading(snapshot: snapshot, window: window, title: title, app: app, refs: refs), fullRef]
+        } else if q.isEmpty {
             lines = [header(snapshot: snapshot, window: window, title: title, app: app, refs: refs)]
         } else if picked.isEmpty {
             lines = ["snapshot \(snapshot) · window \(window) · no row matches \(quoted(q)) (\(rows.count) rows in all). Try one shorter word, or snapshot without query."]
         } else {
-            lines = ["snapshot \(snapshot) · window \(window) · query \(quoted(q)): \(picked.count) of \(rows.count) rows"]
+            lines = ["snapshot \(snapshot) · window \(window) · query \(quoted(q)): \(picked.count) of \(rows.count) rows · \(fullRef)"]
         }
         lines += notes.map { "note: " + $0 }
-        let limit = Swift.max(1, max ?? defaultMax)
         lines += picked.prefix(limit).map { rows[$0].line }
         if picked.count > limit { lines.append(truncated(shown: limit, total: picked.count, window: window, query: q, also: also)) }
         return lines.joined(separator: "\n")
@@ -273,8 +280,6 @@ public struct SnapshotRowsMemory: Sendable {
         public var view = View.full
         /// The order the session's reads were made in.
         var seq = 0
-        /// Row number to row key, for comparing two snapshots' row N.
-        var keys: [Int: String] { Dictionary(rows.compactMap { r in r.number.map { ($0, r.key) } }, uniquingKeysWith: { a, _ in a }) }
         func row(_ n: Int) -> SnapshotRows.Row? { rows.first { $0.number == n } }
     }
 
@@ -286,7 +291,7 @@ public struct SnapshotRowsMemory: Sendable {
 
     private var last: [String: Read] = [:]
     private var recent: [String: [Read]] = [:]
-    /// Per session: reads up to this one are not compared any more (a full read after a refusal), and the window a refusal
+    /// Per session: the first read to compare (a full read after a refusal), and the window a refusal
     /// asked the agent to read again.
     private var floor: [String: Int] = [:]
     private var needsRead: [String: UInt32] = [:]
@@ -364,10 +369,9 @@ public struct SnapshotRowsMemory: Sendable {
             let top = latest.rows.compactMap(\.number).max() ?? 0
             return .refused(code: .unknownRef, message: "row \(n) isn't in your latest snapshot \(latest.snapshot) of window \(latest.window) (its rows go up to \(top))", latest: latest)
         }
-        let key = latest.keys[n]
-        for earlier in list.dropLast().reversed() where now.timeIntervalSince(earlier.at) < Self.horizon && earlier.seq > (floor[session] ?? 0) {
+        for earlier in list.dropLast().reversed() where now.timeIntervalSince(earlier.at) < Self.horizon && earlier.seq >= (floor[session] ?? 0) {
             guard let other = earlier.row(n) else { continue }
-            if earlier.window != latest.window || earlier.keys[n] != key {
+            if earlier.window != latest.window || other.key != row.key {
                 return .refused(code: .staleBareRow,
                                 message: "row \(n) means \(row.flat) in your latest snapshot \(latest.snapshot) (window \(latest.window)), but \(other.flat) in snapshot \(earlier.snapshot) (window \(earlier.window)). Nothing was sent",
                                 latest: latest)
@@ -382,7 +386,7 @@ public struct SnapshotRowsMemory: Sendable {
             return HandsError(code, message, suggestion: "Call windows for the window id, then snapshot it and use its row numbers.", retry: .afterSnapshot,
                               nextCall: HandsError.call("windows", [:]))
         }
-        return HandsError(code, message, suggestion: "Read the window again with next_call, then act on a row it prints or on a full ref like @\(latest.snapshot):e5.",
+        return HandsError(code, message, suggestion: "Confirm the intended window and row. next_call reads window \(latest.window). If you meant another window, snapshot it instead. Use the full ref from the fresh read.",
                           retry: .afterSnapshot, nextCall: HandsError.call("snapshot", ["window": .int(Int(latest.window))]))
     }
 }
