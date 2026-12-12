@@ -1677,3 +1677,46 @@ test("a detached ref recovers only an exact name at the display limit", async (t
 	labels.set("project", { textContent: name });
 	assert.equal(resolve(old.ref), replacement);
 });
+
+test("adjacent inline label fragments stay joined until the page adds a space", async (t) => {
+	const { labels, read, resolve } = labelledPage(t);
+	const span = (textContent) => ({ nodeType: 1, localName: "span", textContent });
+	const parts = [span("Project"), span("A")];
+	labels.set("project", { childNodes: parts });
+	const old = await read();
+	parts.splice(1, 0, { nodeType: 3, textContent: " " });
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More ProjectA");
+	assert.equal((await read()).name, "More Project A");
+});
+
+test("a shadow label follows the populated slot and returns to fallback when empty", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	const assigned = [{ nodeType: 3, textContent: "Project A" }];
+	const slot = { nodeType: 1, localName: "slot", assignedNodes: () => assigned, childNodes: [{ nodeType: 3, textContent: "Default" }] };
+	const shadow = { getElementById: (id) => labels.get(id) };
+	button.getRootNode = () => shadow;
+	labels.set("project", { childNodes: [slot] });
+	const old = await read();
+	assigned[0].textContent = "Project B";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More Project A");
+	const fresh = await read();
+	assert.equal(fresh.name, "More Project B");
+	assigned.length = 0;
+	assert.throws(() => resolve(fresh.ref), /now shows something else/);
+	assert.equal((await read()).name, "More Default");
+});
+
+test("a referenced select names only the selected option and retires stale refs", async (t) => {
+	const { labels, read, resolve } = labelledPage(t);
+	const options = ["Project A", "Project B"].map((label) => ({ nodeType: 1, localName: "option", textContent: label, label }));
+	const select = { nodeType: 1, localName: "select", selectedIndex: 0, childNodes: options,
+		get selectedOptions() { return [options[this.selectedIndex]]; } };
+	labels.set("project", select);
+	const old = await read();
+	select.selectedIndex = 1;
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal(old.name, "More Project A");
+	assert.equal((await read()).name, "More Project B");
+});

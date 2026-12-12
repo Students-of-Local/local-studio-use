@@ -360,35 +360,53 @@ function refPrint(el: Element, part?: "aria"): string {
 		const root = el.getRootNode() as Document | ShadowRoot;
 		// ID references stay inside this document or shadow tree. A reference to the control
 		// itself contributes its own name, as in "Remove" followed by the project's name.
-		const hidden = (node: Element) => {
-			if (node.getAttribute?.("aria-hidden")?.toLowerCase() === "true" || node.hasAttribute?.("hidden")) return true;
-			const style = node.ownerDocument?.defaultView?.getComputedStyle(node);
-			return style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse";
-		};
 		const alternative = (target: Element) => {
 			// An explicitly referenced hidden label still names a control. Within a visible
 			// label, skip hidden subtrees and prefer an image's alt to its empty textContent.
-			const includeHidden = hidden(target);
+			let includeHidden = false;
 			const parts: string[] = [];
-			const pending: Node[] = [target];
+			const pending: (Node | " ")[] = [target];
 			while (pending.length) {
 				const node = pending.pop();
 				if (!node) break;
-				if (node.nodeType === 3) {
-					parts.push(node.textContent ?? "");
+				if (node === " " || node.nodeType === 3) {
+					parts.push(node === " " ? node : (node.textContent ?? ""));
 					continue;
 				}
 				if (node !== target && node.nodeType !== 1) continue;
 				const child = node as Element;
-				if (child !== target && !includeHidden && hidden(child)) continue;
-				if (child.localName === "script" || child.localName === "style") continue;
+				const tag = child.localName;
+				if (tag === "script" || tag === "style") continue;
+				const style = child.ownerDocument?.defaultView?.getComputedStyle(child);
+				const hidden =
+					child.getAttribute?.("aria-hidden")?.toLowerCase() === "true" ||
+					child.hasAttribute?.("hidden") ||
+					style?.display === "none" ||
+					style?.visibility === "hidden" ||
+					style?.visibility === "collapse";
+				if (child === target) includeHidden = hidden;
+				else if (hidden && !includeHidden) continue;
+				// Adjacent inline text stays joined. A block separates what comes before and after it.
+				const display = style?.display;
+				if (tag === "br" || (display && !["inline", "contents", "none"].includes(display))) {
+					parts.push(" ");
+					pending.push(" ");
+				}
 				const named = child.getAttribute?.("aria-label")?.trim();
-				if (named) parts.push(named);
-				else if (child.localName === "img") parts.push(child.getAttribute("alt") ?? "");
-				else if (!child.childNodes?.length) parts.push(child.textContent ?? "");
-				else for (let i = child.childNodes.length - 1; i >= 0; i--) pending.push(child.childNodes[i]);
+				if (tag === "select") {
+					for (const option of (child as HTMLSelectElement).selectedOptions ?? [])
+						parts.push(" ", option.getAttribute?.("aria-label")?.trim() || option.label, " ");
+				} else if (named) parts.push(named);
+				else if (tag === "img") parts.push(" ", child.getAttribute("alt") ?? "", " ");
+				else {
+					const assigned =
+						tag === "slot" ? (child as HTMLSlotElement).assignedNodes?.({ flatten: true }) : undefined;
+					const children = assigned?.length ? assigned : child.childNodes;
+					if (!children?.length) parts.push(child.textContent ?? "");
+					else for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+				}
 			}
-			return parts.join(" ");
+			return parts.join("");
 		};
 		// HTML ID references use ASCII whitespace. A nonbreaking space is part of the ID.
 		label = Array.from(new Set(ids.match(/[^\t\n\f\r ]+/g)))
