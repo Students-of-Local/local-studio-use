@@ -1079,17 +1079,21 @@ export class BrowserSession {
 		await chrome.tabs.ungroup(tabId).catch(() => undefined);
 	}
 
-	async closeTab(tabId: number): Promise<void> {
+	async closeTab(tabId: number): Promise<{ closed: boolean; released: boolean }> {
 		await this.refresh();
 		if (!this.state.tabIds.includes(tabId)) throw new Error(`Tab ${tabId} is not owned by this session`);
+		const loose = this.isLoose(tabId);
 		const done = touch(tabId);
 		await this.release(tabId);
-		try {
-			await chrome.tabs.remove(tabId);
-		} catch {
-			/* already closed */
+		if (!loose) {
+			try {
+				await chrome.tabs.remove(tabId);
+			} catch {
+				/* already closed */
+			}
 		}
 		done();
+		return { closed: !loose, released: loose };
 	}
 
 	/**

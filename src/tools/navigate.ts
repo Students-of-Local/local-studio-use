@@ -99,8 +99,11 @@ export class NavigateTool implements AgentTool<typeof navigateSchema, NavigateRe
 		}
 
 		if (args.closeTab !== undefined) {
-			await session.closeTab(Number(args.closeTab));
-			return { content: [{ type: "text", text: `Closed tab ${args.closeTab}` }], details: {} };
+			const outcome = await session.closeTab(Number(args.closeTab));
+			const text = outcome.released
+				? `Released shared user tab ${args.closeTab} without closing it`
+				: `Closed tab ${args.closeTab}`;
+			return { content: [{ type: "text", text }], details: {} };
 		}
 
 		if (args.showTab !== undefined) {
