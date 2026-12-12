@@ -3,7 +3,7 @@ import { unsafeSVG } from "lit/directives/unsafe-svg.js";
 import { LOCAL_STUDIO_MARK } from "./local-studio-svg.js";
 import { uniqueSvgIds } from "./svg-ids.js";
 
-/** Local Studio's mark at `size` pixels. Each copy gets its own gradient ids. */
+/** Local Studio's blue cloud at `size` pixels. */
 export function localStudioMark(size: number, className = ""): TemplateResult {
 	return html`<span
 		class="inline-block shrink-0 [&>svg]:block [&>svg]:w-full [&>svg]:h-full ${className}"

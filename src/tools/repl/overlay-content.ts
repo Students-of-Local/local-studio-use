@@ -1,4 +1,4 @@
-import { LOCAL_STUDIO_MARK_MONO } from "../../components/local-studio-svg.js";
+import { LOCAL_STUDIO_MARK } from "../../components/local-studio-svg.js";
 
 /**
  * The bar's look: the side panel's own tokens, the default preset's light and dark palettes (src/appearance/palettes.ts),
@@ -10,7 +10,6 @@ const BAR_CSS = `
 	--fg: #1f1418;
 	--muted: #76655f;
 	--border: #eadfd0;
-	--mark: #b8512a;
 	--ring: #b8512a;
 	--danger: #b3261e;
 	--on-danger: #ffffff;
@@ -22,7 +21,6 @@ const BAR_CSS = `
 		--fg: #f3ebdd;
 		--muted: #9e8d89;
 		--border: #2a1d23;
-		--mark: #dc6f42;
 		--ring: #dc6f42;
 		--danger: #f26b6b;
 		--on-danger: #000000;
@@ -35,7 +33,7 @@ const BAR_CSS = `
 	width: max-content; max-width: min(560px, calc(100vw - 32px));
 	background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
 	font: 500 14px/20px ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif; }
-.mark { flex: none; display: block; width: 20px; height: 20px; color: var(--mark); }
+.mark { flex: none; display: block; width: 20px; height: 20px; }
 .mark svg { display: block; width: 20px; height: 20px; }
 .text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .text b { font-weight: 600; }
@@ -76,7 +74,7 @@ export function createOverlayScript(taskName: string): string {
 	// The bar: Local Studio's mark and name with the task on one line, clipped (the whole task on hover), and Stop.
 	const toolbar = document.createElement('div');
 	toolbar.className = 'bar';
-	toolbar.innerHTML = '<span class="mark" aria-hidden="true">' + ${JSON.stringify(LOCAL_STUDIO_MARK_MONO)} +
+	toolbar.innerHTML = '<span class="mark" aria-hidden="true">' + ${JSON.stringify(LOCAL_STUDIO_MARK)} +
 		'</span><span class="text" role="status"><b>Local Studio</b><span class="task"></span></span>' +
 		'<button type="button" aria-label="Stop the script Local Studio is running">Stop</button>';
 	const task = ${JSON.stringify(taskName)};

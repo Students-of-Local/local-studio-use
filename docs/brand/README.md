@@ -1,8 +1,8 @@
 # Brand
 
-The mark is one ember with two drops pulling away from it: a thread and the subagents it fans out, still joined while they work. While Local Studio works, the drops orbit the core, split off and flow back in. At rest the mark holds the shape in `mark.svg`.
+Local Studio uses a blue circle with a cloud cut out of it. The background shows through the cloud and around the circle.
 
-<p align="center"><img src="mark.svg" width="160" alt="The Local Studio mark: a large amber drop joined to two smaller drops"></p>
+<p align="center"><img src="mark.svg" width="160" alt="Local Studio blue cloud"></p>
 
 ## Files
 
@@ -24,11 +24,11 @@ The mark is one ember with two drops pulling away from it: a thread and the suba
 | Wine (second glow) | `#E06690` | `#A8345F` |
 | Text | `#F3EBDD` | `#1F1418` |
 
-The mark's own fill runs from gold `#FFF4D6` through amber `#E58A4E` to wine `#7A2448`, and is the same in both appearances.
+The mark stays `#346BF1` in both appearances. Keep the 525 by 525 viewBox and the even-odd fill rule from the
+Local Studio site’s `public/images/favicon.svg`. The panel and script bar use the full color mark.
 
 ## Motion
 
-- The mark moves only while something runs (a turn, a tool, a page loading) and stops when it is done.
-- Reduce Motion shows the mark at rest. A hidden or covered window stops the animation.
+- The cloud stays still.
 - The window glows faintly amber behind the composer, a little brighter while a thread works. It never moves.
 - The composer gets an amber edge while its thread works.

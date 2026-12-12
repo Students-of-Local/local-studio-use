@@ -24,6 +24,7 @@
   `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
+- The extension icons, side panel and script bar now use Local Studio’s blue cloud.
 - Browser reads long tables faster and measures only the requested controls on later ranked pages.
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
