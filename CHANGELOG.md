@@ -19,6 +19,9 @@
   ready-made changes (YouTube, X, Reddit), Hide something, and every saved change with its own switch. Decision D73.
 - Site changes are kept outside the browser, so a new profile starts with them. The helper writes `~/.local-studio/browser/sites.json`;
   `local-studio-browser sites` lists, turns off and removes them, and Settings > Sites exports and imports them. Scripts always arrive off.
+- Browser and computer use releases are published here, with GitHub build attestations.
+  A pushed `browser-v<x.y.z>` tag runs `.github/workflows/browser-release.yml` (darwin-arm64, linux-x64, linux-arm64, the extension zip and
+  `SHA256SUMS`), and `RELEASE_REPO` is Students-of-Local/local-studio-use, so `install --release` checks attestations against it.
 
 ### Changed
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.

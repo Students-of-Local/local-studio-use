@@ -1,9 +1,12 @@
 # Updates
 
-The Local Studio app carries the helper and the extension and updates them with the rest of the app: there,
-`local-studio-browser update` answers "Local Studio updates this with the app." and changes nothing. Releases of the helper
-alone aren't published. The rest of this page is for a copy built from source and for a folder made with
-`cli/scripts/package-release.mjs`.
+Releases of browser and computer use are published from this repository as its `browser-v<x.y.z>` releases.
+`.github/workflows/browser-release.yml` builds each one from its tag with `scripts/package-release.mjs`: an archive for
+darwin-arm64, linux-x64 and linux-arm64 (the helper, the extension and the computer-use helper), the extension zip and
+`SHA256SUMS`, each with a build provenance attestation. Windows isn't built there yet. The Local Studio app and the
+T3 Code plugin install these releases with `local-studio-browser install --release` (A release install, below). A copy
+an app carries inside itself, without `build-info.json` beside it, updates with that app: there `local-studio-browser update`
+answers "Local Studio updates this with the app." and changes nothing.
 
 It updates from the side panel. The native host checks once a day; the panel shows
 "Update available" with an **Update now** button; the update runs, and the extension reloads
@@ -201,7 +204,7 @@ answer no and use `git pull`, `./scripts/setup-siblings.sh`, `npm run build` and
 
 ## What an update checks before it touches a file
 
-1. **The release list.** It reads the `browser-v<version>` tags of baney75/local-studio and takes the highest version
+1. **The release list.** It reads the `browser-v<version>` tags of Students-of-Local/local-studio-use and takes the highest version
    on the channel that has a non-draft release, counting only releases that carry a `local-studio-browser-<version>` asset. To update in
    place it needs `local-studio-browser-<version>.zip`, `SHA256SUMS` and `SHA256SUMS.minisig`, and refuses a
    release without all three. A release `.github/workflows/browser-release.yml` built has per-OS archives
