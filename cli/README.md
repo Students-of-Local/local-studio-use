@@ -12,8 +12,10 @@ Nothing listens on the network. The browser spawns the native host; the host own
 socket in `/tmp/local-studio-browser-<user>/` (0700 directory, 0600 socket) that only your
 user can reach. The client refuses sockets and directories it does not own.
 
-Browser closes unused background tabs two minutes after the last local client leaves and its calls finish.
-Reconnect to reset the timer. Sleep may delay cleanup. A host outage alone leaves the group open.
+Two minutes after the last temporary local client disconnects and its calls finish, Browser closes
+unused background tabs it can still identify as its own. Reconnecting resets the timer. A sleeping
+browser can delay cleanup. A host outage alone leaves the group open. If your client stays connected
+between tasks, close each disposable tab with `tabs_close` when its task ends.
 Keep a tab by viewing it or dragging it out. Keep the group with `mcp --session research`,
 `LOCAL_STUDIO_BROWSER_SESSION` or `sessions rename <old> research`. Use `session_end` with `{"close":true}`
 only when every tab in the group can go, including tabs from earlier work.
