@@ -1133,9 +1133,12 @@ export class BrowserSession {
 
 	/**
 	 * End the session: close its tabs (`close`; never the user's own, loose ones) or hand them to the user, and
-	 * forget it. A client still holding it opens a fresh one on its next call; `notice` tells that agent why.
+	 * forget it. For a close, `tabs` lists only confirmed closures. `kept` lists tabs we left alone.
+	 * A client still holding it opens a fresh one on its next call; `notice` tells that agent why.
 	 */
-	async end(options: { close?: boolean; notice?: string } = {}): Promise<{ tabs: number[]; closed: boolean }> {
+	async end(
+		options: { close?: boolean; notice?: string } = {},
+	): Promise<{ tabs: number[]; closed: boolean; kept?: number[] }> {
 		await this.refresh();
 		const tabs: number[] = [];
 		const removed = new Set<number>();
@@ -1150,8 +1153,12 @@ export class BrowserSession {
 					removed.add(id);
 				} else {
 					const done = touch(id);
-					await this.ungroup(id, loose);
-					done();
+					try {
+						await this.ungroup(id, loose);
+					} finally {
+						done();
+					}
+					if (options.close) continue;
 				}
 				tabs.push(id);
 			}
@@ -1169,13 +1176,23 @@ export class BrowserSession {
 			// A second end may resume after a new session has already reused this id.
 			if (this.ended) return;
 			const stored = table[this.id];
-			if (stored && stored.createdAt === started && stored.tabIds.every((id) => original.includes(id)))
-				delete table[this.id];
+			if (stored && stored.createdAt === started) {
+				// A concurrent open belongs to the next task. Forget only the original group.
+				const keep = (id: number) => !original.includes(id);
+				stored.tabIds = stored.tabIds.filter(keep);
+				if (!stored.tabIds.length) delete table[this.id];
+				else {
+					stored.grouped = stored.grouped?.filter(keep);
+					stored.loose = stored.loose?.filter(keep);
+					fixCurrent(stored);
+				}
+			}
 			this.ended = true;
 		});
 		this.forget();
 		if (options.notice) await addNotice(this.state.id, options.notice);
-		return { tabs, closed: Boolean(options.close) };
+		const kept = options.close ? original.filter((id) => !removed.has(id)) : [];
+		return { tabs, closed: Boolean(options.close), ...(kept.length ? { kept } : {}) };
 	}
 
 	/** The stored session with this id, without creating one; undefined when there is none. */
