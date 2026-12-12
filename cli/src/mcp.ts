@@ -39,6 +39,7 @@ import { HAS_SKILLS, Skills } from "./skills.ts";
 import { firecrawlCrawl, firecrawlMap, pageMarkdown } from "./firecrawl.ts";
 import { capCrawl, capJson, capOutput, fitSnapshot, MARKDOWN_CHARS, passwordHandoff, type RankCounts, rankedSlice, rankNote, sliceText, VALUE_CHARS } from "./output-cap.ts";
 import { searxSearch } from "./searx.ts";
+import { localSearch } from "./local-search.ts";
 import { VERSION } from "./version.ts";
 import { COMPUTER_INSTRUCTION, COMPUTER_STATUS_TOOL, type ComputerClient, grantsText, HANDS_COMMAND, handsHowTo, LOCAL_COMPUTER_INSTRUCTION, LocalComputer, ONLY_COMPUTER_INSTRUCTION } from "./computer.ts";
 import { COMMAND_NAME, COMPILED, RELEASE_BUILD } from "./self.ts";
@@ -1299,7 +1300,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		(args) => library(() => cite(args.citekey, args.style)),
 	);
 
-	// Web search and scrape: self-hosted SearXNG / Firecrawl only (no Google cookies, no api.firecrawl.dev).
+	// Only local, unscoped clients may use the optional loopback provider.
+	const localSearchUrl = remote ? undefined : envVar("LSS_URL");
 	async function webtool<T>(fn: () => Promise<T> | T): Promise<{ content: Content[]; isError?: boolean }> {
 		try {
 			return { content: text(await fn()) };
@@ -1317,7 +1319,9 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		"search",
 		{
 			title: "Search the web",
-			description: "Self-hosted SearXNG (SEARXNG_URL). Prefer over Google in the browser. Example: {\"query\":\"site:example.com report\"}",
+			description: localSearchUrl
+				? 'Local Studio Search. Use query and limit only. Example: {"query":"site:example.com report"}'
+				: "Self-hosted SearXNG (SEARXNG_URL). Prefer over Google in the browser. Example: {\"query\":\"site:example.com report\"}",
 			inputSchema: {
 				query: z.string().describe("Query (site:, filetype: ok)"),
 				categories: z.string().optional().describe("general, news, science, ..."),
@@ -1325,7 +1329,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 				limit: z.number().int().optional().describe("Max results (default 10)"),
 			},
 		},
-		(args) => webtool(() => searxSearch(args.query, { categories: args.categories, language: args.language, limit: args.limit })),
+		(args) => webtool(() => localSearchUrl ? localSearch(localSearchUrl, args) : searxSearch(args.query, args)),
 	);
 	server.registerTool(
 		"page_markdown",
