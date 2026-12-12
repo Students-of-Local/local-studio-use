@@ -136,6 +136,8 @@ interface ClientState {
 	/** Group label: the agent, then the project or session name ("claude · local-studio-browser"). */
 	label?: string;
 	meta?: SessionMeta;
+	/** A named peer joined before this group's first browser call. */
+	keepNext?: true;
 	/** For a default (auto) session moved to "-2": the key and name it wanted, for when it frees up. */
 	wanted?: { key: string; name: string };
 	/** The client named no session: a one-shot command (`local-studio-browser status`), whose key no later client can ask for. */
@@ -204,12 +206,27 @@ function sessionIdFor(client: HostClientConnected["client"], clientId: string): 
 	return `bridge-${name}-${key}`;
 }
 
+function sharing(key: string): ClientState[] {
+	return [...clients.values(), ...draining].filter((c) => c.sessionKey === key);
+}
+
+function shouldKeep(peers: ClientState[]): boolean {
+	return peers.some((c) => c.keepNext || c.meta?.keepOnDisconnect);
+}
+
 async function getSession(state: ClientState): Promise<BrowserSession> {
 	// Ended by the user, the CLI or the agent itself: the next call starts a fresh session (same
 	// name, new group), which also carries the notice saying why.
 	if (state.session?.ended) state.session = undefined;
 	if (!state.session) {
-		state.session = await BrowserSession.open(state.sessionKey, state.label ?? state.name, undefined, state.meta);
+		const session = await BrowserSession.open(state.sessionKey, state.label ?? state.name, undefined, state.meta);
+		// Check after open too: a named peer may have joined while storage was pending.
+		const peers = sharing(state.sessionKey);
+		if (shouldKeep(peers)) {
+			if (!session.record.keepOnDisconnect) await session.setMeta({ keepOnDisconnect: true });
+			for (const c of peers) delete c.keepNext;
+		}
+		state.session = session;
 	}
 	return state.session;
 }
@@ -259,11 +276,17 @@ async function onClientConnected(msg: HostClientConnected): Promise<void> {
 	// The client reconnects under the name it got, so a reload can't hand it another agent's tabs.
 	if (state.wanted && sessionName) assign(state, key, sessionName);
 	clients.set(msg.clientId, state);
+	// Maintenance clients open no session. Carry a shared name only until the first
+	// group opens, even if the named client leaves before making a browser call.
+	const peers = sharing(key);
+	if (shouldKeep(peers) && !peers.some((c) => c.session && !c.session.ended)) {
+		for (const c of peers) c.keepNext = true;
+	}
 	// A socket may reconnect and leave again during a sweep. Drain its cancellation too.
 	if (!state.unnamed)
 		state.queue = clientLifetime(key, temporary ? "resume" : "keep", liveSessions).then(
 			() => undefined,
-			() => undefined,
+			() => trace("could not update cleanup on connect"),
 		);
 	// Sessions open lazily on the first browser call: maintenance clients (status, debug,
 	// reload, allow) never touch tabs and must not leave session records behind.
@@ -272,6 +295,7 @@ async function onClientConnected(msg: HostClientConnected): Promise<void> {
 
 /** Point a client at a session and tell it the name to reconnect with. */
 function assign(state: ClientState, key: string, name: string): void {
+	if (state.sessionKey !== key) delete state.keepNext;
 	state.sessionKey = key;
 	if (state.meta) state.meta.name = name;
 	send({ type: "event", clientId: state.clientId, event: "session_assigned", data: { session: name } });

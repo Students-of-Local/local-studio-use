@@ -57,6 +57,8 @@ interface PersistedSession extends SessionMeta {
 	homeTabId?: number;
 	/** Last time a tool touched the session (ms since epoch); drives cleanup of abandoned sessions. */
 	lastUsedAt?: number;
+	/** Veto only: an old deadline we could not erase from session storage on reconnect. */
+	cancelledDeparture?: number;
 	/**
 	 * Tabs handed back to the user (tab id -> ms since epoch). Reconcile's group scan must not
 	 * re-adopt one that is still in the group while release ungroups it.
@@ -375,6 +377,9 @@ function protectTab(id: number): void {
 export function watchAgentTabs(): void {
 	tabOrigin.clear();
 	chrome.tabs.onActivated.addListener(({ tabId }) => protectTab(tabId));
+	// Moving a whole group between windows can leave every tab's group id unchanged.
+	chrome.tabs.onDetached.addListener(protectTab);
+	chrome.tabs.onAttached.addListener(protectTab);
 	chrome.tabs.onRemoved.addListener((id) => {
 		tabOrigin.delete(id);
 		void chrome.storage.session.remove(createdKey(id)).catch(() => undefined);
@@ -385,6 +390,10 @@ export function watchAgentTabs(): void {
 	});
 }
 
+// A host can drop while cancellation is still queued or storage is unavailable.
+// Never treat that loss of the live client as permission to use the old deadline.
+const cancelling = new Set<string>();
+
 /** Serialize reconnect with departure, including a reconnect that never calls a tool. */
 export function clientLifetime(id: string, mode: "resume" | "keep" | number, live: LiveSessions): Promise<boolean> {
 	if (mode === "keep")
@@ -392,10 +401,17 @@ export function clientLifetime(id: string, mode: "resume" | "keep" | number, liv
 			if (table[id]) table[id].keepOnDisconnect = true;
 			return false;
 		});
+	if (mode === "resume") cancelling.add(id);
 	return withTableLock(async () => {
 		const key = departureKey(id);
 		if (mode === "resume") {
-			await chrome.storage.session.remove(key);
+			try {
+				await chrome.storage.session.remove(key);
+			} catch {
+				// Retry once, then overwrite the stale deadline if removing it still fails.
+				await chrome.storage.session.remove(key).catch(() => chrome.storage.session.set({ [key]: null }));
+			}
+			cancelling.delete(id);
 			return false;
 		}
 		const s = (await readTable())[id];
@@ -407,7 +423,22 @@ export function clientLifetime(id: string, mode: "resume" | "keep" | number, liv
 			if (live.has(id)) return false;
 			await chrome.storage.session.set({ [key]: mode });
 		}
+		cancelling.delete(id);
 		return true;
+	}).catch(async (error) => {
+		if (mode === "resume") {
+			// If all session writes failed, protect a cold worker too. A local record
+			// can veto a specific timer, never authorize a close.
+			await mutateTable(async ({ table }) => {
+				const s = table[id];
+				if (!s) return;
+				const key = departureKey(id);
+				const data = await chrome.storage.session.get(key).catch(() => undefined);
+				if (!data) s.keepOnDisconnect = true;
+				else if (typeof data[key] === "number") s.cancelledDeparture = data[key];
+			});
+		}
+		throw error;
 	});
 }
 
@@ -423,12 +454,13 @@ async function closeDeparted(owner: string, id: number, live: LiveSessions): Pro
 		const data = await chrome.storage.session.get([createdKey(id), departureKey(owner)]);
 		const proof = data[createdKey(id)] as CreatedTab | undefined;
 		const due = data[departureKey(owner)];
+		if (s.cancelledDeparture !== undefined && s.cancelledDeparture === due) return false;
 		if (proof?.owner !== owner || proof.group !== s.groupId || proof.window !== s.windowId) return false;
 		const tab = await chrome.tabs.get(id);
 		if (tab.id !== id || tab.groupId !== proof.group || tab.windowId !== proof.window) return false;
 		if (tab.active !== false || tab.pinned !== false || tab.audible) return false;
 		if (!Number.isFinite(proof.accessed) || tab.lastAccessed !== proof.accessed) return false;
-		if (tabOrigin.get(id) === "claimed" || live.has(owner, id)) return false;
+		if (tabOrigin.get(id) === "claimed" || cancelling.has(owner) || live.has(owner, id)) return false;
 		// A direct session with no bridge client retains the old blank-only sweep.
 		if (s.agent ? !(typeof due === "number" && due <= Date.now()) : !isBlankUrl(tab.url ?? tab.pendingUrl))
 			return false;

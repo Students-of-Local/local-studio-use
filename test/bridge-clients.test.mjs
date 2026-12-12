@@ -4,6 +4,7 @@
 // client is using.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { pruneSessions as coldPrune } from "../src/browser/session.ts?ctx=cold";
 import { installFakeChrome } from "./fake-chrome.mjs";
 
 async function startBridge(fake = installFakeChrome()) {
@@ -117,6 +118,30 @@ test("cleanup preserves legacy, remote, named and renamed sessions including new
 	for (const id of keep) assert.ok(fake.hasTab(id), "protected tab " + id);
 });
 
+test("cleanup honors a shared name before lazy creation in either disconnect order, for that group only", async (t) => {
+	const { fake, connect, leave, create, request, advance } = await cleanupFixture(t);
+	const keep = [];
+	for (const [first, last] of [["named", "temp"], ["temp", "named"]]) {
+		connect("temp", first, { named: false });
+		connect("named", first, { named: true });
+		keep.push(await create("temp"));
+		assert.equal(fake.table()["bridge-claude-" + first].keepOnDisconnect, true, "the first tab is protected");
+		await leave(first);
+		await leave(last);
+	}
+	connect("a", "reuse", { named: false });
+	connect("b", "reuse", { named: true });
+	await leave("b");
+	keep.push(await create("a"));
+	assert.equal(fake.table()["bridge-claude-reuse"].keepOnDisconnect, true, "a name survives until the first call");
+	assert.equal((await request("a", "session.end")).error, undefined);
+	const next = await create("a");
+	await leave("a");
+	await advance(120_000);
+	for (const id of keep) assert.ok(fake.hasTab(id), "kept named group tab " + id);
+	assert.equal(fake.hasTab(next), false, "the next group is temporary again");
+});
+
 test("cleanup rechecks a returning owner during the final tab read and retries a refused close", async (t) => {
 	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
 	connect("a", "proc", { named: false });
@@ -218,6 +243,73 @@ test("cleanup protects a direct group move even if the final lookup returns a st
 	await advance(120_000);
 	assert.ok(fake.hasTab(id), "the positive group change takes precedence over the stale read");
 	assert.ok(fake.hasTab(early), "a move before the group reply also cancels cleanup");
+});
+
+test("cleanup vetoes cross-window group moves during a stale lookup and after a round trip", async (t) => {
+	const { fake, connect, leave, create, advance } = await cleanupFixture(t);
+	connect("a", "windows", { named: false });
+	const [detached, attached, back] = await Promise.all([create("a"), create("a"), create("a")]);
+	await leave("a");
+	const move = async (id, destination, event) => {
+		const previous = (await get(id)).windowId;
+		await chrome.tabs.update(id, { windowId: destination });
+		for (const fn of chrome.tabs[event].listeners) fn(id, { oldWindowId: previous, newWindowId: destination });
+	};
+	const get = chrome.tabs.get;
+	await move(back, 2, "onDetached");
+	await move(back, 1, "onAttached");
+	chrome.tabs.get = async (id) => {
+		const stale = await get(id);
+		if (id !== back) await move(id, 2, id === detached ? "onDetached" : "onAttached");
+		return stale;
+	};
+	await advance(120_000);
+	for (const id of [detached, attached, back]) assert.ok(fake.hasTab(id), "moved tab " + id);
+});
+
+test("cleanup cannot reuse an old deadline if reconnect cancellation fails and the host drops", async (t) => {
+	const { fake, port, connect, leave, create, settle, advance } = await cleanupFixture(t);
+	const ids = [];
+	const attempts = { busy: 0, stuck: 0, blocked: 0 };
+	for (const key of Object.keys(attempts)) {
+		connect(key, key, { named: false });
+		ids.push(await create(key));
+		await leave(key);
+	}
+	const storage = chrome.storage.session;
+	const remove = storage.remove;
+	const set = storage.set;
+	storage.set = async (values) => {
+		if ("agent-left:bridge-claude-blocked" in values) throw new Error("writes unavailable");
+		return set(values);
+	};
+	storage.remove = async (key) => {
+		for (const name of Object.keys(attempts))
+			if (key === "agent-left:bridge-claude-" + name && (++attempts[name] === 1 || name !== "busy")) throw new Error("busy");
+		return remove(key);
+	};
+	for (const name of Object.keys(attempts)) connect(name, name, { named: false });
+	await settle();
+	for (const fn of port.onDisconnect.listeners) fn();
+	await advance(180_000);
+	for (const id of ids) assert.ok(fake.hasTab(id), "a host outage is not a new departure");
+	assert.deepEqual(attempts, { busy: 2, stuck: 2, blocked: 2 });
+	assert.equal(fake.session()["agent-left:bridge-claude-stuck"], null, "invalidate the deadline across worker restarts");
+	assert.equal(typeof fake.session()["agent-left:bridge-claude-blocked"], "number", "the old timer still exists");
+	storage.remove = remove;
+	storage.set = set;
+	await coldPrune(new Set()); // A separate worker with no in-memory cancellation state.
+	for (const id of ids) assert.ok(fake.hasTab(id), "a worker restart cannot revive a cancelled timer");
+	const next = fake.ports.at(-1);
+	for (const name of Object.keys(attempts)) {
+		next.deliver({ type: "client_connected", clientId: name, client: { name: "claude", session: name, named: false } });
+		next.deliver({ type: "client_disconnected", clientId: name });
+	}
+	await settle();
+	await advance(119_999);
+	for (const id of ids) assert.ok(fake.hasTab(id));
+	await advance(1);
+	for (const id of ids) assert.equal(fake.hasTab(id), false);
 });
 
 test("cleanup retries a failed deadline write without restarting the grace", async (t) => {
