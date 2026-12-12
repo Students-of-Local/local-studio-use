@@ -1720,3 +1720,93 @@ test("a referenced select names only the selected option and retires stale refs"
 	assert.equal(old.name, "More Project A");
 	assert.equal((await read()).name, "More Project B");
 });
+
+function nativeField(t, labels) {
+	const { page, button: field, read, resolve } = labelledPage(t);
+	Object.assign(field, { tagName: "INPUT", type: "text", textContent: "", labels, value: "" });
+	delete field["aria-labelledby"];
+	return { page, field, read, resolve };
+}
+
+test("native labels name one field together and retire a ref when only the second one changes", async (t) => {
+	const suffix = { textContent: " Code " };
+	const { field, read, resolve } = nativeField(t, [{ textContent: "Postal" }, suffix]);
+	const old = await read();
+	assert.equal(old.name, "Postal Code");
+	field.value = "98101";
+	assert.equal(resolve(old.ref), field);
+	suffix.textContent = "District";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	const fresh = await read();
+	assert.equal(fresh.name, "Postal District");
+	assert.notEqual(fresh.ref, old.ref);
+	assert.equal(resolve(fresh.ref), field);
+});
+
+test("native labels exclude the wrapped control and follow ARIA precedence", async (t) => {
+	const label = { childNodes: [] };
+	const { field, read, resolve } = nativeField(t, [label]);
+	Object.assign(field, { tagName: "TEXTAREA", textContent: "Original draft" });
+	label.childNodes = [{ nodeType: 3, textContent: "Company" }, field, { nodeType: 3, textContent: "name" }];
+	assert.equal((await read()).name, "Company name");
+	field["aria-label"] = "Organization";
+	const named = await read();
+	label.childNodes[0].textContent = "Other";
+	assert.equal(named.name, "Organization");
+	assert.equal(resolve(named.ref), field);
+});
+
+test("native labels must match in full before a detached field can inherit the ref", async (t) => {
+	const { page, field, read, resolve } = nativeField(t, [{ textContent: "Postal" }, { textContent: "Code" }]);
+	const old = await read();
+	field.isConnected = false;
+	const replacement = { ...field, labels: [{ textContent: "Postal" }, { textContent: "District" }], isConnected: true };
+	page.document.querySelectorAll = () => [replacement];
+	assert.throws(() => resolve(old.ref), /read_page/);
+	replacement.labels[1].textContent = "Code";
+	assert.equal(resolve(old.ref), replacement);
+});
+
+test("native labels beyond the display limit still distinguish reused fields", async (t) => {
+	const label = { textContent: "Project ".repeat(20) + "A" };
+	const { read, resolve } = nativeField(t, [label]);
+	const old = await read();
+	label.textContent += "B";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, old.name);
+});
+
+test("native labels do not transfer to an unrelated field sharing the same id", async (t) => {
+	const { field, page, read } = nativeField(t, []);
+	Object.assign(field, { id: "duplicate", placeholder: "Second" });
+	page.document.querySelector = () => ({ textContent: "First" });
+	assert.equal((await read()).name, "Second");
+});
+
+test("an ARIA reference to an ancestor includes the button's own text", async (t) => {
+	const { button, labels, read, resolve } = labelledPage(t);
+	Object.assign(button, { nodeType: 1, localName: "button", textContent: "Remove", "aria-labelledby": "group" });
+	const project = { nodeType: 3, textContent: " Project A" };
+	labels.set("group", { childNodes: [button, project] });
+	const old = await read();
+	assert.equal(old.name, "Remove Project A");
+	project.textContent = " Project B";
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Remove Project B");
+});
+
+test("revealing a native label retires the select ref but a hidden ARIA target still names it", async (t) => {
+	let hidden = true;
+	const extra = { textContent: "Backup", hasAttribute: (key) => key === "hidden" && hidden };
+	const { field, read, resolve } = nativeField(t, [{ textContent: "Plan" }, extra]);
+	Object.assign(field, { tagName: "SELECT", selectedOptions: [{ label: "Basic" }] });
+	const old = await read();
+	assert.equal(old.name, "Plan");
+	hidden = false;
+	assert.throws(() => resolve(old.ref), /now shows something else/);
+	assert.equal((await read()).name, "Plan Backup");
+	hidden = true;
+	field["aria-labelledby"] = "explicit";
+	field.getRootNode = () => ({ getElementById: (id) => id === "explicit" ? extra : null });
+	assert.equal((await read()).name, "Backup");
+});

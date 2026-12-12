@@ -52,6 +52,7 @@
   be the `browser/` folder of local-studio; one of baney75/local-studio keeps updating from its own remote.
 
 ### Fixed
+- Browser tools read all labels on a form field and stop if a reused field changes its name.
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
 - Failed Mac computer steps now say whether to retry and which window to read first.
