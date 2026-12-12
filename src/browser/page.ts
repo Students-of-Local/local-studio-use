@@ -349,7 +349,12 @@ export function refLive(el: Element): boolean {
  * label attributes, link target, action caption and a text sample for other non-editable
  * nodes. A list reusing a row's node for another row changes it. Self-contained.
  */
-function refPrint(el: Element, info?: { label?: string }, labelOnly = false): string {
+function refPrint(
+	el: Element,
+	info?: { label?: string },
+	labelOnly = false,
+	rowHashes?: WeakMap<Element, string>,
+): string {
 	const a = (n: string) => el.getAttribute(n) ?? "";
 	// Snapshots and later actions inject this function separately. Read the same name in both,
 	// even when only the text of a label outside a reused button has changed.
@@ -536,8 +541,8 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 		for (let k = 0; k < t.length; k++) h = Math.imul(h ^ t.charCodeAt(k), 0x01000193) >>> 0;
 		return h;
 	};
-	let rowHash = "";
-	if (row) {
+	let rowHash = row && rowHashes?.get(row);
+	if (row && rowHash === undefined) {
 		const typed = (n: Node | null) => {
 			for (let p = n?.parentElement; p && p !== row; p = p.parentElement)
 				if ((p as HTMLElement).isContentEditable || roleOf(p) === "textbox") return true;
@@ -551,6 +556,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 			h = Math.imul(hashText(h, t) ^ 32, 0x01000193) >>> 0;
 		}
 		rowHash = h.toString(36);
+		rowHashes?.set(row, rowHash);
 	}
 	const compact = (name: string) =>
 		name.length > 120 ? name.slice(0, 120) + hashText(0x811c9dc5, name).toString(36) : name;
@@ -568,7 +574,7 @@ function refPrint(el: Element, info?: { label?: string }, labelOnly = false): st
 		nestedCaptions.length ? compact(JSON.stringify(nestedCaptions)) : text,
 		key(el),
 		key(row),
-		rowHash,
+		rowHash ?? "",
 	]);
 }
 
@@ -1069,8 +1075,7 @@ export function pageSnapshot(
 			selectedIndex?: number;
 			options?: ArrayLike<{ text: string }>;
 		};
-	const isVisible = (el: Element) => {
-		const r = el.getBoundingClientRect();
+	const isVisible = (el: Element, r = el.getBoundingClientRect()) => {
 		if (r.width === 0 || r.height === 0) return false;
 		const style = (el.ownerDocument.defaultView ?? window).getComputedStyle(el);
 		return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
@@ -1252,28 +1257,32 @@ export function pageSnapshot(
 	const nodes: unknown[] = [];
 	// Listed controls with an id, by tag and look: two in rows with the same text are twins (below).
 	const looks = new Map<string, Array<[string, Element]>>();
-	// Elements in the viewport first, then the rest in document order: on long pages the
-	// cap used to be spent on navigation chrome above the fold and the content was cut.
-	const inView: Array<{ el: Element; at: Root }> = [];
-	const offView: Array<{ el: Element; at: Root }> = [];
-	const box = (el: Element, at: Root) => {
-		const r = el.getBoundingClientRect();
+	// Reuse each measurement within this read only. A later slice uses the held order
+	// but measures its own controls again, with the current frame transforms.
+	const measure = (el: Element, at: Root, r = el.getBoundingClientRect()) => {
 		const left = at.dx + at.sx * r.left;
 		const top = at.dy + at.sy * r.top;
 		const width = r.width * at.sx;
 		const height = r.height * at.sy;
 		const onScreen = top + height > 0 && top < window.innerHeight && left + width > 0 && left < window.innerWidth;
-		return { left, top, width, height, onScreen };
+		return { el, at, left, top, width, height, onScreen };
 	};
-	const place = (el: Element, at: Root) => {
-		if (!isVisible(el)) return;
-		(box(el, at).onScreen ? inView : offView).push({ el, at });
+	type Item = ReturnType<typeof measure>;
+	const collect = () => {
+		const inView: Item[] = [],
+			offView: Item[] = [];
+		const place = (el: Element, at: Root) => {
+			const r = el.getBoundingClientRect();
+			if (!isVisible(el, r)) return;
+			const item = measure(el, at, r);
+			(item.onScreen ? inView : offView).push(item);
+		};
+		for (const at of roots)
+			for (const el of Array.from(at.root.querySelectorAll(selector))) if (!cross.has(el)) place(el, at);
+		// A frame Local Studio can't look into (another site) is still listed.
+		for (const { el, at } of crossFrames) place(el, at);
+		return inView.concat(offView);
 	};
-	for (const at of roots)
-		for (const el of Array.from(at.root.querySelectorAll(selector))) if (!cross.has(el)) place(el, at);
-	// A frame Local Studio can't look into (another site) is still listed, so the agent knows it's there.
-	for (const { el, at } of crossFrames) place(el, at);
-	let order = [...inView, ...offView];
 	// Ranked (read_page's interactive look): what the agent can act on now comes first. The focused
 	// control and an open dialog's, then the viewport's, then within a screen of it, then the rest;
 	// a control something else covers is left out (a click on it would land on the cover) and counted.
@@ -1288,7 +1297,9 @@ export function pageSnapshot(
 		w.__localStudioRanked && typeof w.__localStudioRanked === "object" ? w.__localStudioRanked : undefined
 	) as Kept | undefined;
 	const offset = rank ? Math.max(0, Math.floor(rank.offset) || 0) : 0;
-	if (rank && (offset > 0 || rank.snapshot)) {
+	const continuing = rank && (offset > 0 || rank.snapshot);
+	let order: Item[] = continuing ? [] : collect();
+	if (continuing) {
 		if (!kept || !Array.isArray(kept.order) || (rank.snapshot !== undefined && kept.id !== rank.snapshot))
 			throw new Error(
 				`Offset ${offset} is from ${rank.snapshot ? `read ${rank.snapshot}` : "a read"} this page no longer has: call read_page {"filter":"interactive"} again from the top.`,
@@ -1299,13 +1310,12 @@ export function pageSnapshot(
 		// starts there whatever was skipped, so no control comes twice and none is missed.
 		const rootOf = new Map(roots.map((at) => [at.root as Node, at]));
 		const span = kept.order.slice(offset, offset + maxNodes);
-		order = [];
 		positions = [];
 		span.forEach((held, i) => {
 			const el = held instanceof WeakRef ? held.deref() : undefined;
 			const at = el && rootOf.get(el.getRootNode());
 			if (el && at && live(el)) {
-				order.push({ el, at });
+				order.push(measure(el, at));
 				positions?.push(offset + i);
 			}
 		});
@@ -1327,19 +1337,18 @@ export function pageSnapshot(
 			focus = deeper;
 		}
 		const DIALOG = "[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]";
-		const tiers: Array<Array<{ el: Element; at: Root }>> = [[], [], [], []];
+		const tiers: Item[][] = [[], [], [], []];
 		let covered = 0;
 		for (const item of order) {
-			const b = box(item.el, item.at);
 			const tier =
 				item.el === focus || item.el.closest(DIALOG)
 					? 0
-					: b.onScreen
+					: item.onScreen
 						? 1
-						: b.top + b.height > -vh && b.top < 2 * vh
+						: item.top + item.height > -vh && item.top < 2 * vh
 							? 2
 							: 3;
-			if (b.onScreen && item.el !== focus && !cross.has(item.el)) {
+			if (item.onScreen && item.el !== focus && !cross.has(item.el)) {
 				const p = rank.point(item.el);
 				// Local Studio's own in-use veil is not the page's: it doesn't hide a control from the agent.
 				if ("cover" in p && !(rank.veil && p.cover.split(/[ (]/)[0] === rank.veil)) {
@@ -1363,13 +1372,15 @@ export function pageSnapshot(
 		ranked = { ...counts, offset: 0, snapshot: id };
 	}
 	const alikeGroups = new Map<string, Array<{ alike: boolean }>>();
-	for (const { el, at } of order) {
+	// Controls in one row share its text hash. Action checks never reuse it.
+	const rowHashes = new WeakMap<Element, string>();
+	for (const b of order) {
 		if (nodes.length >= maxNodes) break;
-		const b = box(el, at);
+		const { el, at } = b;
 		// The same element keeps its ref; one that now shows something else (a reused list
 		// row) gets a new one, and its old ref stops resolving.
 		const info = {};
-		const fp = print(el, info);
+		const fp = print(el, info, false, rowHashes);
 		let ref = refOf.get(el);
 		if (ref && prints.get(ref) !== fp) {
 			// A change report's look (keepStale) is not the agent reading the page: the old ref
