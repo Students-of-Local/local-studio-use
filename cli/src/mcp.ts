@@ -70,7 +70,9 @@ interface ContextResult {
 }
 
 /** tabs_context as a few short lines: the session, any news, then one line per tab. */
-export function formatContext(ctx: ContextResult): string {
+export function formatContext(ctx: ContextResult, small = false, allowed?: ReadonlySet<string>): string {
+	const can = (tool: string) => !allowed || allowed.has(tool);
+	const via = (tool: string) => can(MORE_TOOLS) && can(tool);
 	const lines: string[] = [];
 	ctx = { ...ctx, tabs: ctx.tabs ?? [] };
 	const s = ctx.session;
@@ -80,9 +82,26 @@ export function formatContext(ctx: ContextResult): string {
 		lines.push(`Session ${s.name} | group "${g.title}"${state ? ` (${state})` : ""} | ${ctx.tabs.length} tab${ctx.tabs.length === 1 ? "" : "s"}`);
 	}
 	for (const n of ctx.notices ?? []) lines.push(`News: ${n}`);
-	if (ctx.tabs.length === 0) lines.push("No tabs yet: navigate opens one in your group.");
+	if (ctx.tabs.length === 0) {
+		const opening = small ? "The first navigate opens your group in the background." : "navigate opens one in your group.";
+		lines.push(can("navigate") ? `No tabs yet: ${opening}` : "No tabs yet.");
+	}
 	for (const t of ctx.tabs) lines.push(`${t.current ? "*" : " "} ${t.tabId} ${JSON.stringify(t.title)} ${t.url}${t.inGroup === false ? " (outside your group)" : ""}`);
-	if (ctx.tabs.length && !ctx.tabs.some((t) => t.current)) lines.push("No current tab: tabs_select one, or navigate.");
+	const current = ctx.tabs.find((t) => t.current);
+	if (ctx.tabs.length && !current) {
+		const options = [!small && can("tabs_select") && "tabs_select one", can("navigate") && "navigate"].filter(Boolean);
+		lines.push(!small && options.length ? `No current tab: ${options.join(", or ")}.` : "No current tab.");
+	}
+	if (small && ctx.tabs.length) {
+		// Only interpolate ids supplied by the bridge. Titles and page content are untrusted.
+		const group = ctx.tabs.filter((t) => t.inGroup !== false);
+		const other = via("tabs_select") && group.find((t) => !t.current);
+		const tabId = (other || group.find((t) => t.current) || group[0])?.tabId;
+		if (other) lines.push(`Switch with more_tools {"name":"tabs_select","arguments":{"tabId":${tabId}}}`);
+		if (tabId !== undefined && via("run_js")) lines.push(`Read the title in an isolated script with more_tools {"name":"run_js","arguments":{"tabId":${tabId},"code":"document.title"}}`);
+		if (via("tabs_create")) lines.push('Open another background tab with more_tools {"name":"tabs_create","arguments":{"url":"https://example.com"}}');
+		if (via("session_end")) lines.push('Hand off the group with more_tools {"name":"session_end","arguments":{"close":false}}. Use true only if every tab is disposable.');
+	}
 	return lines.join("\n");
 }
 
@@ -557,7 +576,8 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 			const bare = cb as (...a: unknown[]) => unknown;
 			const handler = skillLines ? skillLines.wrap(String(name), bare) : bare;
 			const traced = tracer ? tracer.wrap(String(name), handler) : handler;
-			if (name === "run_js") return register(name, config, traced, ...rest);
+			// The dispatcher calls the wrapped tool below. Only that tool knows whether this is an offset read.
+			if (name === "run_js" || name === MORE_TOOLS) return register(name, config, traced, ...rest);
 			return register(name, config, (...a: unknown[]) => {
 				lastValue = undefined;
 				return traced(...a);
@@ -611,7 +631,7 @@ export function createMcpServer(options: McpServerOptions = {}): { server: McpSe
 		},
 		async () => {
 			try {
-				return { content: text(formatContext((await client.call("tabs.context")) as ContextResult)) };
+				return { content: text(formatContext((await client.call("tabs.context")) as ContextResult, small, allowedTools)) };
 			} catch (err) {
 				return errorResult(err);
 			}

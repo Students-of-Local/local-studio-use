@@ -25,7 +25,9 @@
 
 ### Changed
 - The browser skills show how to switch tabs, read page data and close only the tabs from a task.
+- The extension icons, side panel and script bar now use Local Studio’s blue cloud.
 - Browser reads long tables faster and measures only the requested controls on later ranked pages.
+- Small agents get tab shortcuts and can read long script results without running the script again.
 - Browser tools now find and fill plain text editors and fields with a bare `contenteditable` attribute.
 - Linux hands cuts per-action desktop scans, adds click effect probes, table coords, and `snapshot { root }`.
 - Browser clicks, fills, and page reads finish faster with fewer per-action round trips. The settle probe runs through `runLib`, `veilTag` caches session misses, `settle` enables Network once per debugger session, and `get_page_text` detects PDFs inline.
@@ -57,6 +59,7 @@
 - Mac Computer rejects malformed text and conflicting step arguments before any action runs.
 - Mac actions that time out now tell you to check the result without repeating the action.
 - Browser tools reject old button references when an image label or submit caption changes.
+- Browser stops before following a rebuilt link to a different destination.
 - Browser tools read all labels on a form field and stop if a reused field changes its name.
 - Browser tools use the full referenced label and retire old refs when a button changes its target.
 - Remote setup stops waiting for relay and Cloudflare checks when the verification time runs out.
