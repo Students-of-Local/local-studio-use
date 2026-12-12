@@ -2102,12 +2102,13 @@ test("controls share a row hash only during a read, and an action checks the row
 	const first = await read();
 	assert.equal(first.nodes.length, 40);
 	const initial = walks;
+	for (const i of [0, 1, 20, 21]) assert.equal(resolve(first.nodes[i].ref), buttons[i]);
 	rows[0].textContent = "Gamma";
-	assert.throws(() => resolve(first.nodes[0].ref), /now shows something else/);
-	assert.equal(resolve(first.nodes[20].ref), buttons[20]);
+	for (const i of [0, 1]) assert.throws(() => resolve(first.nodes[i].ref), /now shows something else/);
+	for (const i of [20, 21]) assert.equal(resolve(first.nodes[i].ref), buttons[i]);
 	walks = 0;
 	const second = await read();
-	assert.notEqual(first.nodes[0].ref, second.nodes[0].ref);
-	assert.equal(first.nodes[20].ref, second.nodes[20].ref);
+	for (const i of [0, 1]) assert.notEqual(first.nodes[i].ref, second.nodes[i].ref);
+	for (const i of [20, 21]) assert.equal(first.nodes[i].ref, second.nodes[i].ref);
 	assert.deepEqual([initial, walks], [2, 2]);
 });
