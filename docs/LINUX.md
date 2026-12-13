@@ -56,7 +56,7 @@ get_page_text has heading: true
 
 $ LOCAL_STUDIO_BROWSER_E2E_CHROMIUM=~/.local/bin/helium node cli/test/headless-probe.mjs
 platform: linux x64
-browser: /home/baney75/.local/bin/helium
+browser: ~/.local/bin/helium
 mcp server: local-studio-browser 1.1.10
 mcp tools: 48
 navigate: {"tabId":454148282,"url":"http://127.0.0.1:39345/probe/","title":"Probe","changes":{"page":"new page; read_page lists it"}}

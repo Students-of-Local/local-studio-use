@@ -1,0 +1,6 @@
+# Third-party upstream pi-mono documentation quote containing upstream maintainer path.
+docs/prompts.md:/Users/badlogic/
+# Synthetic test fixtures verifying macOS case-insensitive path rules and RFC 6598 Tailscale blocking.
+cli/test/file-rules.test.mjs:/Users/Me/
+cli/test/*.test.mjs:100\.(64\.(0\.1|0\.9|1\.2)|101\.102\.103)
+test/privacy.test.mjs:100\.101\.102\.103
