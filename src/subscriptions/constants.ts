@@ -44,7 +44,7 @@ export const SIWC = {
 
 /**
  * GitHub Copilot through the Copilot SDK with Local Studio's own OAuth App (registered by
- * baney75, device flow on, no client secret issued). Source:
+ * Students-of-Local, device flow on, no client secret issued). Source:
  * https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/github-oauth (read 2026-10-28).
  */
 export const COPILOT = {

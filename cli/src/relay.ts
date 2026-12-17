@@ -1,6 +1,6 @@
 /**
  * The relay route (remote.json `route: "relay"`): a public https://<name>.<subdomain>.workers.dev address on the person's own free
- * Cloudflare account, with no domain and nothing listening on this machine. The relay Worker comes from baney75/local-studio-tunnels
+ * Cloudflare account, with no domain and nothing listening on this machine. The relay Worker comes from Students-of-Local/local-studio-tunnels
  * (relay/); the vendored client (relay-client.ts) dials it from here and carries serve's paths to 127.0.0.1:<port>.
  * `remote relay run` is what the relay service runs, the way `remote cloudflare run` runs cloudflared.
  */

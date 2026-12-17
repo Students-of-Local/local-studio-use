@@ -528,7 +528,7 @@ const verbs = {
 		if (rightClick(args))
 			throw new HandsError(
 				"outside_agent_workspace",
-				"a right click opens its menu where Donovan can see it unless the agent workspace is on screen under the window; it isn't, so nothing was sent",
+				"a right click opens its menu where the user can see it unless the agent workspace is on screen under the window; it isn't, so nothing was sent",
 				"Use `click` without button for the element's own action, or `menu` for the app's menu bar.",
 				"never",
 				null,
@@ -666,7 +666,7 @@ const verbs = {
 		if (rightClick(args))
 			throw new HandsError(
 				"outside_agent_workspace",
-				"a right click opens its menu where Donovan can see it unless the agent workspace is on screen under the window; it isn't, so nothing was posted",
+				"a right click opens its menu where the user can see it unless the agent workspace is on screen under the window; it isn't, so nothing was posted",
 				"Use `click` on a ref for the element's own action, or `menu` for the app's menu bar.",
 				"never",
 				null,

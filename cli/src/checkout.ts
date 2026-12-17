@@ -1,6 +1,6 @@
 /**
  * Updating a git checkout that the browser loads unpacked (how Local Studio is developed, and how
- * Donovan runs it): fetch, `git pull --ff-only` on main, `./scripts/setup-siblings.sh`, then
+ * the user runs it): fetch, `git pull --ff-only` on main, `./scripts/setup-siblings.sh`, then
  * build the extension and the CLI next to the live builds and swap them in only when both
  * built. The builds they replace are kept for a one-click rollback.
  *

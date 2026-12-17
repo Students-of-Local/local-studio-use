@@ -1,5 +1,5 @@
 /**
- * The steps of `remote setup` on the relay route (relay.ts), as relay/deploy.md in baney75/local-studio-tunnels lays them out: the
+ * The steps of `remote setup` on the relay route (relay.ts), as relay/deploy.md in Students-of-Local/local-studio-tunnels lays them out: the
  * person's own wrangler (one pinned version, through npx, never installed globally) signs them in to their own Cloudflare account in
  * their own browser, deploys the vendored relay bundle (relay-dist.ts) to it, and sets RELAY_KEY as a Worker secret through stdin.
  * Local Studio never reads wrangler's stored credentials and never sees a Cloudflare token. remote-setup.ts runs these in order.

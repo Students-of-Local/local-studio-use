@@ -142,7 +142,7 @@ npx comes with Node.js 22 or later) in your terminal:
 1. `wrangler whoami`, and `wrangler login` when you aren't signed in: Cloudflare's page in your browser. Local Studio never
    reads wrangler's sign-in and never sees a Cloudflare token.
 2. With several accounts on the sign-in it asks which one (`--account <id>` without a terminal).
-3. `wrangler deploy` of the relay Worker, a copy of `relay/dist` from baney75/local-studio-tunnels kept in
+3. `wrangler deploy` of the relay Worker, a copy of `relay/dist` from Students-of-Local/local-studio-tunnels kept in
    `cli/src/relay-dist.ts`, as `local-studio-browser-relay` (`--relay <name>` picks another name). It goes to `~/.local-studio/browser/relay/`
    first.
 4. A new relay key, 32 random bytes, set as the Worker's `RELAY_KEY` secret through stdin and saved in `remote.json`
@@ -224,7 +224,7 @@ tunnel, credentials-file and log lines as they are.
 ## One tunnel with the app
 
 On a computer with the Local Studio app, the app owns the one tunnel, on every route (Cloudflare or tailnet), and
-browser use joins it. The design is in `docs/tunnel.md` (baney75/local-studio). The app writes the route
+browser use joins it. The design is in `docs/tunnel.md` (Students-of-Local/local-studio). The app writes the route
 record, `$LOCAL_STUDIO_DATA_DIR/tunnel/route.json` (else `~/.local-studio/tunnel/route.json`):
 
 ```json
@@ -246,7 +246,7 @@ Browser use only reads it and never creates that folder. The route carries eleve
   folder alone proves nothing (`install --local-studio` makes one). Funnel, no route, `--public-url`, and a re-run on
   this install's own Funnel, Cloudflare or relay route stay browser use's own setup; `remote join` moves that route.
 - The app's Cloudflare route runs on your own Cloudflare account; `local-studio tunnel byo` gives the steps
-  ([its guide](https://github.com/baney75/local-studio/blob/main/docs/tunnel.md#your-own-cloudflare-tunnel-step-by-step)).
+  ([its guide](https://github.com/Students-of-Local/local-studio/blob/main/docs/tunnel.md#your-own-cloudflare-tunnel-step-by-step)).
   A `local-studio` that answers no JSON (a build from before tunnel setup) leaves browser use its own route. One that answers
   JSON and fails is a refusal with code `local_studio`.
 - Setup through the app makes the passcode and connect code the way its own setup does: a passcode unless

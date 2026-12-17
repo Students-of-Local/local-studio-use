@@ -101,7 +101,7 @@ What "update" does depends on how the helper runs (the install mode):
 ### Checkout mode
 
 This mode updates a checkout in place, from its own remote: the one the native host runs from. A checkout of
-baney75/local-studio keeps updating, and `local-studio-browser doctor` says where the project moved. A copy of the helper
+Students-of-Local/local-studio keeps updating, and `local-studio-browser doctor` says where the project moved. A copy of the helper
 inside the Local Studio app is not a checkout and is left to `local-studio-browser update`.
 
 The checkout is the folder the native host runs from (its `cli/dist/index.js`). The host

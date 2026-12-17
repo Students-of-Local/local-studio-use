@@ -1,7 +1,7 @@
 import Foundation
 
 /// Which apps an agent may start on this Mac. Default deny: the built-in apps were verified to start a separate
-/// instance that restores nothing of Donovan's and holds none of his data; an app Donovan allows in the host's sheet
+/// instance that restores nothing of the user's and holds none of his data; an app the user allows in the host's sheet
 /// (`AgentAppGrants`) starts as a separate copy too, but only the built-ins are known to restore nothing. Everything else
 /// (every browser, password managers, Keychain Access, System Settings, mail, messages, notes, calendars, photos,
 /// terminals other than the agent's own Ghostty, Office and any app nobody has checked) answers `needs_sandbox`.
@@ -19,7 +19,7 @@ public enum AgentAppPolicy {
     }
 
     /// Apps that must be started with a document from the handoff folder: with none they would show an Open
-    /// panel, and an agent never drives an Open or Save panel (it would browse Donovan's files).
+    /// panel, and an agent never drives an Open or Save panel (it would browse the user's files).
     public static let documentRequired: Set<String> = ["com.apple.TextEdit", "com.apple.Preview"]
     // Finder is not on the list: it runs once per user and shows his folders, and agents use files directly.
 
@@ -29,7 +29,7 @@ public enum AgentAppPolicy {
     /// copy that claims the bundle id, is refused like any unlisted app.
     public static let canvasProbeBundle = "com.baney.canvasprobe"
 
-    /// Built in, or allowed by Donovan in the host's sheet (`added`), of no kind that is never opened for an agent, and
+    /// Built in, or allowed by the user in the host's sheet (`added`), of no kind that is never opened for an agent, and
     /// with a bundle whose facts (`AgentAppFacts`, read now) don't refuse it. An allowed app with no bundle to read is refused.
     public static func allowed(bundle: String, added: Set<String> = AgentAppGrants.current, facts: AgentAppFacts? = nil) -> Bool {
         separateInstance.contains(bundle) || (added.contains(bundle) && neverListed(bundle: bundle) == nil && facts != nil && facts?.refusal == nil)
@@ -38,7 +38,7 @@ public enum AgentAppPolicy {
     public static func needsSeparateInstance(bundle: String, added: Set<String> = AgentAppGrants.current) -> Bool {
         separateInstance.contains(bundle) || bundle == canvasProbeBundle || (added.contains(bundle) && neverListed(bundle: bundle) == nil)
     }
-    /// Allowed by Donovan, not built in: its open is checked afterwards (`ListedOpen`).
+    /// Allowed by the user, not built in: its open is checked afterwards (`ListedOpen`).
     public static func isListed(bundle: String, added: Set<String> = AgentAppGrants.current) -> Bool {
         !separateInstance.contains(bundle) && added.contains(bundle) && neverListed(bundle: bundle) == nil
     }
@@ -75,7 +75,7 @@ public enum AgentAppPolicy {
          "it is signed in to the person's accounts"),
     ]
 
-    /// Why `bundle` is never opened for an agent, even when Donovan allows it; nil when it may be allowed. A hand-kept
+    /// Why `bundle` is never opened for an agent, even when the user allows it; nil when it may be allowed. A hand-kept
     /// list: `AgentAppFacts` also refuses an app by what its bundle says it is.
     public static func neverListed(bundle: String) -> String? {
         let id = bundle.lowercased()
@@ -92,7 +92,7 @@ public enum AgentAppPolicy {
                                added: Set<String> = AgentAppGrants.current,
                                copyProblem: (String, URL?) -> String? = AgentAppGrants.copyProblem,
                                builtInProblem: (String, URL?) -> String? = AgentAppPolicy.builtInProblem) -> HandsError? {
-        // A built-in opens only as macOS's own copy, an allowed app only as the copy Donovan allowed (second-F7), checked before
+        // A built-in opens only as macOS's own copy, an allowed app only as the copy the user allowed (second-F7), checked before
         // its bundle is read.
         let moved = separateInstance.contains(bundle) ? builtInProblem(bundle, appURL) : added.contains(bundle) ? copyProblem(bundle, appURL) : nil
         let facts = added.contains(bundle) && moved == nil ? AgentAppFacts.read(appURL) : nil
@@ -124,7 +124,7 @@ public enum SettingsPaneLink {
         return rest.filter { $0 == "?" }.count <= 1
     }
 
-    /// System Settings keeps one window, so a link sent to a copy already running moves that window, which may be Donovan's.
+    /// System Settings keeps one window, so a link sent to a copy already running moves that window, which may be the user's.
     /// A pane link goes only to a copy the open starts itself.
     public static func runningRefusal(targets: [String], alreadyRunning: Bool) -> HandsError? {
         guard alreadyRunning, targets.contains(where: isLink) else { return nil }
@@ -363,9 +363,9 @@ public struct AXNodeInfo: Equatable, Sendable {
     }
 }
 
-/// Windows an agent never works in: Open and Save panels. They browse Donovan's files.
+/// Windows an agent never works in: Open and Save panels. They browse the user's files.
 ///
-/// 2026-11-10 (Donovan: "if a window pops up and it needs to press something on that window it should be able too"): a sheet
+/// 2026-11-10 (the user: "if a window pops up and it needs to press something on that window it should be able too"): a sheet
 /// alone no longer puts its window off limits. A sheet is a child the agent may answer with its window's scope
 /// (`ChildWindowRule`); only a sheet that is, or may be, an Open or Save panel still does.
 public enum PanelDetector {
@@ -456,7 +456,7 @@ public enum PanelDetector {
     }
 }
 
-/// Processes started for an agent, each with its start time, so a process id that macOS reuses for one of Donovan's
+/// Processes started for an agent, each with its start time, so a process id that macOS reuses for one of the user's
 /// apps is never taken for the agent's.
 public struct AgentOwnedSet: Equatable, Sendable {
     private var started: [Int32: Double] = [:]

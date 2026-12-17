@@ -1,7 +1,7 @@
 import AppKit
 
 /// What `agent open` hands macOS to start an app it isn't running yet: never brought forward, a copy of its own, and
-/// nothing restored that the app had open (it would be Donovan's). A System Settings pane link (`SettingsPaneLink`)
+/// nothing restored that the app had open (it would be the user's). A System Settings pane link (`SettingsPaneLink`)
 /// goes as a URL the app opens, every other target as a file (#361 review, first-F1).
 public struct AgentLaunchRequest: Equatable {
     public let app: URL

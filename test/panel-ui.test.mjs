@@ -340,7 +340,7 @@ test("Settings > Skills: one search for both lists, a row opens to its full desc
 	assert.equal(formatCost(-2.5), "-$2.50");
 });
 
-// Donovan, 2026-10-29: "The default check boxes are weird" (bare grey squares beside a switch).
+// the user, 2026-10-29: "The default check boxes are weird" (bare grey squares beside a switch).
 test("an on/off setting is a switch, and every checkbox and radio is styled", () => {
 	const dir = new URL("../src/dialogs/", import.meta.url);
 	// Boxes that pick items from a list stay checkboxes: skills to import, a model's abilities.
@@ -360,7 +360,7 @@ test("an on/off setting is a switch, and every checkbox and radio is styled", ()
 	assert.match(patch, /^\+.*Key saved/m, "a saved provider key reads Key saved, not a green ✓");
 });
 
-// Donovan, 2026-10-29: Settings and the skill screens are "full screen with a back arrow, NOT a
+// the user, 2026-10-29: Settings and the skill screens are "full screen with a back arrow, NOT a
 // weird overlay thing".
 test("Settings, the skill screens and the provider editor are pages, not overlay dialogs", () => {
 	const read = (path) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
