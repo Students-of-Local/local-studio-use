@@ -34,8 +34,8 @@ const TOOLS = [
 	tool("find", true, [p("app", S, "App"), p("window", I, "Window id"), p("role", S, "Role"), p("name", S, "Name"), p("text", S, "Text"), p("value", S, "Value"), p("limit", I, "Limit")]),
 	tool("get", true, [ref, p("property", S, "Property"), p("copy", B, "Hold on the agent clipboard")]),
 	tool("click", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("text", S, "Label"), p("role", S, "Role"), p("button", S, "left or right"), p("item", S, "Context menu item"), wait]),
-	tool("type", false, [ref, p("text", S, "Text"), p("paste", B, "Paste"), wait]),
-	tool("set_value", false, [ref, p("value", S, "Value", true), wait]),
+	tool("type", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("text", S, "Text"), p("paste", B, "Paste"), wait]),
+	tool("set_value", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("value", S, "Value", true), wait]),
 	tool("press", false, [ref, p("key", S, "Keys", true), wait]),
 	tool("click_at", false, [p("window", I, "Window id", true), p("x", I, "x", true), p("y", I, "y", true), p("count", I, "Clicks"), p("button", S, "Button"), p("item", S, "Item"), wait]),
 	tool("drag", false, [p("window", I, "Window id", true), p("x", I, "x", true), p("y", I, "y", true), p("x2", I, "x2", true), p("y2", I, "y2", true), p("steps", I, "Moves"), wait]),
@@ -94,6 +94,10 @@ function parse(name, input) {
 	if (name === "click") {
 		if (input.ref !== undefined && (input.text !== undefined || input.role !== undefined)) return bad("pass ref, or window and text, not both");
 		if (input.ref === undefined && (input.text === undefined || input.window === undefined)) return bad("ref is missing (or pass window and text)");
+	}
+	if (name === "type" || name === "set_value") {
+		if (input.ref !== undefined && (input.label !== undefined || input.role !== undefined || input.window !== undefined)) return bad("pass ref, or window and label, not both");
+		if (input.ref === undefined && (input.label === undefined || input.window === undefined)) return bad("ref is missing (or pass window and label)");
 	}
 	if ((name === "snapshot" || name === "find") && input.app === undefined && input.window === undefined) return bad("say which window: app or window");
 	if (name === "snapshot" && input.format !== undefined && !["rows", "json"].includes(input.format)) return bad(`format is rows or json, not ${input.format}`);

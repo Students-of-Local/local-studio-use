@@ -111,14 +111,20 @@ pub fn all() -> Vec<Tool> {
             p("item", Str, "With button right: the context menu item."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "type", read_only: false, summary: "Type text into an element by ref: inserted at its caret through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"text\":\"hello\"}", params: vec![
-            req("ref", Str, REF_HELP),
+        Tool { name: "type", read_only: false, summary: "Type text into an element by ref, or by its label in a window (no snapshot needed): inserted at its caret through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"text\":\"hello\"} or {\"window\":4211,\"label\":\"Note\",\"text\":\"hello\"}", params: vec![
+            p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and label instead."),
+            p("window", Int, "With label: the window id."),
+            p("label", Str, "With window: the label of the element to type into, as the window shows it."),
+            p("role", Str, "With label: only elements of this role, when the label is on more than one."),
             p("text", Str, "The text."),
             p("paste", Bool, "Type what this session copied (get with copy: true) instead of text."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "set_value", read_only: false, summary: "Replace an element's whole value (a text field, a slider, a spin button). Prints the value it read back.", params: vec![
-            req("ref", Str, REF_HELP),
+        Tool { name: "set_value", read_only: false, summary: "Replace an element's whole value (a text field, a slider, a spin button) by ref, or by its label in a window (no snapshot needed). Prints the value it read back. Example: {\"ref\":\"7\",\"value\":\"42\"} or {\"window\":4211,\"label\":\"Volume\",\"value\":\"42\"}", params: vec![
+            p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and label instead."),
+            p("window", Int, "With label: the window id."),
+            p("label", Str, "With window: the label of the element to update, as the window shows it."),
+            p("role", Str, "With label: only elements of this role, when the label is on more than one."),
             req("value", Str, "The new value."),
             p("wait", Int, WAIT_HELP),
         ]},
@@ -325,6 +331,16 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
                 .suggest("usage: {\"ref\":\"12\"} or {\"window\":4211,\"text\":\"Save\"}"));
         }
     }
+    if name == "type" || name == "set_value" {
+        if has("ref") && (has("label") || has("role") || has("window")) {
+            return Err(bad("pass ref, or window and label, not both")
+                .suggest("usage: {\"ref\":\"7\",\"text\":\"hello\"} or {\"window\":4211,\"label\":\"Note\",\"text\":\"hello\"}"));
+        }
+        if !has("ref") && !(has("label") && has("window")) {
+            return Err(bad("ref is missing (or pass window and label)")
+                .suggest("usage: {\"ref\":\"7\",\"text\":\"hello\"} or {\"window\":4211,\"label\":\"Note\",\"text\":\"hello\"}"));
+        }
+    }
     if name == "snapshot" && !has("app") && !has("window") && !has("root") {
         return Err(bad("say which window or root: app, window or root")
             .suggest("usage: {\"window\":4211} or {\"root\":\"@s1:e5\"}; windows lists the ids"));
@@ -452,4 +468,39 @@ pub fn asked_for_lend(input: &Map<String, Value>) -> HandsError {
         .unwrap_or("the app");
     HandsError::new(Code::NeedsLend, format!("agents can't lend apps; {app} is not on the agent workspace"))
         .suggest(format!("Ask the person to lend it, or do the work in an app you start with open {{\"app\":\"{app}\"}}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn type_and_set_value_accept_window_and_label() {
+        let ok_type = check("type", &map(json!({"window": 42, "label": "Note", "text": "hi"}))).unwrap();
+        assert_eq!(ok_type["window"], 42);
+        assert_eq!(ok_type["label"], "Note");
+        assert_eq!(ok_type["text"], "hi");
+
+        let ok_set = check("set_value", &map(json!({"window": 42, "label": "Volume", "role": "spinbutton", "value": "50"}))).unwrap();
+        assert_eq!(ok_set["window"], 42);
+        assert_eq!(ok_set["label"], "Volume");
+        assert_eq!(ok_set["role"], "spinbutton");
+        assert_eq!(ok_set["value"], "50");
+
+        for (verb, bad_args) in [
+            ("type", json!({"ref": "1", "label": "Note", "text": "hi"})),
+            ("type", json!({"label": "Note", "text": "hi"})),
+            ("type", json!({"text": "hi"})),
+            ("set_value", json!({"ref": "1", "label": "Volume", "value": "50"})),
+            ("set_value", json!({"label": "Volume", "value": "50"})),
+            ("set_value", json!({"value": "50"})),
+        ] {
+            assert!(check(verb, &map(bad_args)).is_err(), "{verb} should reject bad args");
+        }
+    }
 }

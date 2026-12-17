@@ -1414,6 +1414,8 @@ impl Engine {
             "click_at" => self.click_at(a, wait),
             "menu" => self.menu(a, wait),
             "click" if a.contains_key("text") => self.click_text(a, wait),
+            "type" if a.contains_key("label") => self.act_by_label("type", a, wait),
+            "set_value" if a.contains_key("label") => self.act_by_label("set_value", a, wait),
             _ => {
                 let r = arg_str(a, "ref").unwrap_or_default();
                 let (_, row, window) = self.resolve(&r)?;
@@ -1501,15 +1503,13 @@ impl Engine {
         Ok(out)
     }
 
-    fn click_text(&mut self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
-        if arg_str(a, "button").as_deref() == Some("right") {
-            return Err(not_supported("a right click opens a context menu, which Linux toolkits don't offer through accessibility in the background"));
-        }
-        let window = arg_i(a, "window").unwrap_or(0);
-        let w = self.acting_window(window, wait)?;
-        let text = arg_str(a, "text").unwrap_or_default();
-        let role = arg_str(a, "role");
-        let all = self.read_rows(&w, 30)?;
+    fn find_by_label(
+        &mut self,
+        w: &Win,
+        text: &str,
+        role: Option<String>,
+    ) -> HResult<(String, Row)> {
+        let all = self.read_rows(w, 30)?;
         let id = self.store_with_baseline(w.wm.id, all.clone(), None, false);
         let t = text.trim().to_lowercase();
         let label = |r: &Row| {
@@ -1548,21 +1548,15 @@ impl Engine {
             0 => Err(HandsError::new(
                 Code::NotSupported,
                 format!(
-                    "nothing in window {window} shows the text {}",
-                    rows::quoted(&text)
+                    "nothing in window {} shows the text {}",
+                    w.wm.id,
+                    rows::quoted(text)
                 ),
             )
             .retry(Retry::Safe)
             .suggest("Snapshot the window to see its labels.")
-            .next("snapshot", json!({"window": window, "query": text}))),
-            1 => {
-                let r = hits[0].clone();
-                let mut out = self.do_click(&r.obj, w.wm.pid, 1)?;
-                out["action"] = json!("click");
-                out["matched"] = json!({"ref": format!("@{id}:e{}", r.number), "role": r.role, "label": if r.name.is_empty() { &r.value } else { &r.name }});
-                out["target"] = Self::target_json(&w);
-                Ok(out)
-            }
+            .next("snapshot", json!({"window": w.wm.id, "query": text}))),
+            1 => Ok((id, hits[0].clone())),
             _ => {
                 let refs: Vec<String> = hits
                     .iter()
@@ -1574,13 +1568,47 @@ impl Engine {
                     format!(
                         "{} elements show {}: {}",
                         hits.len(),
-                        rows::quoted(&text),
+                        rows::quoted(text),
                         refs.join("; ")
                     ),
                 )
-                .suggest("Click one by its ref, or pass role to narrow it."))
+                .suggest("Pass one by its ref, or pass role to narrow it."))
             }
         }
+    }
+
+    fn click_text(&mut self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
+        if arg_str(a, "button").as_deref() == Some("right") {
+            return Err(not_supported("a right click opens a context menu, which Linux toolkits don't offer through accessibility in the background"));
+        }
+        let window = arg_i(a, "window").unwrap_or(0);
+        let w = self.acting_window(window, wait)?;
+        let text = arg_str(a, "text").unwrap_or_default();
+        let role = arg_str(a, "role");
+        let (id, r) = self.find_by_label(&w, &text, role)?;
+        let mut out = self.do_click(&r.obj, w.wm.pid, 1)?;
+        out["action"] = json!("click");
+        out["matched"] = json!({"ref": format!("@{id}:e{}", r.number), "role": r.role, "label": if r.name.is_empty() { &r.value } else { &r.name }});
+        out["target"] = Self::target_json(&w);
+        Ok(out)
+    }
+
+    fn act_by_label(&mut self, name: &str, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
+        let window = arg_i(a, "window").unwrap_or(0);
+        let w = self.acting_window(window, wait)?;
+        let label = arg_str(a, "label").unwrap_or_default();
+        let role = arg_str(a, "role");
+        let (id, r) = self.find_by_label(&w, &label, role)?;
+        let matched_ref = format!("@{id}:e{}", r.number);
+        let mut out = match name {
+            "type" => self.type_text(&r, a)?,
+            "set_value" => self.set_value(&r, &arg_str(a, "value").unwrap_or_default())?,
+            _ => return Err(bad(format!("unknown tool {name}"))),
+        };
+        out["ref"] = json!(&matched_ref);
+        out["matched"] = json!({"ref": matched_ref, "role": r.role, "label": if r.name.is_empty() { &r.value } else { &r.name }});
+        out["target"] = Self::target_json(&w);
+        Ok(out)
     }
 
     fn click_at(&mut self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
