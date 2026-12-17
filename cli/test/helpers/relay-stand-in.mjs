@@ -1,4 +1,4 @@
-// A relay to dial in a test: the stand-in speaks protocol v1 (docs/INTERFACE.md in baney75/local-studio-tunnels, Relay) on a local
+// A relay to dial in a test: the stand-in speaks protocol v1 (docs/INTERFACE.md in Students-of-Local/local-studio-tunnels, Relay) on a local
 // port, so nothing that uses it reaches Cloudflare.
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";

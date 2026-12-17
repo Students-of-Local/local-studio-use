@@ -62,13 +62,13 @@ Not for problems with a website itself, or with the user's own code.
    2. Make the title from the same safe characters as the fingerprint, plus spaces and
       `:`. Nothing from the error goes into a command any other way.
    3. Search for the exact fingerprint line, then read each candidate:
-      `gh issue list --repo baney75/local-studio --state open --search '"fingerprint: fp-here" in:body'`
-      and `gh issue view <number> --repo baney75/local-studio --json body`. It is a duplicate only
+      `gh issue list --repo Students-of-Local/local-studio --state open --search '"fingerprint: fp-here" in:body'`
+      and `gh issue view <number> --repo Students-of-Local/local-studio --json body`. It is a duplicate only
       if that body contains the exact `fingerprint:` line.
-   4. Duplicate: `gh issue comment <number> --repo baney75/local-studio --body-file bug.md`.
-      Otherwise: `gh issue create --repo baney75/local-studio --title 'safe title' --body-file bug.md`.
+   4. Duplicate: `gh issue comment <number> --repo Students-of-Local/local-studio --body-file bug.md`.
+      Otherwise: `gh issue create --repo Students-of-Local/local-studio --title 'safe title' --body-file bug.md`.
    If `gh` isn't signed in, give the user the text to paste at
-   github.com/baney75/local-studio/issues/new.
+   github.com/Students-of-Local/local-studio/issues/new.
 
 ## Done when
 

@@ -1,7 +1,7 @@
 import Foundation
 
 /// `agent <verb> --help` (or `-h`): that verb's usage, exit 0, before anything reaches the app. Without it,
-/// `agent move --help` searched for a window named "--help" and `agent lend --help` asked Donovan to lend an app of that
+/// `agent move --help` searched for a window named "--help" and `agent lend --help` asked the user to lend an app of that
 /// name. Weak models reach for --help first, so every verb answers it the same way.
 public enum AgentHelp {
     public static let words: Set<String> = ["--help", "-h"]

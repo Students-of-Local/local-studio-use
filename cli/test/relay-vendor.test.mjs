@@ -1,4 +1,4 @@
-// The relay's two vendored pieces from baney75/local-studio-tunnels: the connector (cli/src/relay-client.ts) and the Worker it dials
+// The relay's two vendored pieces from Students-of-Local/local-studio-tunnels: the connector (cli/src/relay-client.ts) and the Worker it dials
 // (cli/src/relay-dist.ts, written by scripts/vendor-relay.mjs). Each stays upstream's bytes, and the connector carries a request from
 // a local stand-in relay to a local server and back. Nothing here reaches Cloudflare.
 import assert from "node:assert/strict";

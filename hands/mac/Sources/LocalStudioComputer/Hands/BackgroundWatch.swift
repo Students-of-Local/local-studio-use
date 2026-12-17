@@ -26,9 +26,9 @@ final class ActivationWatch {
 }
 
 /// A listen-only tap on the session's keyboard, mouse and scroll events for the length of one action: what it sees
-/// tells Donovan's hand (source process 0) from anything else, and shows whether one of our own events reached the
+/// tells the user's hand (source process 0) from anything else, and shows whether one of our own events reached the
 /// session. It is made only when Input Monitoring is already granted (`CGPreflightListenEventAccess`, which never asks):
-/// creating a tap without it can put the permission prompt on Donovan's screen. Without it `stop()` answers nil and the
+/// creating a tap without it can put the permission prompt on the user's screen. Without it `stop()` answers nil and the
 /// pointer check falls back to the pointer's own position and the system's idle clock (`IdleWatch`).
 final class SessionTap {
     private let lock = NSLock()

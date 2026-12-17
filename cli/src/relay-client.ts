@@ -1,8 +1,8 @@
-// Vendored, unchanged below this header, from baney75/local-studio-tunnels relay/client/relay-client.ts
+// Vendored, unchanged below this header, from Students-of-Local/local-studio-tunnels relay/client/relay-client.ts
 // at commit 741ff1611f280b23e7fbad0862f0e71201a8f9c7 (2026-11-24). Change it upstream and copy it again;
 // cli/test/relay-vendor.test.mjs fails when the body below stops matching that copy's SHA-256.
 // License: the upstream file has no license header and its repository no license file. Both repositories are
-// baney75's, and this copy is distributed under Local Studio's license (AGPL-3.0, LICENSE).
+// Students-of-Local's, and this copy is distributed under Local Studio's license (AGPL-3.0, LICENSE).
 // ---- upstream file starts here ----
 // Reference connector for the Local Studio relay (docs/INTERFACE.md, Relay).
 // Node 22 or later, no dependencies: one file to vendor, checked with tsc.

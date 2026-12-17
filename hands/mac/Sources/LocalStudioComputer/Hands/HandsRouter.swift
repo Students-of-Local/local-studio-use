@@ -150,10 +150,10 @@ final class HandsRouter {
         if w.workspace == nil { return ScopeGuard.unplaced(w, child: childDecision(w.id, pid: w.pid, agent: agent, session: session)?.decision.scope) }
         let mode = access
         Self.refusedLock.lock(); let bad = Self.refused.contains(w.id); Self.refusedLock.unlock()
-        // Under Full Access Donovan's documents are open to agents, so a window refused for showing one is usable again.
+        // Under Full Access the user's documents are open to agents, so a window refused for showing one is usable again.
         if bad, mode != .full { return .denied(HandsError(.needsSandbox, "window \(w.id) showed a document of the person's", suggestion: "Open your own file from the handoff folder.", retry: .never)) }
         let book = lends.current()
-        // Whether Donovan is using the app is not scope: reads never look at it, and actions wait for it (`awaitUse`).
+        // Whether the user is using the app is not scope: reads never look at it, and actions wait for it (`awaitUse`).
         let base = ScopeGuard.check(w, agentWorkspace: agent, lends: book, now: Date(), mode: mode, selfPid: getpid())
         // A window an agent moved onto the agent workspace keeps the scope that let it move: none once that ends.
         let d = HandsMovedIn.shared.decide(w, base: base, lends: book, now: Date(), mode: mode)
@@ -169,7 +169,7 @@ final class HandsRouter {
     }
 
     /// The same for a call that changes something: Read Only, set after the request was let in, stops it here too, and so
-    /// does Donovan coming back to the app after the wait found it free (the in-use rule, read again at this moment).
+    /// does the user coming back to the app after the wait found it free (the in-use rule, read again at this moment).
     /// `also`: a verb's own rule, read at the same moment (a menu command's key-window rule).
     func actingCheck(_ w: HandsWindow, ref: String? = nil, verb: String, delivery: InUseDelivery, session: String = "", also: HandsEngine.Check? = nil) -> HandsEngine.Check {
         let scope = check(w, ref: ref, session: session)
@@ -184,7 +184,7 @@ final class HandsRouter {
 
     // MARK: in use
 
-    /// How Donovan's use of the app stands for this action, from facts read now. The app's focused and main windows are
+    /// How the user's use of the app stands for this action, from facts read now. The app's focused and main windows are
     /// read from accessibility only when they can change the answer.
     func inUseVerdict(_ w: HandsWindow, agent: Int?, verb: String, delivery: InUseDelivery) -> (state: InUseState, verdict: InUseRule.Verdict) {
         let state = UserActivity.shared.state(w.pid)
@@ -203,7 +203,7 @@ final class HandsRouter {
         return verdict == .wait ? InUseWait.refusal(app: w.app, state: state, waited: nil) : nil
     }
 
-    /// Before an action is dispatched: while Donovan is using the app, wait on this thread (never the main one, and never
+    /// Before an action is dispatched: while the user is using the app, wait on this thread (never the main one, and never
     /// on the process queue, so other callers and other apps go on) until it is free or `wait` seconds pass. Every look
     /// checks Read Only and the whole scope decision again, so a narrowing during the wait refuses at once.
     func awaitUse(_ w: HandsWindow, verb: String, delivery: InUseDelivery, wait: Int?, session: String = "") -> HandsError? {
@@ -262,7 +262,7 @@ final class HandsRouter {
     }
 
     /// The check right before an engine call: the window is still the same process's, and still in scope.
-    /// A move to one of Donovan's workspaces or a revoked lend between resolving and dispatching stops the call.
+    /// A move to one of the user's workspaces or a revoked lend between resolving and dispatching stops the call.
     /// `panels` false: for the cancel of a panel, which is up by definition.
     func gate(_ w: HandsWindow, session: String = "", panels: Bool = true) -> HandsError? {
         let (placed, agent) = onMain { (host.live(w.id), host.agentWorkspace()) }
@@ -341,7 +341,7 @@ final class HandsRouter {
             "windows": .array(usable.map { u in
                 var w = u.window
                 w.title = titles[w.id] ?? ""
-                // A window of an app Donovan is using is listed like any other, marked so the agent knows an action waits.
+                // A window of an app the user is using is listed like any other, marked so the agent knows an action waits.
                 var e = HandsWindowList.entry(w, scope: u.scope, inUse: UserActivity.shared.state(w.pid))
                 if case .object(var o) = e {
                     o["kind"] = "window"
@@ -646,7 +646,7 @@ final class HandsRouter {
         switch resolve(ref, session: session) {
         case .failure(let e): return .failure(e)
         case .success(let (w, scope)):
-            // Before the mark: an activation while it waits is Donovan's, never taken for the agent's.
+            // Before the mark: an activation while it waits is the user's, never taken for the agent's.
             // Every verb here goes through the engine's strict Headless accessibility path (`HandsEngine.act`).
             // Text goes only into a window on the agent workspace (`AgentKeys`), checked now and again at dispatch.
             let typing: HandsEngine.Check? = kind == .typeText ? { [self] in typingRefusal(w, verb: name) } : nil
@@ -672,7 +672,7 @@ final class HandsRouter {
             let plan = kind == .click ? rowPlan(ref, session: session) : nil
             if !writes, kind != .toggle, plan == nil, case .success(let d) = read(w, interactive: false, compact: true, register: false, session: session) { before = d["tree"] }
             // Scope again, at the moment of dispatch: the window may have moved since resolving.
-            // Every action reports its target before dispatch. When the agent cursor will draw it (it is on, and Donovan is
+            // Every action reports its target before dispatch. When the agent cursor will draw it (it is on, and the user is
             // looking at this window) the target's frame is measured on the process queue and follows as `frameMeasured`:
             // this thread never waits for it, and a frame that is not there in 50 ms leaves the cursor where it was.
             let wantsFrame = HandsEvents.wantsFrame(scope: scope.reason, workspace: w.workspace)
@@ -830,7 +830,7 @@ final class HandsRouter {
             }
         }
         try? FileManager.default.createDirectory(at: Self.handoffFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // An app Donovan allowed in a consent sheet (not a built-in): checked again after the launch (`ListedOpen`).
+        // An app the user allowed in a consent sheet (not a built-in): checked again after the launch (`ListedOpen`).
         let listed = access != .full && AgentAppPolicy.isListed(bundle: bundle)
         if listed { Trace.log("agent open: \(display) (\(bundle)) is one the person allowed") }
         let files: [String]
@@ -840,7 +840,7 @@ final class HandsRouter {
         case .success(let f): files = f
         }
         // Full Access, an app off the list that is already running: its running copy is asked for a new window, so the
-        // session's `open` refuses it while Donovan is using it. Wait here, off the main thread, until it is free.
+        // session's `open` refuses it while the user is using it. Wait here, off the main thread, until it is free.
         if access == .full, !AgentAppPolicy.needsSeparateInstance(bundle: bundle),
            let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundle }) {
             if let e = RunningOpen.shared.refusal(app: display, bundle: bundle) { return .failure(e) }
@@ -897,7 +897,7 @@ final class HandsRouter {
             return .failure(HandsError(.actionFailed, msg, suggestion: "Try a different app.", retry: .never))
         }
         // Its window arrives a moment later; wait for it so the caller gets the id. It must belong to a new
-        // process: an app that ran the launch inside Donovan's copy is not an agent's window.
+        // process: an app that ran the launch inside the user's copy is not an agent's window.
         let separate = AgentAppPolicy.needsSeparateInstance(bundle: bundle)
         // A reply with a pid asked an app already running (one process for everyone); one without started a new process.
         let runningPid = reply.info?["pid"].flatMap { Int32($0) }
@@ -955,7 +955,7 @@ final class HandsRouter {
         let waited = String(format: "%.1f", Date().timeIntervalSince(requestStart))
         if let window { Trace.log("agent open \(display): window \(window.id) of pid \(window.pid) in \(waited)s") }
         else { Trace.log("agent open \(display): no window identified in \(waited)s (launched pid \(launched.map(String.init) ?? runningPid.map(String.init) ?? "unknown"))") }
-        // A running app's new window that opened on Donovan's side: named, the keyboard given back, never claimed or closed.
+        // A running app's new window that opened on the user's side: named, the keyboard given back, never claimed or closed.
         if window == nil, let pid = runningPid {
             let (all, agent) = listWindows(fresh: true)
             let left = RunningOpen.strays(of: pid, known: known, in: all, agent: agent)
@@ -970,7 +970,7 @@ final class HandsRouter {
                 return .failure(RunningOpen.shared.escaped(app: display, bundle: bundle, windows: left, agent: agent, keyboardReturned: returned))
             }
         }
-        // An allowed app must have started its own copy, and Donovan's copy must not have grown a window (second-F6).
+        // An allowed app must have started its own copy, and the user's copy must not have grown a window (second-F6).
         if listed {
             let now = Set(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundle }.map(\.processIdentifier))
             let (all, agent) = listWindows(fresh: true)
@@ -1015,7 +1015,7 @@ final class HandsRouter {
     }
 
     /// The miss check (`OpenMiss`): the launch's own copy with no window on the agent workspace once the claim has passed
-    /// gets one more full look, and is quit when that finds none, so no window of it is left on Donovan's screen, drawn
+    /// gets one more full look, and is quit when that finds none, so no window of it is left on the user's screen, drawn
     /// now or later. Answers the window that look found, or the error `open` returns for a quit copy.
     private func missCheck(pid: pid_t, display: String, token: Int, requestStart: Date, look: () -> HandsWindow?) -> (window: HandsWindow?, error: HandsError?) {
         // One more full look: an app still starting answers Accessibility late, and its window then joins the agent

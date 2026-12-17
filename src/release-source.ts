@@ -8,7 +8,7 @@ export const RELEASE_TAG_PREFIX = "browser-v";
 export const SOURCE_URL = `https://github.com/${RELEASE_REPO}`;
 
 /** Where a person gets the Local Studio app, which brings the helper. The app has its own repository. */
-export const APP_DOWNLOAD_URL = "https://github.com/baney75/local-studio/releases";
+export const APP_DOWNLOAD_URL = "https://github.com/Students-of-Local/local-studio/releases";
 
 /** Every release of ours, newest first. */
 export const RELEASES_URL = `https://github.com/${RELEASE_REPO}/releases?q=${RELEASE_TAG_PREFIX}`;

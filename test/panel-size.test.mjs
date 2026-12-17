@@ -1,4 +1,4 @@
-// What the side panel must load before it can show anything. Donovan called the panel slow on 2026-11-07, when this was
+// What the side panel must load before it can show anything. the user called the panel slow on 2026-11-07, when this was
 // 8.1 MB parsed on every open; code splitting and loading libraries on first use took it to 1.8 MB. This stops it creeping back.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

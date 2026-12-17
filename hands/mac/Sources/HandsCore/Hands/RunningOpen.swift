@@ -2,7 +2,7 @@ import Foundation
 
 /// `agent open` of an app that is already running asks its one process for a new window and claims that window for the
 /// agent workspace. A claim on the app in front doesn't hold (`ClaimRule`), and some apps come forward when asked for a
-/// window, so it opens on Donovan's workspace: Finder did (11-15, window 67151 on workspace 1). Those apps are refused
+/// window, so it opens on the user's workspace: Finder did (11-15, window 67151 on workspace 1). Those apps are refused
 /// before anything is pressed, and a window that gets out anyway is named in the answer, never left unsaid.
 public final class RunningOpen: @unchecked Sendable {
     public static let shared = RunningOpen()
@@ -10,7 +10,7 @@ public final class RunningOpen: @unchecked Sendable {
     public static let comesForward: Set<String> = ["com.apple.finder"]
 
     private let lock = NSLock()
-    /// Apps that left a window on Donovan's side in this run of the host: refused like `comesForward` from then on.
+    /// Apps that left a window on the user's side in this run of the host: refused like `comesForward` from then on.
     private var strayed: Set<String> = []
 
     public init() {}
@@ -38,7 +38,7 @@ public final class RunningOpen: @unchecked Sendable {
         return before
     }
 
-    /// The answer when an open left windows on Donovan's side. It names each one, and remembers the app so the next open is
+    /// The answer when an open left windows on the user's side. It names each one, and remembers the app so the next open is
     /// refused up front.
     public func escaped(app: String, bundle: String, windows: [HandsWindow], agent: Int?, keyboardReturned: Bool) -> HandsError {
         lock.lock(); strayed.insert(bundle.lowercased()); lock.unlock()

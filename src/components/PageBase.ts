@@ -8,7 +8,7 @@ const stack: PageBase[] = [];
 
 /**
  * A screen that fills the side panel, with a back arrow and a title, in place of a floating
- * dialog (Donovan, 2026-10-29: "full screen with a back arrow, NOT a weird overlay thing").
+ * dialog (the user, 2026-10-29: "full screen with a back arrow, NOT a weird overlay thing").
  * Settings, a skill's details, saving a recording as a skill and the custom provider editor use
  * it. A page opened from another page sits on top of it, and going back returns to the one below.
  */
