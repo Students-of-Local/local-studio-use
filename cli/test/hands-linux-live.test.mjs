@@ -204,6 +204,12 @@ test("click by ref and by window text runs the button", { skip }, async () => {
 	const { data } = await ok("click", { window: win, text: "Save", wait: 0 });
 	assert.equal(data.matched.role, "button");
 	await statusBecomes("saved: second");
+	const byLabel = await ok("set_value", { window: win, label: "Note", value: "by-label", wait: 0 });
+	assert.equal(byLabel.data.matched.role, "textfield");
+	assert.equal(byLabel.data.evidence.value, "by-label");
+	const typedByLabel = await ok("type", { window: win, label: "Note", text: "!", wait: 0 });
+	assert.equal(typedByLabel.data.matched.role, "textfield");
+	assert.match(typedByLabel.data.evidence.value, /!/);
 });
 
 test("set_value, toggle and select change controls and read them back", { skip }, async () => {

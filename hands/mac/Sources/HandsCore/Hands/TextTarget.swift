@@ -67,7 +67,7 @@ extension TextTarget {
     /// How long a click by text reads again for a label the window doesn't show yet: a pane System Settings is still
     /// drawing after the click before it, which a single read missed ("no element shows").
     public static let shownWait: TimeInterval = 2
-    static let shownStep: TimeInterval = 0.15
+    static let shownStep: TimeInterval = 0.06
 
     /// `pick` on a fresh `read()` until the text is shown or `within` seconds pass. Until then only an exact label counts:
     /// a pane still drawing can leave a lone partial (the sidebar's "Displays" for "Display", #387 first-F1) or two of

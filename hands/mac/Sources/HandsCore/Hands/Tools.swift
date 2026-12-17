@@ -88,13 +88,19 @@ public enum HandsTools {
             HandsParam("button", .string, "left (default) or right. A right click opens the element's context menu (AXShowMenu, no pointer) only while the agent workspace is on screen under the window, then presses `item` or, without one, lists the items and cancels the menu; it never leaves a menu open."),
             HandsParam("item", .string, "With button right: the context menu item to press, by its title. Items the menu bar refuses (clipboard, Services, sharing, opening documents) are refused here too."),
         ], acts: true),
-        HandsTool(verb: "type", summary: "Type text into an element by ref: inserts it at the element's selection through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"paste\":true}", params: [
-            refParam,
+        HandsTool(verb: "type", summary: "Type text into an element by ref, or by its label in a window (no snapshot needed): inserts it at the element's selection through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"paste\":true} or {\"window\":4211,\"label\":\"Search\",\"text\":\"hello\"}", params: [
+            HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.", positional: true),
+            HandsParam("window", .integer, "With label: the window id from `windows`."),
+            HandsParam("label", .string, "With window: the label of the element to type into, as the window shows it."),
+            HandsParam("role", .string, "With label: only elements of this role (textfield, textarea, ...), when the label is on more than one."),
             HandsParam("text", .string, "The text.", positional: true, rest: true),
             HandsParam("paste", .boolean, "Type what this session copied (get with copy: true) instead of text."),
         ], acts: true),
-        HandsTool(verb: "set-value", summary: "Replace an element's whole value (a text field, a slider). Prints the value it read back.", params: [
-            refParam,
+        HandsTool(verb: "set-value", summary: "Replace an element's whole value (a text field, a slider) by ref, or by its label in a window (no snapshot needed). Prints the value it read back. Example: {\"ref\":\"7\",\"value\":\"42\"} or {\"window\":4211,\"label\":\"Volume\",\"value\":\"42\"}", params: [
+            HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.", positional: true),
+            HandsParam("window", .integer, "With label: the window id from `windows`."),
+            HandsParam("label", .string, "With window: the label of the element to update, as the window shows it."),
+            HandsParam("role", .string, "With label: only elements of this role (textfield, slider, ...), when the label is on more than one."),
             HandsParam("value", .string, "The new value.", required: true, positional: true, rest: true),
         ], acts: true),
         HandsTool(verb: "press", summary: "Press keys (Return, cmd+a, \"h i Return\") in a window that is not in front: posted to that one process, never to the session, without activating or raising anything. The ref names the window (and the element you expect to change). Refused unless Local Studio started the process, nothing else of its windows could take the key, and the window is where the app's keys go. Answers unverified (retry never) when nothing read back from the window shows the keys landed.", params: [
@@ -256,6 +262,7 @@ public enum HandsParse {
                 }
                 rest = []
             } else if let w = rest.first {
+                if p.name == "ref", args["label"] != nil || args["window"] != nil { continue }
                 args[p.name] = .string(w)
                 rest = rest.dropFirst()
             }
@@ -331,6 +338,12 @@ public enum HandsParse {
             if r.args["ref"] != nil, r.args["text"] != nil || r.args["role"] != nil { return .failure(usage(tool, "pass ref, or window and text, not both")) }
             if r.args["ref"] == nil, r.args["text"] == nil || r.args["window"] == nil {
                 return .failure(usage(tool, r.args["text"] != nil || r.args["window"] != nil ? "text and window go together" : "ref is missing (or pass window and text)"))
+            }
+        }
+        if tool.verb == "type" || tool.verb == "set-value" {
+            if r.args["ref"] != nil, r.args["label"] != nil || r.args["role"] != nil { return .failure(usage(tool, "pass ref, or window and label, not both")) }
+            if r.args["ref"] == nil, r.args["label"] == nil || r.args["window"] == nil {
+                return .failure(usage(tool, r.args["label"] != nil || r.args["window"] != nil ? "label and window go together" : "ref is missing (or pass window and label)"))
             }
         }
         if tool.verb == "run-steps", case .failure(let e) = RunSteps.parse(r.args["steps"], session: r.session, wait: r.int("wait")) { return .failure(e) }

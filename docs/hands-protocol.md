@@ -198,7 +198,7 @@ Argument checks, before anything runs, all answer `bad_arguments`:
 - an unknown tool (message `unknown tool <name>`), an unknown argument (`unknown argument <k>`), a wrong type
   (`<k> takes a number`, `true or false`, `a list of strings`, `a list of objects`), a required argument missing
   (`<k> is missing`).
-- `type`: exactly one of `text` and `paste: true`. `click`: `ref`, or `window` and `text` together, never both.
+- `type`: exactly one of `text` and `paste: true`, plus `ref`, or `window` and `label` together, never both. `set_value`: `ref`, or `window` and `label` together, never both. `click`: `ref`, or `window` and `text` together, never both.
   `snapshot`, `find`: `app` or `window`. `snapshot`: `format` is `rows` or `json`, `since` is `latest`, `max_elements` is
   1 or more. `wait` is 0 to 120.
 - `run_steps`: 1 to 32 steps, each `{tool, args}` (`tool` may carry `computer_`, `-` or `_`). A step's tool must be one of
@@ -219,8 +219,8 @@ how long to wait while the person is using the app.
 | `get` | yes | `ref` | `property` (value, text, title, role, bounds, states), `copy` boolean |
 | `shot` | no | `window` integer | `out` string, `zoom` string, `cursor` boolean |
 | `click` | no | | `ref`, `window` integer, `text`, `role`, `button` (left, right), `item`, `wait` |
-| `type` | no | `ref` | `text`, `paste` boolean, `wait` |
-| `set_value` | no | `ref`, `value` | `wait` |
+| `type` | no | | `ref`, `window` integer, `label`, `role`, `text`, `paste` boolean, `wait` |
+| `set_value` | no | `value` | `ref`, `window` integer, `label`, `role`, `wait` |
 | `press` | no | `ref`, `key` | `wait` |
 | `click_at` | no | `window`, `x`, `y` integers | `count` integer, `button`, `item`, `wait` |
 | `drag` | no | `window`, `x`, `y`, `x2`, `y2` integers | `steps` integer, `wait` |
@@ -249,7 +249,7 @@ What each answers in `data` (fields a helper may add to; Local Studio passes the
 - acting verbs: `{action, ref?, verified: bool, evidence: {kind, ...}, target: {window, app, ...}, ...}`; `type` and
   `set_value` evidence is `{kind: "value_readback", value, matches, changed}`. `click` may include `evidence.effect`
   (`opened_surface`, `element_gone`, `state_changed`, `name_changed`, `action_returned`). `opened: [...]` lists a dialog or sheet
-  the action raised. A `click` by text adds `matched: {ref, role, label}`.
+  the action raised. A `click` by text, or `type`/`set_value` by label, adds `matched: {ref, role, label}`.
 - `run_steps`: `{steps: [{step, tool, ok, verified?, landed?, opened?, value?, error?}], done, of, complete, stopped?, note?, read?, read_error?}`.
   Every step is checked before any runs; the run stops at the first step that fails, isn't verified or raises a dialog.
 - `open`: `{window, app, pid, focus: {changed, returned}, ...}`.

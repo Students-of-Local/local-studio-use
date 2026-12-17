@@ -94,12 +94,17 @@ final class HandsRouter {
             }
         }
         if let problem = HandsEngine.shared.permissionProblem() { return .failure(problem) }
-        // A click by text: the element is picked from a read of the window now, then clicked by its ref like any click.
-        if req.verb == "click", req.args["ref"] == nil, let text = req.string("text") {
-            switch clickTarget(req, text: text) {
+        // Click by text, or type/set-value by label: pick the element from a fresh read of the window, then act on its ref.
+        let targetLabel: String? = req.args["ref"] == nil
+            ? (req.verb == "click" ? req.string("text") : (req.verb == "type" || req.verb == "set-value") ? req.string("label") : nil)
+            : nil
+        if let label = targetLabel {
+            switch clickTarget(req, text: label) {
             case .failure(let e): return .failure(e)
             case .success(let m):
-                for k in ["text", "window", "role"] { req.args[k] = nil }
+                if req.verb == "click" { req.args["text"] = nil } else { req.args["label"] = nil }
+                req.args["window"] = nil
+                req.args["role"] = nil
                 req.args["ref"] = .string(m.ref)
                 var env = handle(req)
                 if env.ok, case .object(var o)? = env.data {

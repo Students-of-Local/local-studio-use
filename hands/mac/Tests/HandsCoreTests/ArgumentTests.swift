@@ -116,4 +116,44 @@ final class ArgumentTests: XCTestCase {
         XCTAssertEqual(try call("lend", .null).error?.code, .needsLend)
         XCTAssertEqual(calls.count, 2)
     }
+
+    func testTypeAndSetValueAcceptWindowAndLabel() throws {
+        XCTAssertTrue(try call("type", .object(["window": 42, "label": "Search", "text": "hello"])).ok)
+        XCTAssertEqual(calls.last?.int("window"), 42)
+        XCTAssertEqual(calls.last?.string("label"), "Search")
+        XCTAssertEqual(calls.last?.string("text"), "hello")
+
+        XCTAssertTrue(try call("set_value", .object(["window": 42, "label": "Volume", "role": "slider", "value": "50"])).ok)
+        XCTAssertEqual(calls.last?.int("window"), 42)
+        XCTAssertEqual(calls.last?.string("label"), "Volume")
+        XCTAssertEqual(calls.last?.string("role"), "slider")
+        XCTAssertEqual(calls.last?.string("value"), "50")
+
+        // CLI positional parsing skips `ref` when `--window` and `--label` are given.
+        let cliType = try HandsParse.command(["type", "--window", "42", "--label", "Search", "hello", "world"]).get()
+        XCTAssertNil(cliType.string("ref"))
+        XCTAssertEqual(cliType.int("window"), 42)
+        XCTAssertEqual(cliType.string("label"), "Search")
+        XCTAssertEqual(cliType.string("text"), "hello world")
+
+        let cliSet = try HandsParse.command(["set-value", "--window", "42", "--label", "Volume", "50"]).get()
+        XCTAssertNil(cliSet.string("ref"))
+        XCTAssertEqual(cliSet.int("window"), 42)
+        XCTAssertEqual(cliSet.string("label"), "Volume")
+        XCTAssertEqual(cliSet.string("value"), "50")
+
+        // Invalid combinations never reach the dispatcher.
+        let before = calls.count
+        for (verb, args) in [
+            ("type", JSONValue.object(["ref": "1", "label": "Search", "text": "hi"])),
+            ("type", JSONValue.object(["label": "Search", "text": "hi"])),
+            ("type", JSONValue.object(["text": "hi"])),
+            ("set_value", JSONValue.object(["ref": "1", "label": "Volume", "value": "50"])),
+            ("set_value", JSONValue.object(["label": "Volume", "value": "50"])),
+            ("set_value", JSONValue.object(["value": "50"])),
+        ] {
+            XCTAssertEqual(try call(verb, args).error?.code, .badArguments)
+        }
+        XCTAssertEqual(calls.count, before)
+    }
 }

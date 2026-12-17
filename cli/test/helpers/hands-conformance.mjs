@@ -18,8 +18,8 @@ export const VERBS = {
 	get: { readOnly: true, required: ["ref"], props: { ref: S, property: S, copy: B } },
 	shot: { readOnly: false, required: ["window"], props: { window: I, out: S, zoom: S, cursor: B } },
 	click: { readOnly: false, required: [], props: { ref: S, window: I, text: S, role: S, button: S, item: S, wait: I } },
-	type: { readOnly: false, required: ["ref"], props: { ref: S, text: S, paste: B, wait: I } },
-	set_value: { readOnly: false, required: ["ref", "value"], props: { ref: S, value: S, wait: I } },
+	type: { readOnly: false, required: [], props: { ref: S, window: I, label: S, role: S, text: S, paste: B, wait: I } },
+	set_value: { readOnly: false, required: ["value"], props: { ref: S, window: I, label: S, role: S, value: S, wait: I } },
 	press: { readOnly: false, required: ["ref", "key"], props: { ref: S, key: S, wait: I } },
 	click_at: { readOnly: false, required: ["window", "x", "y"], props: { window: I, x: I, y: I, count: I, button: S, item: S, wait: I } },
 	drag: { readOnly: false, required: ["window", "x", "y", "x2", "y2"], props: { window: I, x: I, y: I, x2: I, y2: I, steps: I, wait: I } },
@@ -291,6 +291,12 @@ export const CHECKS = [
 				assertError(await s.call("get", {}), "bad_arguments");
 				assertError(await s.call("type", { ref: "1" }), "bad_arguments");
 				assertError(await s.call("type", { ref: "1", text: "a", paste: true }), "bad_arguments");
+				assertError(await s.call("type", { ref: "1", label: "Note", text: "a" }), "bad_arguments");
+				assertError(await s.call("type", { label: "Note", text: "a" }), "bad_arguments");
+				assertError(await s.call("type", { text: "a" }), "bad_arguments");
+				assertError(await s.call("set_value", { ref: "1", label: "Note", value: "a" }), "bad_arguments");
+				assertError(await s.call("set_value", { label: "Note", value: "a" }), "bad_arguments");
+				assertError(await s.call("set_value", { value: "a" }), "bad_arguments");
 				assertError(await s.call("click", { ref: "1", text: "OK" }), "bad_arguments");
 				assertError(await s.call("click", { text: "OK" }), "bad_arguments");
 				assertError(await s.call("snapshot", {}), "bad_arguments");
