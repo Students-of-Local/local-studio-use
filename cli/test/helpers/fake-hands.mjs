@@ -96,7 +96,7 @@ function parse(name, input) {
 		if (input.ref === undefined && (input.text === undefined || input.window === undefined)) return bad("ref is missing (or pass window and text)");
 	}
 	if (name === "type" || name === "set_value") {
-		if (input.ref !== undefined && (input.label !== undefined || input.role !== undefined)) return bad("pass ref, or window and label, not both");
+		if (input.ref !== undefined && (input.label !== undefined || input.role !== undefined || input.window !== undefined)) return bad("pass ref, or window and label, not both");
 		if (input.ref === undefined && (input.label === undefined || input.window === undefined)) return bad("ref is missing (or pass window and label)");
 	}
 	if ((name === "snapshot" || name === "find") && input.app === undefined && input.window === undefined) return bad("say which window: app or window");

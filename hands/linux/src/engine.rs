@@ -1505,7 +1505,7 @@ impl Engine {
 
     fn find_by_label(
         &mut self,
-        w: &Window,
+        w: &Win,
         text: &str,
         role: Option<String>,
     ) -> HResult<(String, Row)> {

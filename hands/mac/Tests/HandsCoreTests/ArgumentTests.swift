@@ -146,9 +146,11 @@ final class ArgumentTests: XCTestCase {
         let before = calls.count
         for (verb, args) in [
             ("type", JSONValue.object(["ref": "1", "label": "Search", "text": "hi"])),
+            ("type", JSONValue.object(["ref": "1", "window": 42, "text": "hi"])),
             ("type", JSONValue.object(["label": "Search", "text": "hi"])),
             ("type", JSONValue.object(["text": "hi"])),
             ("set_value", JSONValue.object(["ref": "1", "label": "Volume", "value": "50"])),
+            ("set_value", JSONValue.object(["ref": "1", "window": 42, "value": "50"])),
             ("set_value", JSONValue.object(["label": "Volume", "value": "50"])),
             ("set_value", JSONValue.object(["value": "50"])),
         ] {

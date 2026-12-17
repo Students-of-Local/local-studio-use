@@ -341,7 +341,7 @@ public enum HandsParse {
             }
         }
         if tool.verb == "type" || tool.verb == "set-value" {
-            if r.args["ref"] != nil, r.args["label"] != nil || r.args["role"] != nil { return .failure(usage(tool, "pass ref, or window and label, not both")) }
+            if r.args["ref"] != nil, r.args["label"] != nil || r.args["role"] != nil || r.args["window"] != nil { return .failure(usage(tool, "pass ref, or window and label, not both")) }
             if r.args["ref"] == nil, r.args["label"] == nil || r.args["window"] == nil {
                 return .failure(usage(tool, r.args["label"] != nil || r.args["window"] != nil ? "label and window go together" : "ref is missing (or pass window and label)"))
             }

@@ -204,16 +204,24 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Type text into an element by ref: inserts it at the element's selection through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"paste\":true}",
+			"description": "Type text into an element by ref, or by its label in a window (no snapshot needed): inserts it at the element's selection through accessibility, never by posting keys. Prints the value it read back. paste: true types what you copied with get. Example: {\"ref\":\"7\",\"paste\":true} or {\"window\":4211,\"label\":\"Search\",\"text\":\"hello\"}",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"label": {
+						"description": "With window: the label of the element to type into, as the window shows it.",
+						"type": "string"
+					},
 					"paste": {
 						"description": "Type what this session copied (get with copy: true) instead of text.",
 						"type": "boolean"
 					},
 					"ref": {
-						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.",
+						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.",
+						"type": "string"
+					},
+					"role": {
+						"description": "With label: only elements of this role (textfield, textarea, ...), when the label is on more than one.",
 						"type": "string"
 					},
 					"text": {
@@ -223,11 +231,12 @@
 					"wait": {
 						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
+					},
+					"window": {
+						"description": "With label: the window id from `windows`.",
+						"type": "integer"
 					}
 				},
-				"required": [
-					"ref"
-				],
 				"type": "object"
 			},
 			"name": "type"
@@ -237,12 +246,20 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Replace an element's whole value (a text field, a slider). Prints the value it read back.",
+			"description": "Replace an element's whole value (a text field, a slider) by ref, or by its label in a window (no snapshot needed). Prints the value it read back. Example: {\"ref\":\"7\",\"value\":\"42\"} or {\"window\":4211,\"label\":\"Volume\",\"value\":\"42\"}",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"label": {
+						"description": "With window: the label of the element to update, as the window shows it.",
+						"type": "string"
+					},
 					"ref": {
-						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.",
+						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.",
+						"type": "string"
+					},
+					"role": {
+						"description": "With label: only elements of this role (textfield, slider, ...), when the label is on more than one.",
 						"type": "string"
 					},
 					"value": {
@@ -252,10 +269,13 @@
 					"wait": {
 						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
 						"type": "integer"
+					},
+					"window": {
+						"description": "With label: the window id from `windows`.",
+						"type": "integer"
 					}
 				},
 				"required": [
-					"ref",
 					"value"
 				],
 				"type": "object"
