@@ -22,8 +22,20 @@ pub fn parse_gsettings_bool(out: &str) -> GnomeA11y {
     }
 }
 
+fn gsettings_cmd() -> Command {
+    let mut cmd = Command::new("gsettings");
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", crate::atspi::session_address());
+    }
+    cmd
+}
+
 fn check_gnome_a11y() -> GnomeA11y {
-    let Ok(out) = Command::new("gsettings")
+    let Ok(out) = gsettings_cmd()
         .args([
             "get",
             "org.gnome.desktop.interface",
@@ -42,7 +54,7 @@ fn check_gnome_a11y() -> GnomeA11y {
 }
 
 fn enable_gnome_a11y() -> Result<(), String> {
-    let status = Command::new("gsettings")
+    let out = gsettings_cmd()
         .args([
             "set",
             "org.gnome.desktop.interface",
@@ -50,13 +62,27 @@ fn enable_gnome_a11y() -> Result<(), String> {
             "true",
         ])
         .stdin(Stdio::null())
-        .status()
+        .output()
         .map_err(|e| format!("could not run gsettings: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("gsettings exited with {status}"))
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "gsettings exited with {}: {}",
+            out.status,
+            stderr.trim()
+        ));
     }
+    if check_gnome_a11y() != GnomeA11y::Enabled {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = if stderr.trim().is_empty() {
+            "readback remained disabled (session bus or dconf may be unavailable or locked)"
+                .to_string()
+        } else {
+            format!("readback remained disabled ({})", stderr.trim())
+        };
+        return Err(detail);
+    }
+    Ok(())
 }
 
 pub fn format_report(
@@ -92,11 +118,28 @@ pub fn format_report(
     }
 
     let mut hints = Vec::new();
-    if grants_json
-        .get("missing")
+    let apps_failed = grants_json
+        .get("grants")
         .and_then(Value::as_array)
-        .is_some_and(|m| !m.is_empty())
-    {
+        .is_some_and(|list| {
+            list.iter().any(|g| {
+                g.get("name").and_then(Value::as_str) == Some("Apps")
+                    && g.get("ok").and_then(Value::as_bool) == Some(false)
+            })
+        })
+        || grants_json
+            .get("missing")
+            .and_then(Value::as_array)
+            .is_some_and(|m| {
+                m.iter().any(|item| {
+                    let s = item
+                        .as_str()
+                        .or_else(|| item.get("grant").and_then(Value::as_str))
+                        .unwrap_or("");
+                    s.eq_ignore_ascii_case("accessibility") || s.eq_ignore_ascii_case("apps")
+                })
+            });
+    if apps_failed {
         hints.push(
             "Install and start the AT-SPI bus: sudo apt install at-spi2-core (or your distro's at-spi2-core package)."
                 .to_string(),
@@ -201,5 +244,19 @@ mod tests {
         assert!(text.contains(
             "Applied: gsettings set org.gnome.desktop.interface toolkit-accessibility true"
         ));
+    }
+
+    #[test]
+    fn report_omits_atspi_install_hint_when_apps_ok_and_only_screenshots_missing() {
+        let grants = json!({
+            "grants": [
+                {"name": "Apps", "ok": true, "text": "AT-SPI ready"},
+                {"name": "Screenshots", "ok": false, "text": "portal only"}
+            ],
+            "missing": ["Screenshots"]
+        });
+        let report = format_report(&grants, GnomeA11y::Enabled, "GNOME", false);
+        assert!(report.contains("[OK] Apps"));
+        assert!(!report.contains("at-spi2-core"));
     }
 }
