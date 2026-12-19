@@ -1,78 +1,74 @@
-# Local Studio Use
+# Local Studio Computer (`lsc`)
 
-[![CI](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml/badge.svg?branch=main)](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml)
+[![CI](https://github.com/Students-of-Local/local-studio-use/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Students-of-Local/local-studio-use/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-Browser use and computer use for AI agents. Claude Code, Codex, pi or any MCP client drives your real browser in
-background tabs of its own while you keep working, and reaches desktop apps through a platform driver.
+Background computer use and zero-extension browser control for AI agents across macOS, Linux, and Windows.
 
-- **The Chrome extension** (`src/`, `static/`): Chromium 141+ (Helium, Chrome, Brave, Edge, Chromium). It runs the
-  agent's tabs and the side panel.
-- **Computer use** (`hands/`): `local-studio-computer`, the helper that reads and acts on desktop apps (AT-SPI on Linux,
-  Accessibility on macOS).
-- **The MCP server** (`local-studio`): `local-studio-browser mcp`, a stdio server with the browser and computer tools.
-- **One small helper** (`cli/`): `local-studio-browser`, the command line tool and the native host the extension talks to.
+Zero focus steal. Zero cursor hijack. Zero browser extensions.
 
-The Local Studio app ships all of them and keeps them updated. With the app running, the side panel chats through it on
-your local models, and the extension holds no API key.
+## Architecture
 
-## Install
+- **Native OS hands (`hands/`)**: `local-studio-computer` talks directly to each OS accessibility and off-screen window capture API so agents work quietly behind your windows without annoying overlays or cursor fighting:
+  - **macOS (`hands/mac`)**: Swift + Rust static engine using Accessibility (`AXUIElement`) and `ScreenCaptureKit`, plus a drag-and-drop `lsc grant` permission assistant featuring the Local Studio brand mark.
+  - **Linux (`hands/linux`)**: Static Rust binary (x86_64 and aarch64 musl) using batched AT-SPI2 cache reads, Hyprland/Sway/X11 background workspaces, and Wayland off-screen capture (`hyprland_toplevel_export_manager_v1`) even over bare SSH.
+  - **Windows (`hands/windows`)**: Native Rust binary using UI Automation (`IUIAutomation`) and `PrintWindow` off-screen capture.
+- **Unified CLI, REPL, and MCP server (`cli/`)**: `lsc` combines all 18 native `computer_*` verbs (including `wait_for`, `annotate: true` Set-of-Marks badges, universal label targeting, and `<50ms` `hands/stop` preemption) with a zero-extension hybrid browser engine (`lsc repl`, `lsc browse`, `browse_*` MCP tools).
 
-For a packaged build, see [releases](https://github.com/Students-of-Local/local-studio-use/releases)
-and the [release installation guide](docs/updates.md). The release workflow packages Browser and Computer
-together for Apple silicon Macs and for Linux on x64 and arm64.
-
-To build from source, use Node 22, git and a Chromium 141+ browser.
+## Quick Start
 
 ```bash
-git clone https://github.com/Students-of-Local/local-studio-use && cd local-studio-use
-./scripts/setup-siblings.sh        # clones pinned pi-mono and mini-lit into vendor/, patches, installs
-npm run build                      # writes the unpacked extension to dist-chrome/
-(cd cli && npm run build && npm link)
-local-studio-browser setup         # registers the native host, waits for the extension, offers to add the MCP server
+# Build the CLI
+cd cli && npm ci && npm run build
+
+# Build the native helper on macOS
+hands/mac/scripts/package.sh ~/.local/bin
+
+# Or on Linux
+(cd hands/linux && cargo build --release && cp target/release/local-studio-computer ~/.local/bin/)
+
+# Or on Windows
+(cd hands/windows && cargo build --release)
+
+# Check status and grant OS permissions (drag-and-drop on macOS)
+lsc doctor
+lsc grant
+lsc setup
 ```
 
-Then open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick `dist-chrome/`. The
-extension ID (`igjafcggmahiboobmnhfkndodphjdnhg`) comes from the manifest key, so it is the same in every copy.
-`local-studio-browser doctor` checks each piece and prints the command that fixes it.
+## Usage
 
-## Claude Code
-
-`local-studio-browser setup` offers to do this. By hand:
+### Single-session JS REPL (like `ardia repl`)
 
 ```bash
-claude mcp add --scope user local-studio -- ~/.local-studio/browser/local-studio-browser mcp
+lsc repl -e '
+  const w = await windows();
+  const page = await openTab("https://example.com");
+  const snap = await page.snapshot();
+  const shot = await page.screenshot({ annotate: true });
+  return { windows: w.data.windows.length, title: snap.title, marks: shot.marks };
+'
 ```
 
-That path is the launcher `local-studio-browser install` writes; it pins Node by absolute path, so an agent started from
-a GUI app needs no `node` on its PATH. [GUIDE.md](GUIDE.md#connect-your-agent) has Codex, OpenCode, Cursor and others.
-
-## Checks
+### Direct CLI commands
 
 ```bash
-./check.sh                         # biome, tsc, theme check, extension and CLI unit tests
+lsc windows
+lsc snapshot 4211 --annotate
+lsc wait-for 4211 --text "Export complete" --timeout 8000
+lsc browse read https://example.com
+lsc browse read-urls https://example.com https://iana.org
+lsc mcp
 ```
 
-CI (`.github/workflows/browser-ci.yml`) runs the same on every pull request, plus the CLI on Windows, the headless
-end-to-end tests, an install from an empty home folder and the market eval.
+## Protocol & Checks
 
-## More
+```bash
+./check.sh
+```
 
-- [GUIDE.md](GUIDE.md): the full user guide (sessions, skills, library, remote MCP, safety model).
-- [docs/](docs/README.md): design notes and references. [docs/remote.md](docs/remote.md): reaching the MCP server from
-  claude.ai, ChatGPT and grok.com.
-- [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [PRIVACY.md](PRIVACY.md).
-
-## Credits
-
-The agent bridge is the work of [0xSero](https://github.com/0xSero)
-([0xSero/sitegeist](https://github.com/0xSero/sitegeist)). The extension is
-[Mario Zechner](https://github.com/badlogic)'s [Sitegeist](https://github.com/badlogic/sitegeist),
-built on his [pi](https://github.com/badlogic/pi-mono) and
-[mini-lit](https://github.com/badlogic/mini-lit) libraries. Details are in
-[GUIDE.md](GUIDE.md#credits) and [docs/fork-changes.md](docs/fork-changes.md).
+See [docs/hands-protocol.md](docs/hands-protocol.md) for the full 18-verb wire specification and conformance suite.
 
 ## License
 
-[AGPL-3.0](LICENSE), unchanged from upstream. If you run a modified version for others over a network, the AGPL asks you
-to offer them its source. The Local Studio name and logo are not covered by this license.
+[AGPL-3.0](LICENSE). The Local Studio name and logo are not covered by this license.

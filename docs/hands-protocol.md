@@ -10,8 +10,9 @@ The conformance suite is what the wire is: where this page and the suite disagre
 
 | Helper | Command | Answers `initialize` as | Connector name |
 | --- | --- | --- | --- |
-| Local Studio, macOS | `local-studio-computer mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
+| Local Studio, macOS (`hands/mac`) | `local-studio-computer mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
 | Local Studio, Linux (`hands/linux`) | `local-studio-computer mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
+| Local Studio, Windows (`hands/windows`) | `local-studio-computer.exe mcp [--connector]` | `local-studio-computer` | `local-studio-connector` |
 
 `computerHelper()` in `cli/src/computer.ts` looks in this order and takes the first that exists:
 
@@ -85,6 +86,13 @@ never answers with a connector name.
 ### `ping`
 
 Result `{}`.
+
+### `hands/stop` and `notifications/cancelled`
+
+A helper runs a dedicated non-blocking stdin reader so cancellation preempts any in-flight poll, `wait_for`, or `run_steps` batch within 50 ms:
+
+- `notifications/cancelled` (JSON-RPC notification, no `id`): cancels the named `requestId` (or the current in-flight operation) with no reply.
+- `hands/stop` (JSON-RPC request): cancels all in-flight waits/batches immediately and answers `{"stopped": true, "epoch": <integer>}`.
 
 ### `hands/grants` (optional)
 
@@ -198,35 +206,36 @@ Argument checks, before anything runs, all answer `bad_arguments`:
 - an unknown tool (message `unknown tool <name>`), an unknown argument (`unknown argument <k>`), a wrong type
   (`<k> takes a number`, `true or false`, `a list of strings`, `a list of objects`), a required argument missing
   (`<k> is missing`).
-- `type`: exactly one of `text` and `paste: true`, plus `ref`, or `window` and `label` together, never both. `set_value`: `ref`, or `window` and `label` together, never both. `click`: `ref`, or `window` and `text` together, never both.
-  `snapshot`, `find`: `app` or `window`. `snapshot`: `format` is `rows` or `json`, `since` is `latest`, `max_elements` is
+- `type`: exactly one of `text` and `paste: true`, plus `ref`, or `window` and `label` together, never both. `set_value`, `scroll`, `select`, `toggle`: `ref`, or `window` and `label` together, never both. `click`: `ref`, or `window` and `text` together, never both.
+  `snapshot`, `find`: `app` or `window`. `wait_for`: `window` plus at least one of `text`, `query`, or `role`, with `timeout_ms` from 50 to 30000. `snapshot`: `format` is `rows` or `json`, `since` is `latest`, `max_elements` is
   1 or more. `wait` is 0 to 120.
 - `run_steps`: 1 to 32 steps, each `{tool, args}` (`tool` may carry `computer_`, `-` or `_`). A step's tool must be one of
-  `click type set_value press click_at drag scroll select toggle menu`; anything else (a read, `open`, `run_steps`, a
+  `click type set_value press click_at drag scroll select toggle menu wait_for`; anything else (a read, `open`, `run_steps`, a
   managing verb, `lend`) is refused as `step N: <tool> can't be a step`, and nothing runs.
 - A string argument may be given as a number or boolean; it is read as its JSON text.
 
 ## The verbs
 
-Every helper lists these 17. `wait` (integer, 0 to 120 seconds) is an optional argument of every acting verb but `shot`:
+Every helper lists these 18. `wait` (integer, 0 to 120 seconds) is an optional argument of every acting verb but `shot`:
 how long to wait while the person is using the app.
 
 | Verb | Read only | Required | Optional |
 | --- | --- | --- | --- |
 | `windows` | yes | | |
-| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `root` string, `depth` integer, `screenshot` boolean, `zoom` string |
+| `snapshot` | yes | | `app` string, `window` integer, `query` string, `since` string, `max_elements` integer, `format` string, `interactive` boolean, `compact` boolean, `root` string, `depth` integer, `screenshot` boolean, `zoom` string, `annotate` boolean |
 | `find` | yes | | `app`, `window` integer, `role`, `name`, `text`, `value`, `limit` integer |
 | `get` | yes | `ref` | `property` (value, text, title, role, bounds, states), `copy` boolean |
-| `shot` | no | `window` integer | `out` string, `zoom` string, `cursor` boolean |
+| `wait_for` | yes | `window` integer | `text`, `query`, `role`, `gone` boolean, `timeout_ms` integer (50 to 30000) |
+| `shot` | no | `window` integer | `out` string, `zoom` string, `cursor` boolean, `annotate` boolean |
 | `click` | no | | `ref`, `window` integer, `text`, `role`, `button` (left, right), `item`, `wait` |
 | `type` | no | | `ref`, `window` integer, `label`, `role`, `text`, `paste` boolean, `wait` |
 | `set_value` | no | `value` | `ref`, `window` integer, `label`, `role`, `wait` |
 | `press` | no | `ref`, `key` | `wait` |
 | `click_at` | no | `window`, `x`, `y` integers | `count` integer, `button`, `item`, `wait` |
 | `drag` | no | `window`, `x`, `y`, `x2`, `y2` integers | `steps` integer, `wait` |
-| `scroll` | no | `ref`, `direction` (up, down, left, right) | `amount` integer, `wait` |
-| `select` | no | `ref`, `option` | `wait` |
-| `toggle` | no | `ref` | `wait` |
+| `scroll` | no | `direction` (up, down, left, right) | `ref`, `window` integer, `label`, `role`, `amount` integer, `wait` |
+| `select` | no | `option` | `ref`, `window` integer, `label`, `role`, `wait` |
+| `toggle` | no | | `ref`, `window` integer, `label`, `role`, `wait` |
 | `menu` | no | `window` integer, `path` (`File > New`) | `wait` |
 | `run_steps` | no | `steps` (list of objects) | `wait` |
 | `open` | no | `app` | `targets` (list of strings), `new_window` boolean, `wait` |

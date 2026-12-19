@@ -355,8 +355,7 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { nil }
 
     func update(kind: PermissionHelper.PermissionKind) {
-        let prefix = target.isAppBundle ? "Drag into " : "CLI binary - drag into "
-        subtitleLabel.stringValue = prefix + kind.title
+        subtitleLabel.stringValue = "Drag into " + kind.title
     }
 
     override func updateTrackingAreas() {
@@ -528,8 +527,8 @@ private final class PermissionFloaterPanel: NSPanel {
         brandLabel.textColor = FloaterPalette.text
         brandLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        panePill.font = .systemFont(ofSize: 10.5, weight: .medium)
-        panePill.textColor = FloaterPalette.cobalt
+        panePill.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        panePill.textColor = FloaterPalette.adaptive(light: FloaterPalette.hex(0x1B4ED8), dark: FloaterPalette.hex(0x7FA6FF))
         panePill.wantsLayer = true
         panePill.layer?.cornerRadius = 5
         panePill.alignment = .center

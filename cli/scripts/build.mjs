@@ -1,18 +1,24 @@
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { buildInfo } from "../../scripts/build-info.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-// LOCAL_STUDIO_BROWSER_CLI_OUT_DIR builds elsewhere: the checkout updater builds next to dist and swaps it in
-// only when the build succeeded (cli/src/checkout.ts).
-const outDir = process.env.LOCAL_STUDIO_BROWSER_CLI_OUT_DIR || join(root, "dist");
-// What this build was made from; compared with the extension's (src/update/build.ts).
-const info = buildInfo(join(root, ".."));
-// LOCAL_STUDIO_BROWSER_CLI_COMPILED=1 makes the bundle that scripts/compile.mjs turns into the single executable inside
-// Local Studio: it starts itself and finds the extension next to itself (src/self.ts) rather than through Node.
-const compiled = process.env.LOCAL_STUDIO_BROWSER_CLI_COMPILED === "1";
+const repoRoot = join(root, "..");
+const outDir = process.env.LSC_CLI_OUT_DIR || process.env.LOCAL_STUDIO_BROWSER_CLI_OUT_DIR || join(root, "dist");
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+
+let commit = "unknown";
+try {
+	commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+} catch {
+	// Outside git checkout
+}
+
+const info = { version: pkg.version ?? "2.0.0", commit, builtAt: new Date().toISOString() };
+const compiled = process.env.LSC_CLI_COMPILED === "1" || process.env.LOCAL_STUDIO_BROWSER_CLI_COMPILED === "1";
+
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
@@ -24,18 +30,16 @@ await build({
 	target: ["node20"],
 	format: "esm",
 	outdir: outDir,
-	banner: { js: "#!/usr/bin/env node" },
-	// Bundle everything (incl. the MCP SDK and zod) so the CLI is self-contained and runs
-	// from a global link or npx without a node_modules next to dist.
+	banner: {
+		js: "#!/usr/bin/env node\nimport { createRequire as __lscCreateRequire } from 'node:module'; const require = __lscCreateRequire(import.meta.url);",
+	},
 	packages: "bundle",
 	sourcemap: !compiled,
 	minify: compiled,
 	legalComments: "none",
-	// keys/local-studio-release.pub is bundled as text: the key that verifies releases ships inside the CLI. The Local Studio
-	// plugins (plugins/, cli/src/local-studio.ts) ship the same way, so every copy of the program can install them.
-	loader: { ".pub": "text", ".md": "text", ".toml": "text" },
-	define: { __LOCAL_STUDIO_BROWSER_BUILD__: JSON.stringify(info), __LOCAL_STUDIO_BROWSER_COMPILED__: JSON.stringify(compiled) },
+	define: { __LSC_BUILD__: JSON.stringify(info) },
 	logLevel: "info",
 });
+
 chmodSync(join(outDir, "index.js"), 0o755);
 writeFileSync(join(outDir, "build-info.json"), `${JSON.stringify(info, null, "\t")}\n`);

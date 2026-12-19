@@ -30,21 +30,22 @@ const ref = p("ref", S, "A ref or a row number from your latest snapshot.", true
 
 const TOOLS = [
 	tool("windows", true, []),
-	tool("snapshot", true, [p("app", S, "App"), p("window", I, "Window id"), p("query", S, "Filter"), p("since", S, "latest"), p("max_elements", I, "Rows"), p("format", S, "rows or json"), p("interactive", B, "Actionable only"), p("compact", B, "Collapse"), p("depth", I, "Depth"), p("screenshot", B, "Picture"), p("zoom", S, "Region")]),
+	tool("snapshot", true, [p("app", S, "App"), p("window", I, "Window id"), p("query", S, "Filter"), p("since", S, "latest"), p("max_elements", I, "Rows"), p("format", S, "rows or json"), p("interactive", B, "Actionable only"), p("compact", B, "Collapse"), p("depth", I, "Depth"), p("screenshot", B, "Picture"), p("zoom", S, "Region"), p("annotate", B, "Set-of-Marks badges")]),
 	tool("find", true, [p("app", S, "App"), p("window", I, "Window id"), p("role", S, "Role"), p("name", S, "Name"), p("text", S, "Text"), p("value", S, "Value"), p("limit", I, "Limit")]),
 	tool("get", true, [ref, p("property", S, "Property"), p("copy", B, "Hold on the agent clipboard")]),
+	tool("wait_for", true, [p("window", I, "Window id", true), p("text", S, "Text"), p("query", S, "Query"), p("role", S, "Role"), p("gone", B, "Wait until gone"), p("timeout_ms", I, "Timeout ms")]),
 	tool("click", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("text", S, "Label"), p("role", S, "Role"), p("button", S, "left or right"), p("item", S, "Context menu item"), wait]),
 	tool("type", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("text", S, "Text"), p("paste", B, "Paste"), wait]),
 	tool("set_value", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("value", S, "Value", true), wait]),
 	tool("press", false, [ref, p("key", S, "Keys", true), wait]),
 	tool("click_at", false, [p("window", I, "Window id", true), p("x", I, "x", true), p("y", I, "y", true), p("count", I, "Clicks"), p("button", S, "Button"), p("item", S, "Item"), wait]),
 	tool("drag", false, [p("window", I, "Window id", true), p("x", I, "x", true), p("y", I, "y", true), p("x2", I, "x2", true), p("y2", I, "y2", true), p("steps", I, "Moves"), wait]),
-	tool("scroll", false, [ref, p("direction", S, "Direction", true), p("amount", I, "Notches"), wait]),
-	tool("select", false, [ref, p("option", S, "Option", true), wait]),
+	tool("scroll", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("direction", S, "Direction", true), p("amount", I, "Notches"), wait]),
+	tool("select", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), p("option", S, "Option", true), wait]),
 	tool("menu", false, [p("window", I, "Window id", true), p("path", S, "File > New", true), wait]),
 	tool("run_steps", false, [p("steps", "array<object>", "Steps", true), wait]),
-	tool("toggle", false, [ref, wait]),
-	tool("shot", false, [p("window", I, "Window id", true), p("out", S, "File name"), p("zoom", S, "Region"), p("cursor", B, "Draw the cursor")]),
+	tool("toggle", false, [p("ref", S, "A ref"), p("window", I, "Window id"), p("label", S, "Label"), p("role", S, "Role"), wait]),
+	tool("shot", false, [p("window", I, "Window id", true), p("out", S, "File name"), p("zoom", S, "Region"), p("cursor", B, "Draw the cursor"), p("annotate", B, "Set-of-Marks badges")]),
 	tool("open", false, [p("app", S, "App", true), p("targets", "array<string>", "Files"), p("new_window", B, "Fresh window"), wait]),
 	// Extensions, as Local Studio had: listed, and refused to a connector.
 	tool("move", false, [p("window", I, "Window id", true), p("frame", S, "Frame"), p("workspace", I, "Workspace"), p("display", S, "Display")]),
@@ -56,7 +57,7 @@ const TOOLS = [
 ].filter((t) => !(broken.startsWith("drop:") && t.name === broken.slice(5)));
 
 const MANAGING = new Set(["arrange", "move", "close", "switch", "focus", "frame"]);
-const STEPS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu"];
+const STEPS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu", "wait_for"];
 const ACTS = new Set(TOOLS.filter((t) => !t.readOnly && t.name !== "shot").map((t) => t.name));
 
 function schema(t) {
@@ -95,9 +96,13 @@ function parse(name, input) {
 		if (input.ref !== undefined && (input.text !== undefined || input.role !== undefined)) return bad("pass ref, or window and text, not both");
 		if (input.ref === undefined && (input.text === undefined || input.window === undefined)) return bad("ref is missing (or pass window and text)");
 	}
-	if (name === "type" || name === "set_value") {
+	if (name === "type" || name === "set_value" || name === "scroll" || name === "select" || name === "toggle") {
 		if (input.ref !== undefined && (input.label !== undefined || input.role !== undefined || input.window !== undefined)) return bad("pass ref, or window and label, not both");
 		if (input.ref === undefined && (input.label === undefined || input.window === undefined)) return bad("ref is missing (or pass window and label)");
+	}
+	if (name === "wait_for") {
+		if (input.text === undefined && input.query === undefined && input.role === undefined) return bad("wait_for needs text, query or role");
+		if (input.timeout_ms !== undefined && !(input.timeout_ms >= 50 && input.timeout_ms <= 30000)) return bad(`timeout_ms is 50 to 30000, not ${input.timeout_ms}`);
 	}
 	if ((name === "snapshot" || name === "find") && input.app === undefined && input.window === undefined) return bad("say which window: app or window");
 	if (name === "snapshot" && input.format !== undefined && !["rows", "json"].includes(input.format)) return bad(`format is rows or json, not ${input.format}`);
@@ -155,6 +160,10 @@ lines.on("line", (line) => {
 			});
 		case "ping":
 			return reply(m.id, { result: {} });
+		case "hands/stop":
+			return reply(m.id, { result: { stopped: true, epoch: 1 } });
+		case "hands/grants":
+			return reply(m.id, { result: { grants: [], missing: [] } });
 		case "tools/list":
 			return reply(m.id, { result: { tools: listed } });
 		case "tools/call": {

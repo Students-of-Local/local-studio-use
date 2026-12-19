@@ -1,0 +1,2186 @@
+//! Native Windows backend: single-pass cached COM UI Automation (`IUIAutomationCacheRequest`),
+//! background Win32 messaging (`PostMessageW`), background `PrintWindow(PW_RENDERFULLCONTENT)`
+//! capture, DWM cloaked-window filtering, `GetLastInputInfo` user-activity probing, and UIPI
+//! token elevation inspection.
+
+use crate::access::Mode;
+use crate::envelope::{Code, HResult, HandsError, Retry};
+use crate::guard;
+use crate::model::{
+    Backend, ElemId, ElemInfo, ForegroundState, GrantReport, GrantRow, KeySpec, LaunchResult,
+    MissingGrant, PatternFlags, PressOutcome, ToggleState, UiNode, UiTree, WinInfo,
+};
+use crate::shot::Image;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use windows::core::{w, Interface, BSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, FALSE, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ, SRCCOPY,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, CREATE_NEW_PROCESS_GROUP, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
+};
+use windows::Win32::UI::Accessibility::{
+    AutomationElementMode_Full, CUIAutomation, ExpandCollapseState_Collapsed,
+    ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded, IUIAutomation,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState_Indeterminate,
+    ToggleState_On, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CalendarControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
+    UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemRowPropertyId,
+    UIA_GridRowCountPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsSelectionPatternAvailablePropertyId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_IsWindowPatternAvailablePropertyId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
+    UIA_RangeValueValuePropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollBarControlTypeId,
+    UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, LASTINPUTINFO, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
+    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, SW_SHOWMINNOACTIVE,
+    SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WS_EX_TOOLWINDOW,
+};
+
+const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
+const MK_LBUTTON_FLAG: usize = 0x0001;
+const MK_RBUTTON_FLAG: usize = 0x0002;
+const VT_ARRAY_MASK: u16 = 0x2000;
+const VT_I4_CODE: u16 = 3;
+
+struct UiaState {
+    uia: IUIAutomation,
+    subtree_cache: IUIAutomationCacheRequest,
+    element_cache: IUIAutomationCacheRequest,
+}
+
+pub struct Win32Backend {
+    uia: Result<UiaState, String>,
+}
+
+impl Win32Backend {
+    pub fn new() -> Self {
+        let uia = init_uia();
+        Win32Backend { uia }
+    }
+
+    fn uia(&self) -> HResult<&UiaState> {
+        self.uia.as_ref().map_err(|e| {
+            HandsError::new(
+                Code::NotRunning,
+                format!("Windows UI Automation is not available: {e}"),
+            )
+            .suggest("Run inside an interactive Windows desktop session.")
+        })
+    }
+}
+
+fn init_uia() -> Result<UiaState, String> {
+    unsafe {
+        // Ignore RPC_E_CHANGED_MODE if COM is already initialized on this thread.
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?;
+        let subtree_cache = build_cache_request(&uia, TreeScope_Subtree)?;
+        let element_cache = build_cache_request(&uia, TreeScope_Element)?;
+        Ok(UiaState {
+            uia,
+            subtree_cache,
+            element_cache,
+        })
+    }
+}
+
+fn build_cache_request(
+    uia: &IUIAutomation,
+    scope: windows::Win32::UI::Accessibility::TreeScope,
+) -> Result<IUIAutomationCacheRequest, String> {
+    unsafe {
+        let req = uia
+            .CreateCacheRequest()
+            .map_err(|e| format!("CreateCacheRequest failed: {e}"))?;
+        req.SetTreeScope(scope)
+            .map_err(|e| format!("SetTreeScope failed: {e}"))?;
+        let filter = uia
+            .ControlViewCondition()
+            .map_err(|e| format!("ControlViewCondition failed: {e}"))?;
+        req.SetTreeFilter(&filter)
+            .map_err(|e| format!("SetTreeFilter failed: {e}"))?;
+        req.SetAutomationElementMode(AutomationElementMode_Full)
+            .map_err(|e| format!("SetAutomationElementMode failed: {e}"))?;
+        for prop in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_RuntimeIdPropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_RangeValueValuePropertyId,
+            UIA_GridRowCountPropertyId,
+            UIA_GridColumnCountPropertyId,
+            UIA_GridItemRowPropertyId,
+            UIA_GridItemColumnPropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_IsSelectionPatternAvailablePropertyId,
+            UIA_IsScrollPatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_IsRangeValuePatternAvailablePropertyId,
+            UIA_IsTextPatternAvailablePropertyId,
+            UIA_IsWindowPatternAvailablePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        Ok(req)
+    }
+}
+
+fn to_hwnd(id: i64) -> HWND {
+    HWND(id as isize as *mut core::ffi::c_void)
+}
+
+fn from_hwnd(hwnd: HWND) -> i64 {
+    hwnd.0 as isize as i64
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain([0]).collect()
+}
+
+fn is_current_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            core::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+fn is_pid_elevated(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(proc, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(proc);
+        if opened.is_err() {
+            // Opening an elevated process token from a standard process fails with ACCESS_DENIED.
+            return Some(true);
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            core::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(elevation.TokenIsElevated != 0)
+    }
+}
+
+fn process_image_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok =
+            QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                .is_ok();
+        let _ = CloseHandle(proc);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+        Some(base)
+    }
+}
+
+fn window_text(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let read = GetWindowTextW(hwnd, &mut buf);
+        if read <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..read as usize])
+    }
+}
+
+fn window_class(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let read = GetClassNameW(hwnd, &mut buf);
+        if read <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..read as usize])
+    }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cloaked: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            core::mem::size_of::<u32>() as u32,
+        );
+        hr.is_ok() && cloaked != 0
+    }
+}
+
+fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let mut r = RECT::default();
+        let ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut core::ffi::c_void,
+            core::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && r.right > r.left
+            && r.bottom > r.top;
+        if !ok && GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((r.left, r.top, w, h))
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
+    match ct {
+        UIA_ButtonControlTypeId => "button",
+        UIA_CalendarControlTypeId => "calendar",
+        UIA_CheckBoxControlTypeId => "checkbox",
+        UIA_ComboBoxControlTypeId => "combobox",
+        UIA_EditControlTypeId => "edit",
+        UIA_HyperlinkControlTypeId => "hyperlink",
+        UIA_ImageControlTypeId => "image",
+        UIA_ListItemControlTypeId => "listitem",
+        UIA_ListControlTypeId => "list",
+        UIA_MenuControlTypeId => "menu",
+        UIA_MenuBarControlTypeId => "menubar",
+        UIA_MenuItemControlTypeId => "menuitem",
+        UIA_ProgressBarControlTypeId => "progressbar",
+        UIA_RadioButtonControlTypeId => "radiobutton",
+        UIA_ScrollBarControlTypeId => "scrollbar",
+        UIA_SliderControlTypeId => "slider",
+        UIA_SpinnerControlTypeId => "spinner",
+        UIA_StatusBarControlTypeId => "statusbar",
+        UIA_TabControlTypeId => "tab",
+        UIA_TabItemControlTypeId => "tabitem",
+        UIA_TextControlTypeId => "text",
+        UIA_ToolBarControlTypeId => "toolbar",
+        UIA_ToolTipControlTypeId => "tooltip",
+        UIA_TreeControlTypeId => "tree",
+        UIA_TreeItemControlTypeId => "treeitem",
+        UIA_CustomControlTypeId => "custom",
+        UIA_GroupControlTypeId => "group",
+        UIA_ThumbControlTypeId => "thumb",
+        UIA_DataGridControlTypeId => "datagrid",
+        UIA_DataItemControlTypeId => "dataitem",
+        UIA_DocumentControlTypeId => "document",
+        UIA_SplitButtonControlTypeId => "splitbutton",
+        UIA_WindowControlTypeId => "window",
+        UIA_PaneControlTypeId => "pane",
+        UIA_HeaderControlTypeId => "header",
+        UIA_HeaderItemControlTypeId => "headeritem",
+        UIA_TableControlTypeId => "table",
+        UIA_TitleBarControlTypeId => "titlebar",
+        UIA_SeparatorControlTypeId => "separator",
+        _ => "custom",
+    }
+}
+
+fn variant_bool(v: &VARIANT) -> Option<bool> {
+    bool::try_from(v).ok()
+}
+
+fn variant_i32(v: &VARIANT) -> Option<i32> {
+    i32::try_from(v).ok()
+}
+
+fn variant_f64(v: &VARIANT) -> Option<f64> {
+    f64::try_from(v).ok()
+}
+
+fn variant_string(v: &VARIANT) -> Option<String> {
+    let b = BSTR::try_from(v).ok()?;
+    let s = b.to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn safearray_to_i32_vec(psa: *mut SAFEARRAY) -> Vec<i32> {
+    if psa.is_null() {
+        return vec![];
+    }
+    unsafe {
+        let Ok(lb) = SafeArrayGetLBound(psa, 1) else {
+            return vec![];
+        };
+        let Ok(ub) = SafeArrayGetUBound(psa, 1) else {
+            return vec![];
+        };
+        if ub < lb {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity((ub - lb + 1) as usize);
+        for idx in lb..=ub {
+            let mut val: i32 = 0;
+            if SafeArrayGetElement(psa, &idx, &mut val as *mut i32 as *mut core::ffi::c_void)
+                .is_ok()
+            {
+                out.push(val);
+            }
+        }
+        out
+    }
+}
+
+fn cached_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
+    unsafe {
+        if let Ok(v) = el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) {
+            let raw = v.as_raw();
+            if raw.Anonymous.Anonymous.vt == (VT_ARRAY_MASK | VT_I4_CODE) {
+                let psa = raw.Anonymous.Anonymous.Anonymous.parray as *mut SAFEARRAY;
+                let ids = safearray_to_i32_vec(psa);
+                if !ids.is_empty() {
+                    return ids;
+                }
+            }
+        }
+        if let Ok(psa) = el.GetRuntimeId() {
+            let ids = safearray_to_i32_vec(psa);
+            let _ = SafeArrayDestroy(psa);
+            return ids;
+        }
+        vec![]
+    }
+}
+
+fn extract_cached_info(
+    el: &IUIAutomationElement,
+    hwnd: i64,
+    win_origin: (i32, i32),
+    tree_path: Vec<usize>,
+) -> ElemInfo {
+    unsafe {
+        let ct = el.CachedControlType().unwrap_or(UIA_CustomControlTypeId);
+        let role = control_type_name(ct).to_string();
+        let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+        let automation_id = el
+            .CachedAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        let focused = el
+            .CachedHasKeyboardFocus()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+        let bounds = el.CachedBoundingRectangle().ok().and_then(|r| {
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w > 0 && h > 0 {
+                Some((r.left - win_origin.0, r.top - win_origin.1, w, h))
+            } else {
+                None
+            }
+        });
+
+        let prop_bool = |id| {
+            el.GetCachedPropertyValue(id)
+                .ok()
+                .and_then(|v| variant_bool(&v))
+                .unwrap_or(false)
+        };
+        let mut patterns = PatternFlags::default();
+        if prop_bool(UIA_IsInvokePatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::INVOKE);
+        }
+        if prop_bool(UIA_IsValuePatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::VALUE);
+        }
+        if prop_bool(UIA_IsTogglePatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::TOGGLE);
+        }
+        if prop_bool(UIA_IsSelectionItemPatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::SELECTION_ITEM);
+        }
+        if prop_bool(UIA_IsSelectionPatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::SELECTION);
+        }
+        if prop_bool(UIA_IsScrollPatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::SCROLL);
+        }
+        if prop_bool(UIA_IsExpandCollapsePatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::EXPAND_COLLAPSE);
+        }
+        if prop_bool(UIA_IsRangeValuePatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::RANGE_VALUE);
+        }
+        if prop_bool(UIA_IsTextPatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::TEXT);
+        }
+        if prop_bool(UIA_IsWindowPatternAvailablePropertyId) {
+            patterns = patterns.with(PatternFlags::WINDOW);
+        }
+
+        let readonly = prop_bool(UIA_ValueIsReadOnlyPropertyId);
+        let editable = (patterns.has(PatternFlags::VALUE)
+            || matches!(role.as_str(), "edit" | "document"))
+            && !readonly;
+
+        let mut value = el
+            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+            .ok()
+            .and_then(|v| variant_string(&v));
+        if value.is_none() && patterns.has(PatternFlags::RANGE_VALUE) {
+            value = el
+                .GetCachedPropertyValue(UIA_RangeValueValuePropertyId)
+                .ok()
+                .and_then(|v| variant_f64(&v))
+                .map(format_number);
+        }
+
+        let toggle = if patterns.has(PatternFlags::TOGGLE) {
+            el.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId)
+                .ok()
+                .and_then(|v| variant_i32(&v))
+                .map(|s| {
+                    if s == ToggleState_On.0 {
+                        ToggleState::On
+                    } else if s == ToggleState_Indeterminate.0 {
+                        ToggleState::Indeterminate
+                    } else {
+                        ToggleState::Off
+                    }
+                })
+        } else {
+            None
+        };
+
+        let expanded = if patterns.has(PatternFlags::EXPAND_COLLAPSE) {
+            el.GetCachedPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
+                .ok()
+                .and_then(|v| variant_i32(&v))
+                .and_then(|s| {
+                    if s == ExpandCollapseState_Expanded.0
+                        || s == ExpandCollapseState_PartiallyExpanded.0
+                    {
+                        Some(true)
+                    } else if s == ExpandCollapseState_Collapsed.0 {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+
+        let selected = prop_bool(UIA_SelectionItemIsSelectedPropertyId);
+
+        let table_size = el
+            .GetCachedPropertyValue(UIA_GridRowCountPropertyId)
+            .ok()
+            .and_then(|v| variant_i32(&v))
+            .zip(
+                el.GetCachedPropertyValue(UIA_GridColumnCountPropertyId)
+                    .ok()
+                    .and_then(|v| variant_i32(&v)),
+            )
+            .filter(|&(r, c)| r > 0 && c > 0);
+
+        let cell_pos = el
+            .GetCachedPropertyValue(UIA_GridItemRowPropertyId)
+            .ok()
+            .and_then(|v| variant_i32(&v))
+            .zip(
+                el.GetCachedPropertyValue(UIA_GridItemColumnPropertyId)
+                    .ok()
+                    .and_then(|v| variant_i32(&v)),
+            );
+
+        let runtime_id = cached_runtime_id(el);
+        ElemInfo {
+            id: ElemId {
+                hwnd,
+                runtime_id,
+                control_type: ct.0,
+                automation_id,
+                tree_path,
+            },
+            role,
+            name,
+            value,
+            bounds,
+            enabled,
+            offscreen,
+            focused,
+            selected,
+            toggle,
+            expanded,
+            readonly,
+            editable,
+            password,
+            patterns,
+            table_size,
+            cell_pos,
+        }
+    }
+}
+
+fn format_number(n: f64) -> String {
+    if (n - n.round()).abs() < 1e-9 && n.abs() < 1e15 {
+        format!("{}", n.round() as i64)
+    } else {
+        format!("{n:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn resolve_uia_element(state: &UiaState, elem: &ElemId) -> HResult<IUIAutomationElement> {
+    let hwnd = to_hwnd(elem.hwnd);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return Err(HandsError::new(
+                Code::WindowNotFound,
+                format!("window {} no longer exists", elem.hwnd),
+            ));
+        }
+        let root = state.uia.ElementFromHandle(hwnd).map_err(|e| {
+            HandsError::new(Code::StaleRef, format!("window element unavailable: {e}"))
+        })?;
+        if elem.tree_path.is_empty() && elem.runtime_id.is_empty() {
+            return Ok(root);
+        }
+
+        // Fast path: walk exact cached tree_path using ControlViewWalker and verify RuntimeId.
+        if let Ok(walker) = state.uia.ControlViewWalker() {
+            let mut cur = root.clone();
+            let mut ok = true;
+            for &child_idx in &elem.tree_path {
+                let mut child = walker.GetFirstChildElement(&cur).ok();
+                for _ in 0..child_idx {
+                    child = match child {
+                        Some(c) => walker.GetNextSiblingElement(&c).ok(),
+                        None => None,
+                    };
+                }
+                match child {
+                    Some(c) => cur = c,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let rid = cached_runtime_id(&cur);
+                if elem.runtime_id.is_empty() || rid == elem.runtime_id {
+                    return Ok(cur);
+                }
+            }
+        }
+
+        // Fallback: single-pass cached subtree scan matching RuntimeId (handles small tree shifts).
+        if !elem.runtime_id.is_empty() {
+            if let Ok(cached_root) = root.BuildUpdatedCache(&state.subtree_cache) {
+                if let Some(found) = find_cached_by_runtime_id(&cached_root, &elem.runtime_id) {
+                    return Ok(found);
+                }
+            }
+        }
+
+        Err(HandsError::new(
+            Code::StaleRef,
+            "the element is no longer in the window",
+        ))
+    }
+}
+
+fn find_cached_by_runtime_id(
+    el: &IUIAutomationElement,
+    target: &[i32],
+) -> Option<IUIAutomationElement> {
+    if cached_runtime_id(el) == target {
+        return Some(el.clone());
+    }
+    unsafe {
+        let kids = el.GetCachedChildren().ok()?;
+        let len = kids.Length().ok()?;
+        for i in 0..len {
+            if let Ok(child) = kids.GetElement(i) {
+                if let Some(found) = find_cached_by_runtime_id(&child, target) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn make_lparam(x: i32, y: i32) -> LPARAM {
+    let lo = (x as i16 as u16) as usize;
+    let hi = ((y as i16 as u16) as usize) << 16;
+    LPARAM((lo | hi) as isize)
+}
+
+fn window_to_client(hwnd: HWND, wx: i32, wy: i32) -> (i32, i32) {
+    let origin = window_rect(hwnd).map(|r| (r.0, r.1)).unwrap_or((0, 0));
+    let mut pt = POINT {
+        x: origin.0 + wx,
+        y: origin.1 + wy,
+    };
+    unsafe {
+        if ScreenToClient(hwnd, &mut pt).as_bool() {
+            (pt.x, pt.y)
+        } else {
+            (wx, wy)
+        }
+    }
+}
+
+fn key_to_vk(key: &str) -> Option<u16> {
+    let vk = match key {
+        "return" | "enter" | "kp_enter" => VK_RETURN.0,
+        "tab" => VK_TAB.0,
+        "space" => VK_SPACE.0,
+        "backspace" => VK_BACK.0,
+        "delete" | "del" => VK_DELETE.0,
+        "escape" | "esc" => VK_ESCAPE.0,
+        "home" => VK_HOME.0,
+        "end" => VK_END.0,
+        "left" | "arrowleft" => VK_LEFT.0,
+        "right" | "arrowright" => VK_RIGHT.0,
+        "up" | "arrowup" => VK_UP.0,
+        "down" | "arrowdown" => VK_DOWN.0,
+        "pageup" | "prior" => VK_PRIOR.0,
+        "pagedown" | "next" => VK_NEXT.0,
+        "insert" | "ins" => VK_INSERT.0,
+        "f1" => VK_F1.0,
+        "f2" => VK_F2.0,
+        "f3" => VK_F3.0,
+        "f4" => VK_F4.0,
+        "f5" => VK_F5.0,
+        "f6" => VK_F6.0,
+        "f7" => VK_F7.0,
+        "f8" => VK_F8.0,
+        "f9" => VK_F9.0,
+        "f10" => VK_F10.0,
+        "f11" => VK_F11.0,
+        "f12" => VK_F12.0,
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() {
+                b as u16
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(vk)
+}
+
+fn resolve_exe_path(app: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(app);
+    if p.is_file() {
+        return Some(p);
+    }
+    let exts: Vec<String> = if p.extension().is_some() {
+        vec![String::new()]
+    } else {
+        vec![".exe".into(), ".com".into(), String::new()]
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(sys) = std::env::var_os("SYSTEMROOT").or_else(|| std::env::var_os("WINDIR")) {
+        let root = PathBuf::from(sys);
+        dirs.push(root.join("System32"));
+        dirs.push(root);
+    }
+    for dir in dirs {
+        for ext in &exts {
+            let cand = dir.join(format!("{app}{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn quote_win_arg(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            c => {
+                if backslashes > 0 {
+                    out.push_str(&"\\".repeat(backslashes));
+                    backslashes = 0;
+                }
+                out.push(c);
+            }
+        }
+    }
+    if backslashes > 0 {
+        out.push_str(&"\\".repeat(backslashes * 2));
+    }
+    out.push('"');
+    out
+}
+
+struct GdiCleanup {
+    hwnd: HWND,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+}
+
+impl Drop for GdiCleanup {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old_obj.0.is_null() && !self.mem_dc.0.is_null() {
+                let _ = SelectObject(self.mem_dc, self.old_obj);
+            }
+            if !self.bitmap.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            }
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.0.is_null() {
+                let _ = ReleaseDC(self.hwnd, self.screen_dc);
+            }
+        }
+    }
+}
+
+impl Backend for Win32Backend {
+    fn grants(&self) -> GrantReport {
+        let elevated = is_current_process_elevated();
+        let integrity = if elevated { "High" } else { "Medium" }.to_string();
+        let mut missing = Vec::new();
+        let mut grants = Vec::new();
+
+        match &self.uia {
+            Ok(_) => {
+                grants.push(GrantRow {
+                    name: "UI Automation".into(),
+                    ok: true,
+                    text: "Windows UI Automation (IUIAutomation) is available".into(),
+                });
+            }
+            Err(e) => {
+                let msg = format!("Windows UI Automation could not start: {e}");
+                let sug = "Run inside an interactive Windows desktop session.".to_string();
+                missing.push(MissingGrant {
+                    grant: "ui_automation".into(),
+                    message: msg.clone(),
+                    suggestion: sug,
+                });
+                grants.push(GrantRow {
+                    name: "UI Automation".into(),
+                    ok: false,
+                    text: msg,
+                });
+            }
+        }
+
+        let enum_ok = self.list_windows().is_ok();
+        grants.push(GrantRow {
+            name: "Windows".into(),
+            ok: enum_ok,
+            text: if enum_ok {
+                "Win32 EnumWindows lists visible top-level windows (skipping cloaked UWP surfaces)"
+                    .into()
+            } else {
+                "EnumWindows failed".into()
+            },
+        });
+
+        grants.push(GrantRow {
+            name: "Screenshots".into(),
+            ok: true,
+            text: "PrintWindow (PW_RENDERFULLCONTENT) captures windows in the background without raising them".into(),
+        });
+
+        grants.push(GrantRow {
+            name: "UIPI / Elevation".into(),
+            ok: true,
+            text: if elevated {
+                "Running elevated (High integrity): can automate standard and elevated windows".into()
+            } else {
+                "Running as standard user (Medium integrity): can automate standard windows; elevated Administrator windows are isolated by Windows UIPI".into()
+            },
+        });
+
+        GrantReport {
+            missing,
+            grants,
+            uia_available: self.uia.is_ok(),
+            elevated,
+            integrity_level: integrity,
+        }
+    }
+
+    fn list_windows(&self) -> HResult<Vec<WinInfo>> {
+        struct Collect {
+            fg_hwnd: HWND,
+            fg_pid: u32,
+            out: Vec<WinInfo>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam.0 as *mut Collect);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return TRUE;
+            }
+            if is_cloaked(hwnd) {
+                return TRUE;
+            }
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let title = window_text(hwnd);
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && title.is_empty() {
+                return TRUE;
+            }
+            let minimized = IsIconic(hwnd).as_bool();
+            let rect = window_rect(hwnd);
+            if !minimized && rect.is_none() {
+                return TRUE;
+            }
+            if title.is_empty() && rect.is_none() {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() {
+                return TRUE;
+            }
+            let app = process_image_name(pid).unwrap_or_else(|| format!("pid-{pid}"));
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            let class = window_class(hwnd);
+            let dialog = !owner.0.is_null() || class == "#32770";
+            let focused = hwnd == state.fg_hwnd || (state.fg_pid != 0 && pid == state.fg_pid);
+            state.out.push(WinInfo {
+                hwnd: from_hwnd(hwnd),
+                pid,
+                title,
+                app,
+                rect,
+                visible: !minimized,
+                minimized,
+                focused,
+                dialog,
+                elevated: is_pid_elevated(pid),
+            });
+            TRUE
+        }
+
+        unsafe {
+            let fg_hwnd = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            if !fg_hwnd.0.is_null() {
+                let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            }
+            let mut ctx = Collect {
+                fg_hwnd,
+                fg_pid,
+                out: Vec::new(),
+            };
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Collect as isize));
+            Ok(ctx.out)
+        }
+    }
+
+    fn foreground_state(&self) -> ForegroundState {
+        unsafe {
+            let fg_hwnd = GetForegroundWindow();
+            let mut fg_pid = 0u32;
+            if !fg_hwnd.0.is_null() {
+                let _ = GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            }
+            let mut lii = LASTINPUTINFO {
+                cbSize: core::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            let idle_ms = if GetLastInputInfo(&mut lii).as_bool() {
+                let now = GetTickCount();
+                now.wrapping_sub(lii.dwTime) as u64
+            } else {
+                0
+            };
+            ForegroundState {
+                hwnd: from_hwnd(fg_hwnd),
+                pid: fg_pid,
+                idle_ms,
+            }
+        }
+    }
+
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut create = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = GetProcessTimes(proc, &mut create, &mut exit, &mut kernel, &mut user).is_ok();
+            let _ = CloseHandle(proc);
+            if !ok {
+                return None;
+            }
+            Some(((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64))
+        }
+    }
+
+    fn parent_pid(&self, pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W {
+                dwSize: core::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = None;
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    if entry.th32ProcessID == pid {
+                        found = Some(entry.th32ParentProcessID);
+                        break;
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            found
+        }
+    }
+
+    fn walk_tree(
+        &self,
+        hwnd: i64,
+        root: Option<&ElemId>,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> HResult<UiTree> {
+        let state = self.uia()?;
+        let win_hwnd = to_hwnd(hwnd);
+        let win_origin = window_rect(win_hwnd).map(|r| (r.0, r.1)).unwrap_or((0, 0));
+
+        let cached_root = unsafe {
+            if let Some(root_id) = root {
+                let el = resolve_uia_element(state, root_id)?;
+                el.BuildUpdatedCache(&state.subtree_cache).map_err(|e| {
+                    HandsError::new(
+                        Code::StaleRef,
+                        format!("could not read cached UIA subtree: {e}"),
+                    )
+                })?
+            } else {
+                state
+                    .uia
+                    .ElementFromHandleBuildCache(win_hwnd, &state.subtree_cache)
+                    .map_err(|e| {
+                        HandsError::new(
+                            Code::NotSupported,
+                            format!(
+                                "window {hwnd} exposed no UI Automation tree (if it is elevated, Windows UIPI blocks standard-user access): {e}"
+                            ),
+                        )
+                    })?
+            }
+        };
+
+        let base_path = root.map(|r| r.tree_path.clone()).unwrap_or_default();
+        let mut tree = UiTree::default();
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_cached(
+            el: &IUIAutomationElement,
+            hwnd: i64,
+            win_origin: (i32, i32),
+            path: Vec<usize>,
+            depth: usize,
+            max_depth: usize,
+            max_nodes: usize,
+            tree: &mut UiTree,
+        ) -> usize {
+            let idx = tree.nodes.len();
+            let info = extract_cached_info(el, hwnd, win_origin, path.clone());
+            tree.nodes.push(UiNode { info, kids: vec![] });
+            if depth >= max_depth || tree.nodes.len() >= max_nodes {
+                return idx;
+            }
+            unsafe {
+                if let Ok(kids) = el.GetCachedChildren() {
+                    let len = kids.Length().unwrap_or(0);
+                    let mut child_indices = Vec::with_capacity(len.max(0) as usize);
+                    for i in 0..len {
+                        if tree.nodes.len() >= max_nodes {
+                            break;
+                        }
+                        if let Ok(child) = kids.GetElement(i) {
+                            let mut cpath = path.clone();
+                            cpath.push(i as usize);
+                            let cidx = walk_cached(
+                                &child,
+                                hwnd,
+                                win_origin,
+                                cpath,
+                                depth + 1,
+                                max_depth,
+                                max_nodes,
+                                tree,
+                            );
+                            child_indices.push(cidx);
+                        }
+                    }
+                    tree.nodes[idx].kids = child_indices;
+                }
+            }
+            idx
+        }
+
+        walk_cached(
+            &cached_root,
+            hwnd,
+            win_origin,
+            base_path.clone(),
+            0,
+            max_depth,
+            max_nodes,
+            &mut tree,
+        );
+
+        // Fallback for custom providers that do not populate GetCachedChildren on TreeScope_Subtree:
+        // walk with ControlViewWalker + element_cache (still 1 COM call per node instead of ~15).
+        if tree.nodes.len() == 1 && max_depth > 0 {
+            if let Ok(walker) = unsafe { state.uia.ControlViewWalker() } {
+                #[allow(clippy::too_many_arguments)]
+                fn walk_with_walker(
+                    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+                    cache: &IUIAutomationCacheRequest,
+                    el: &IUIAutomationElement,
+                    parent_idx: usize,
+                    hwnd: i64,
+                    win_origin: (i32, i32),
+                    path: &[usize],
+                    depth: usize,
+                    max_depth: usize,
+                    max_nodes: usize,
+                    tree: &mut UiTree,
+                ) {
+                    if depth >= max_depth || tree.nodes.len() >= max_nodes {
+                        return;
+                    }
+                    let mut child =
+                        unsafe { walker.GetFirstChildElementBuildCache(el, cache).ok() };
+                    let mut ord = 0usize;
+                    let mut kids = Vec::new();
+                    while let Some(c) = child {
+                        if tree.nodes.len() >= max_nodes {
+                            break;
+                        }
+                        let mut cpath = path.to_vec();
+                        cpath.push(ord);
+                        let cidx = tree.nodes.len();
+                        let info = extract_cached_info(&c, hwnd, win_origin, cpath.clone());
+                        tree.nodes.push(UiNode { info, kids: vec![] });
+                        kids.push(cidx);
+                        walk_with_walker(
+                            walker,
+                            cache,
+                            &c,
+                            cidx,
+                            hwnd,
+                            win_origin,
+                            &cpath,
+                            depth + 1,
+                            max_depth,
+                            max_nodes,
+                            tree,
+                        );
+                        child = unsafe { walker.GetNextSiblingElementBuildCache(&c, cache).ok() };
+                        ord += 1;
+                    }
+                    tree.nodes[parent_idx].kids = kids;
+                }
+                walk_with_walker(
+                    &walker,
+                    &state.element_cache,
+                    &cached_root,
+                    0,
+                    hwnd,
+                    win_origin,
+                    &base_path,
+                    0,
+                    max_depth,
+                    max_nodes,
+                    &mut tree,
+                );
+            }
+        }
+        Ok(tree)
+    }
+
+    fn probe_element(&self, elem: &ElemId) -> HResult<ElemInfo> {
+        let state = self.uia()?;
+        let live = resolve_uia_element(state, elem)?;
+        let cached = unsafe {
+            live.BuildUpdatedCache(&state.element_cache)
+                .map_err(|e| HandsError::new(Code::StaleRef, format!("element gone: {e}")))?
+        };
+        let win_origin = window_rect(to_hwnd(elem.hwnd))
+            .map(|r| (r.0, r.1))
+            .unwrap_or((0, 0));
+        Ok(extract_cached_info(
+            &cached,
+            elem.hwnd,
+            win_origin,
+            elem.tree_path.clone(),
+        ))
+    }
+
+    fn element_at_point(&self, hwnd: i64, x: i32, y: i32) -> HResult<Option<ElemInfo>> {
+        let state = self.uia()?;
+        let origin = window_rect(to_hwnd(hwnd))
+            .map(|r| (r.0, r.1))
+            .unwrap_or((0, 0));
+        let pt = POINT {
+            x: origin.0 + x,
+            y: origin.1 + y,
+        };
+        unsafe {
+            let Ok(el) = state
+                .uia
+                .ElementFromPointBuildCache(pt, &state.element_cache)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(extract_cached_info(&el, hwnd, origin, vec![])))
+        }
+    }
+
+    fn invoke_element(&self, elem: &ElemId, count: i64) -> HResult<String> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        let times = count.max(1);
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_InvokePatternId)
+                .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+            {
+                for _ in 0..times {
+                    pat.Invoke().map_err(|e| {
+                        HandsError::new(Code::ActionFailed, format!("Invoke failed: {e}"))
+                            .retry(Retry::Never)
+                    })?;
+                }
+                return Ok("uia_invoke".into());
+            }
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_TogglePatternId)
+                .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
+            {
+                for _ in 0..times {
+                    pat.Toggle().map_err(|e| {
+                        HandsError::new(Code::ActionFailed, format!("Toggle failed: {e}"))
+                            .retry(Retry::Never)
+                    })?;
+                }
+                return Ok("uia_toggle".into());
+            }
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_SelectionItemPatternId)
+                .and_then(|u| u.cast::<IUIAutomationSelectionItemPattern>())
+            {
+                for _ in 0..times {
+                    pat.Select().map_err(|e| {
+                        HandsError::new(Code::ActionFailed, format!("Select failed: {e}"))
+                            .retry(Retry::Never)
+                    })?;
+                }
+                return Ok("uia_selection_item".into());
+            }
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            {
+                let cur = pat
+                    .CurrentExpandCollapseState()
+                    .unwrap_or(ExpandCollapseState_Collapsed);
+                if cur == ExpandCollapseState_Expanded {
+                    let _ = pat.Collapse();
+                } else {
+                    let _ = pat.Expand();
+                }
+                return Ok("uia_expand_collapse".into());
+            }
+        }
+        // Fallback: background PostMessageW click at element center without SetForegroundWindow.
+        let info = self.probe_element(elem)?;
+        let Some((x, y, bw, bh)) = info.bounds else {
+            return Err(HandsError::new(
+                Code::NotSupported,
+                "element has no UIA invoke pattern and reports no bounds",
+            )
+            .retry(Retry::Never));
+        };
+        self.post_click_at(elem.hwnd, x + bw / 2, y + bh / 2, "left", times)
+    }
+
+    fn post_click_at(
+        &self,
+        hwnd: i64,
+        x: i32,
+        y: i32,
+        button: &str,
+        count: i64,
+    ) -> HResult<String> {
+        let h = to_hwnd(hwnd);
+        let (cx, cy) = window_to_client(h, x, y);
+        let lp = make_lparam(cx, cy);
+        let times = count.clamp(1, 3);
+        unsafe {
+            if !IsWindow(h).as_bool() {
+                return Err(HandsError::new(
+                    Code::WindowNotFound,
+                    format!("window {hwnd} no longer exists"),
+                ));
+            }
+            let (down, up, mask) = if button == "right" {
+                (WM_RBUTTONDOWN, WM_RBUTTONUP, WPARAM(MK_RBUTTON_FLAG))
+            } else {
+                (WM_LBUTTONDOWN, WM_LBUTTONUP, WPARAM(MK_LBUTTON_FLAG))
+            };
+            for i in 0..times {
+                let msg_down = if i == 1 && button == "left" {
+                    WM_LBUTTONDBLCLK
+                } else {
+                    down
+                };
+                PostMessageW(h, msg_down, mask, lp).map_err(|e| {
+                    HandsError::new(
+                        Code::PermissionDenied,
+                        format!("PostMessageW click blocked (possibly by UIPI): {e}"),
+                    )
+                    .retry(Retry::Never)
+                })?;
+                PostMessageW(h, up, WPARAM(0), lp).map_err(|e| {
+                    HandsError::new(Code::ActionFailed, format!("PostMessageW up failed: {e}"))
+                        .retry(Retry::Never)
+                })?;
+                if i + 1 < times {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        Ok(format!("post_message_{button}"))
+    }
+
+    fn set_value(&self, elem: &ElemId, value: &str) -> HResult<(String, String)> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_RangeValuePatternId)
+                .and_then(|u| u.cast::<IUIAutomationRangeValuePattern>())
+            {
+                if let Ok(num) = value.trim().parse::<f64>() {
+                    let before = pat.CurrentValue().map(format_number).unwrap_or_default();
+                    pat.SetValue(num).map_err(|e| {
+                        HandsError::new(
+                            Code::ActionFailed,
+                            format!("RangeValuePattern::SetValue failed: {e}"),
+                        )
+                        .retry(Retry::Never)
+                    })?;
+                    let after = pat.CurrentValue().map(format_number).unwrap_or_default();
+                    return Ok((before, after));
+                }
+            }
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_ValuePatternId)
+                .and_then(|u| u.cast::<IUIAutomationValuePattern>())
+            {
+                let before = pat
+                    .CurrentValue()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let bstr = BSTR::from(value);
+                pat.SetValue(&bstr).map_err(|e| {
+                    HandsError::new(
+                        Code::ActionFailed,
+                        format!("ValuePattern::SetValue failed: {e}"),
+                    )
+                    .retry(Retry::Never)
+                })?;
+                let after = pat
+                    .CurrentValue()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                return Ok((before, after));
+            }
+        }
+        Err(HandsError::new(
+            Code::NotSupported,
+            "element supports neither UIA ValuePattern nor RangeValuePattern",
+        )
+        .retry(Retry::Never))
+    }
+
+    fn type_text(&self, elem: &ElemId, text: &str) -> HResult<(String, String)> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_ValuePatternId)
+                .and_then(|u| u.cast::<IUIAutomationValuePattern>())
+            {
+                let before = pat
+                    .CurrentValue()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let combined = format!("{before}{text}");
+                let bstr = BSTR::from(combined.as_str());
+                if pat.SetValue(&bstr).is_ok() {
+                    let after = pat
+                        .CurrentValue()
+                        .map(|b| b.to_string())
+                        .unwrap_or_default();
+                    return Ok((before, after));
+                }
+            }
+            // Fallback: background WM_CHAR targeting the element's HWND without SetForegroundWindow.
+            let h = to_hwnd(elem.hwnd);
+            for unit in text.encode_utf16() {
+                PostMessageW(h, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(|e| {
+                    HandsError::new(
+                        Code::PermissionDenied,
+                        format!("PostMessageW WM_CHAR failed: {e}"),
+                    )
+                    .retry(Retry::Never)
+                })?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let after = self
+            .probe_element(elem)
+            .ok()
+            .and_then(|i| i.value)
+            .unwrap_or_else(|| text.to_string());
+        Ok((String::new(), after))
+    }
+
+    fn press_keys(&self, elem: &ElemId, keys: &[KeySpec]) -> HResult<PressOutcome> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        let before_val = unsafe {
+            el.GetCurrentPattern(UIA_ValuePatternId)
+                .and_then(|u| u.cast::<IUIAutomationValuePattern>())
+                .ok()
+                .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()))
+        };
+        let mut actions = Vec::new();
+        let mut method = "uia_pattern";
+        let h = to_hwnd(elem.hwnd);
+
+        for k in keys {
+            let no_mods = !k.ctrl && !k.alt && !k.win;
+            if no_mods
+                && matches!(k.key.as_str(), "return" | "enter" | "kp_enter")
+                && self.invoke_element(elem, 1).is_ok()
+            {
+                actions.push("invoke".into());
+                continue;
+            }
+            if no_mods && k.key == "space" {
+                if let Ok(pat) = unsafe {
+                    el.GetCurrentPattern(UIA_TogglePatternId)
+                        .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
+                } {
+                    if unsafe { pat.Toggle() }.is_ok() {
+                        actions.push("toggle".into());
+                        continue;
+                    }
+                }
+            }
+            if no_mods && k.key == "backspace" {
+                if let Ok(pat) = unsafe {
+                    el.GetCurrentPattern(UIA_ValuePatternId)
+                        .and_then(|u| u.cast::<IUIAutomationValuePattern>())
+                } {
+                    if let Ok(cur) = unsafe { pat.CurrentValue() } {
+                        let mut s = cur.to_string();
+                        s.pop();
+                        let bstr = BSTR::from(s.as_str());
+                        if unsafe { pat.SetValue(&bstr) }.is_ok() {
+                            actions.push("backspace".into());
+                            continue;
+                        }
+                    }
+                }
+            }
+            // Background PostMessageW WM_KEYDOWN/WM_CHAR/WM_KEYUP without SetForegroundWindow.
+            method = "post_message_key";
+            unsafe {
+                if no_mods && k.key.chars().count() == 1 {
+                    let ch = k.raw.chars().last().unwrap_or(' ');
+                    let ch = if k.shift {
+                        ch.to_uppercase().next().unwrap_or(ch)
+                    } else {
+                        ch
+                    };
+                    for unit in ch.to_string().encode_utf16() {
+                        PostMessageW(h, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(
+                            |e| {
+                                HandsError::new(
+                                    Code::PermissionDenied,
+                                    format!("PostMessageW WM_CHAR failed: {e}"),
+                                )
+                                .retry(Retry::Never)
+                            },
+                        )?;
+                    }
+                    actions.push(k.raw.clone());
+                } else if let Some(vk) = key_to_vk(&k.key) {
+                    PostMessageW(h, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1)).map_err(|e| {
+                        HandsError::new(
+                            Code::PermissionDenied,
+                            format!("PostMessageW WM_KEYDOWN failed: {e}"),
+                        )
+                        .retry(Retry::Never)
+                    })?;
+                    PostMessageW(
+                        h,
+                        WM_KEYUP,
+                        WPARAM(vk as usize),
+                        LPARAM(0xC000_0001_u32 as isize),
+                    )
+                    .map_err(|e| {
+                        HandsError::new(
+                            Code::ActionFailed,
+                            format!("PostMessageW WM_KEYUP failed: {e}"),
+                        )
+                        .retry(Retry::Never)
+                    })?;
+                    actions.push(k.raw.clone());
+                } else {
+                    return Err(HandsError::new(
+                        Code::NotSupported,
+                        format!("unsupported key {}", k.raw),
+                    )
+                    .retry(Retry::Never));
+                }
+            }
+        }
+
+        let after_val = unsafe {
+            el.GetCurrentPattern(UIA_ValuePatternId)
+                .and_then(|u| u.cast::<IUIAutomationValuePattern>())
+                .ok()
+                .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()))
+        };
+        let changed = before_val != after_val;
+        Ok(PressOutcome {
+            value: after_val,
+            changed,
+            actions,
+            method: method.into(),
+        })
+    }
+
+    fn toggle_element(&self, elem: &ElemId) -> HResult<(bool, bool, String)> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_TogglePatternId)
+                .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
+            {
+                let before = pat
+                    .CurrentToggleState()
+                    .map(|s| s == ToggleState_On)
+                    .unwrap_or(false);
+                pat.Toggle().map_err(|e| {
+                    HandsError::new(
+                        Code::ActionFailed,
+                        format!("TogglePattern::Toggle failed: {e}"),
+                    )
+                    .retry(Retry::Never)
+                })?;
+                let after = pat
+                    .CurrentToggleState()
+                    .map(|s| s == ToggleState_On)
+                    .unwrap_or(!before);
+                return Ok((before, after, "uia_toggle".into()));
+            }
+            if let Ok(pat) = el
+                .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            {
+                let before = pat
+                    .CurrentExpandCollapseState()
+                    .map(|s| {
+                        s == ExpandCollapseState_Expanded
+                            || s == ExpandCollapseState_PartiallyExpanded
+                    })
+                    .unwrap_or(false);
+                let res = if before { pat.Collapse() } else { pat.Expand() };
+                res.map_err(|e| {
+                    HandsError::new(Code::ActionFailed, format!("ExpandCollapse failed: {e}"))
+                        .retry(Retry::Never)
+                })?;
+                let after = pat
+                    .CurrentExpandCollapseState()
+                    .map(|s| {
+                        s == ExpandCollapseState_Expanded
+                            || s == ExpandCollapseState_PartiallyExpanded
+                    })
+                    .unwrap_or(!before);
+                return Ok((before, after, "uia_expand_collapse".into()));
+            }
+        }
+        Err(HandsError::new(
+            Code::NotSupported,
+            "element supports neither TogglePattern nor ExpandCollapsePattern",
+        )
+        .retry(Retry::Never))
+    }
+
+    fn select_option(&self, elem: &ElemId, option: &str) -> HResult<(String, bool, String)> {
+        let state = self.uia()?;
+        let el = resolve_uia_element(state, elem)?;
+        let mut expanded_here = false;
+        unsafe {
+            if let Ok(exp) = el
+                .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            {
+                if exp
+                    .CurrentExpandCollapseState()
+                    .is_ok_and(|s| s == ExpandCollapseState_Collapsed)
+                {
+                    let _ = exp.Expand();
+                    expanded_here = true;
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        }
+        let sub = self.walk_tree(elem.hwnd, Some(elem), 6, 1000)?;
+        let needle = option.trim().to_lowercase();
+        let found = sub.nodes.iter().skip(1).find(|n| {
+            let nm = n.info.name.trim().to_lowercase();
+            let val = n.info.value.as_deref().unwrap_or("").trim().to_lowercase();
+            nm == needle || val == needle || nm.contains(&needle)
+        });
+        let Some(item) = found else {
+            if expanded_here {
+                unsafe {
+                    if let Ok(exp) = el
+                        .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                        .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+                    {
+                        let _ = exp.Collapse();
+                    }
+                }
+            }
+            return Err(HandsError::new(
+                Code::NotSupported,
+                format!("no option matching \"{option}\" found under element"),
+            )
+            .retry(Retry::Safe));
+        };
+        let item_el = resolve_uia_element(state, &item.info.id)?;
+        let how = unsafe {
+            if let Ok(sel) = item_el
+                .GetCurrentPattern(UIA_SelectionItemPatternId)
+                .and_then(|u| u.cast::<IUIAutomationSelectionItemPattern>())
+            {
+                sel.Select().map_err(|e| {
+                    HandsError::new(
+                        Code::ActionFailed,
+                        format!("SelectionItemPattern::Select failed: {e}"),
+                    )
+                    .retry(Retry::Never)
+                })?;
+                "uia_selection_item"
+            } else if let Ok(inv) = item_el
+                .GetCurrentPattern(UIA_InvokePatternId)
+                .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+            {
+                inv.Invoke().map_err(|e| {
+                    HandsError::new(Code::ActionFailed, format!("Invoke failed: {e}"))
+                        .retry(Retry::Never)
+                })?;
+                "uia_invoke"
+            } else {
+                return Err(HandsError::new(
+                    Code::NotSupported,
+                    "matching option supports neither SelectionItemPattern nor InvokePattern",
+                )
+                .retry(Retry::Never));
+            }
+        };
+        if expanded_here {
+            unsafe {
+                if let Ok(exp) = el
+                    .GetCurrentPattern(UIA_ExpandCollapsePatternId)
+                    .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+                {
+                    let _ = exp.Collapse();
+                }
+            }
+        }
+        let shown = self
+            .probe_element(elem)
+            .ok()
+            .and_then(|i| i.value.filter(|v| !v.is_empty()).or(Some(i.name)))
+            .unwrap_or_else(|| item.info.name.clone());
+        Ok((shown, true, how.into()))
+    }
+
+    fn scroll_element(
+        &self,
+        elem: &ElemId,
+        direction: &str,
+        amount: i64,
+    ) -> HResult<(String, bool)> {
+        let state = self.uia()?;
+        let mut cur = resolve_uia_element(state, elem)?;
+        let walker = unsafe { state.uia.ControlViewWalker().ok() };
+        let mut scroll_pat: Option<IUIAutomationScrollPattern> = None;
+        for _ in 0..10 {
+            if let Ok(pat) = unsafe {
+                cur.GetCurrentPattern(UIA_ScrollPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationScrollPattern>())
+            } {
+                scroll_pat = Some(pat);
+                break;
+            }
+            let Some(w) = &walker else { break };
+            match unsafe { w.GetParentElement(&cur) } {
+                Ok(parent) => cur = parent,
+                Err(_) => break,
+            }
+        }
+        if let Some(pat) = scroll_pat {
+            let notches = amount.clamp(1, 50);
+            let (h_amt, v_amt) = match direction {
+                "up" => (ScrollAmount_NoAmount, ScrollAmount_SmallDecrement),
+                "down" => (ScrollAmount_NoAmount, ScrollAmount_SmallIncrement),
+                "left" => (ScrollAmount_SmallDecrement, ScrollAmount_NoAmount),
+                "right" => (ScrollAmount_SmallIncrement, ScrollAmount_NoAmount),
+                _ => (ScrollAmount_NoAmount, ScrollAmount_NoAmount),
+            };
+            let vertical = direction == "up" || direction == "down";
+            let before = unsafe {
+                if vertical {
+                    pat.CurrentVerticalScrollPercent().unwrap_or(0.0)
+                } else {
+                    pat.CurrentHorizontalScrollPercent().unwrap_or(0.0)
+                }
+            };
+            let (large_h, large_v) = match direction {
+                "up" => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
+                "down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+                "left" => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
+                "right" => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+                _ => (ScrollAmount_NoAmount, ScrollAmount_NoAmount),
+            };
+            let steps = if notches >= 5 { notches / 3 } else { notches };
+            let (sh, sv) = if notches >= 5 {
+                (large_h, large_v)
+            } else {
+                (h_amt, v_amt)
+            };
+            for _ in 0..steps.max(1) {
+                unsafe {
+                    let _ = pat.Scroll(sh, sv);
+                }
+            }
+            let after = unsafe {
+                if vertical {
+                    pat.CurrentVerticalScrollPercent().unwrap_or(before)
+                } else {
+                    pat.CurrentHorizontalScrollPercent().unwrap_or(before)
+                }
+            };
+            let changed = (after - before).abs() > 1e-4;
+            return Ok((format!("{}%", format_number(after)), changed));
+        }
+
+        // Fallback: background WM_MOUSEWHEEL / WM_MOUSEHWHEEL targeting HWND.
+        let h = to_hwnd(elem.hwnd);
+        let delta: i16 = match direction {
+            "up" | "right" => (WHEEL_DELTA as i32 * amount.clamp(1, 20) as i32) as i16,
+            _ => (-(WHEEL_DELTA as i32) * amount.clamp(1, 20) as i32) as i16,
+        };
+        let msg = if direction == "left" || direction == "right" {
+            WM_MOUSEHWHEEL
+        } else {
+            WM_MOUSEWHEEL
+        };
+        let wparam = WPARAM(((delta as u16) as usize) << 16);
+        let rect = window_rect(h).unwrap_or((0, 0, 200, 200));
+        let lp = make_lparam(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
+        unsafe {
+            PostMessageW(h, msg, wparam, lp).map_err(|e| {
+                HandsError::new(
+                    Code::PermissionDenied,
+                    format!("PostMessageW wheel failed: {e}"),
+                )
+                .retry(Retry::Never)
+            })?;
+        }
+        Ok((format!("{direction}:{amount}"), true))
+    }
+
+    fn drag_points(
+        &self,
+        hwnd: i64,
+        x: i32,
+        y: i32,
+        x2: i32,
+        y2: i32,
+        steps: i32,
+    ) -> HResult<String> {
+        let h = to_hwnd(hwnd);
+        let (sx, sy) = window_to_client(h, x, y);
+        let (ex, ey) = window_to_client(h, x2, y2);
+        let steps = steps.clamp(1, 100);
+        unsafe {
+            if !IsWindow(h).as_bool() {
+                return Err(HandsError::new(
+                    Code::WindowNotFound,
+                    format!("window {hwnd} no longer exists"),
+                ));
+            }
+            PostMessageW(
+                h,
+                WM_LBUTTONDOWN,
+                WPARAM(MK_LBUTTON_FLAG),
+                make_lparam(sx, sy),
+            )
+            .map_err(|e| {
+                HandsError::new(
+                    Code::PermissionDenied,
+                    format!("PostMessageW drag start blocked: {e}"),
+                )
+                .retry(Retry::Never)
+            })?;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let mx = sx + ((ex - sx) as f64 * t).round() as i32;
+                let my = sy + ((ey - sy) as f64 * t).round() as i32;
+                let _ = PostMessageW(
+                    h,
+                    WM_MOUSEMOVE,
+                    WPARAM(MK_LBUTTON_FLAG),
+                    make_lparam(mx, my),
+                );
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            PostMessageW(h, WM_LBUTTONUP, WPARAM(0), make_lparam(ex, ey)).map_err(|e| {
+                HandsError::new(
+                    Code::ActionFailed,
+                    format!("PostMessageW drag end failed: {e}"),
+                )
+                .retry(Retry::Never)
+            })?;
+        }
+        Ok("post_message_drag".into())
+    }
+
+    fn capture_window(&self, hwnd: i64) -> HResult<Image> {
+        let h = to_hwnd(hwnd);
+        unsafe {
+            if !IsWindow(h).as_bool() {
+                return Err(HandsError::new(
+                    Code::WindowNotFound,
+                    format!("window {hwnd} no longer exists"),
+                ));
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(h, &mut rect).is_err() {
+                return Err(HandsError::new(
+                    Code::NotSupported,
+                    format!("cannot read bounds of window {hwnd}"),
+                ));
+            }
+            let w = (rect.right - rect.left).max(0) as u32;
+            let h_px = (rect.bottom - rect.top).max(0) as u32;
+            if w == 0 || h_px == 0 {
+                return Err(HandsError::new(
+                    Code::NotSupported,
+                    format!("window {hwnd} has zero size (it may be minimized)"),
+                ));
+            }
+
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.0.is_null() {
+                return Err(HandsError::new(Code::EngineError, "GetDC failed"));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.0.is_null() {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return Err(HandsError::new(
+                    Code::EngineError,
+                    "CreateCompatibleDC failed",
+                ));
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h_px as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+            let bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .map_err(|e| {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                    HandsError::new(Code::EngineError, format!("CreateDIBSection failed: {e}"))
+                })?;
+            let old_obj = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+            let _guard = GdiCleanup {
+                hwnd: HWND::default(),
+                screen_dc,
+                mem_dc,
+                bitmap,
+                old_obj,
+            };
+
+            // PrintWindow with PW_RENDERFULLCONTENT captures occluded/background windows cleanly.
+            let mut ok =
+                PrintWindow(h, mem_dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT_FLAG)).as_bool();
+            if !ok {
+                ok = PrintWindow(h, mem_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+            }
+            if !ok {
+                let win_dc = GetDC(h);
+                if !win_dc.0.is_null() {
+                    ok = BitBlt(mem_dc, 0, 0, w as i32, h_px as i32, win_dc, 0, 0, SRCCOPY).is_ok();
+                    let _ = ReleaseDC(h, win_dc);
+                }
+            }
+            if !ok || bits.is_null() {
+                return Err(HandsError::new(
+                    Code::NotSupported,
+                    format!("PrintWindow could not capture window {hwnd}"),
+                ));
+            }
+
+            let byte_len = (w as usize) * (h_px as usize) * 4;
+            let src = core::slice::from_raw_parts(bits as *const u8, byte_len);
+            let mut rgba = vec![0u8; byte_len];
+            let mut any_alpha = false;
+            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = src_px[3];
+                if src_px[3] != 0 {
+                    any_alpha = true;
+                }
+            }
+            if !any_alpha {
+                for px in rgba.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            Ok(Image { w, h: h_px, rgba })
+        }
+    }
+
+    fn open_app(&self, app: &str, targets: &[String], _mode: Mode) -> HResult<LaunchResult> {
+        let exe = resolve_exe_path(app).ok_or_else(|| {
+            HandsError::new(
+                Code::AppNotFound,
+                format!("no executable found for {app} on PATH or System32"),
+            )
+            .suggest(
+                "Name an executable on PATH (like notepad or calc) or an allowlisted full path.",
+            )
+        })?;
+        let exe_str = exe.to_string_lossy().into_owned();
+        if guard::is_sandbox_app(&exe_str) || guard::is_opaque_launcher(&exe_str) {
+            return Err(HandsError::new(
+                Code::NeedsSandbox,
+                format!("{app} resolved to {exe_str}, which agents may not open"),
+            ));
+        }
+
+        let prev_fg = unsafe { GetForegroundWindow() };
+        let had: HashSet<i64> = self
+            .list_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.hwnd)
+            .collect();
+
+        let mut cmdline = quote_win_arg(&exe_str);
+        for t in targets {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_win_arg(t));
+        }
+        let mut cmd_wide = wide_null(&cmdline);
+        let si = STARTUPINFOW {
+            cb: core::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTF_USESHOWWINDOW,
+            wShowWindow: SW_SHOWMINNOACTIVE.0 as u16,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let pid = unsafe {
+            CreateProcessW(
+                PCWSTR::null(),
+                PWSTR(cmd_wide.as_mut_ptr()),
+                None,
+                None,
+                FALSE,
+                PROCESS_CREATION_FLAGS(CREATE_NEW_PROCESS_GROUP.0),
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+            .map_err(|e| {
+                HandsError::new(Code::AppNotFound, format!("could not start {app}: {e}"))
+            })?;
+            let pid = pi.dwProcessId;
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+            pid
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(7);
+        let mut found: Option<WinInfo> = None;
+        let mut focus_changed = false;
+        let mut focus_returned = false;
+
+        while Instant::now() < deadline {
+            unsafe {
+                let cur_fg = GetForegroundWindow();
+                if !prev_fg.0.is_null() && cur_fg != prev_fg && IsWindow(prev_fg).as_bool() {
+                    focus_changed = true;
+                    if SetForegroundWindow(prev_fg).as_bool() {
+                        focus_returned = true;
+                    }
+                }
+            }
+            if let Ok(wins) = self.list_windows() {
+                if let Some(w) = wins.into_iter().find(|w| {
+                    !had.contains(&w.hwnd)
+                        && (w.pid == pid
+                            || self.parent_pid(w.pid) == Some(pid)
+                            || guard::normalize_app_stem(&w.app) == guard::normalize_app_stem(app))
+                }) {
+                    found = Some(w);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        // One final focus restore check after window creation settles.
+        unsafe {
+            let cur_fg = GetForegroundWindow();
+            if !prev_fg.0.is_null() && cur_fg != prev_fg && IsWindow(prev_fg).as_bool() {
+                focus_changed = true;
+                if SetForegroundWindow(prev_fg).as_bool() {
+                    focus_returned = true;
+                }
+            }
+        }
+
+        let app_name = found
+            .as_ref()
+            .map(|w| w.app.clone())
+            .or_else(|| process_image_name(pid))
+            .unwrap_or_else(|| app.to_string());
+        Ok(LaunchResult {
+            pid: found.as_ref().map(|w| w.pid).unwrap_or(pid),
+            hwnd: found.as_ref().map(|w| w.hwnd),
+            title: found.map(|w| w.title).unwrap_or_default(),
+            app: app_name,
+            focus_changed,
+            focus_returned,
+        })
+    }
+
+    fn close_window(&self, hwnd: i64) -> HResult<()> {
+        let h = to_hwnd(hwnd);
+        unsafe {
+            if !IsWindow(h).as_bool() {
+                return Ok(());
+            }
+            PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
+                HandsError::new(
+                    Code::PermissionDenied,
+                    format!("PostMessageW(WM_CLOSE) failed: {e}"),
+                )
+                .retry(Retry::Never)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn open_accessibility_settings(&self) -> Result<(), String> {
+        unsafe {
+            let hinst = ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                w!("ms-settings:easeofaccess"),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (hinst.0 as isize) <= 32 {
+                return Err(format!(
+                    "ShellExecuteW returned error code {}",
+                    hinst.0 as isize
+                ));
+            }
+        }
+        Ok(())
+    }
+}
