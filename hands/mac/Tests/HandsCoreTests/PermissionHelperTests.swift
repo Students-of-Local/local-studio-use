@@ -40,7 +40,7 @@ final class PermissionHelperTests: XCTestCase {
         let cliURL = URL(fileURLWithPath: "/Users/alice/.local/bin/local-studio-computer")
         let cliTarget = PermissionHelper.dragTarget(for: cliURL)
         XCTAssertEqual(cliTarget, PermissionHelper.DragTarget(url: cliURL, displayName: "local-studio-computer", isAppBundle: false))
-        XCTAssertEqual(PermissionHelper.dragURL(bundleURL: cliURL), cliURL)
+        XCTAssertNil(PermissionHelper.dragURL(bundleURL: cliURL))
 
         let nonFile = URL(string: "https://example.com/app")!
         XCTAssertNil(PermissionHelper.dragTarget(for: nonFile))
