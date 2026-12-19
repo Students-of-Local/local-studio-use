@@ -253,15 +253,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			return { content: [{ type: "text", text: JSON.stringify(res) }] };
 		}
 		if (computer && name.startsWith(PREFIX)) {
-			await computer.ready();
-			const registered = computer.tools.find((t) => t.name === name);
-			if (!registered) {
-				return {
-					content: [{ type: "text", text: `Unknown computer tool '${name}'. Run ${COMPUTER_STATUS_TOOL} to check helper availability.` }],
-					isError: true,
-				};
-			}
-			const result = await computer.call(registered, args, extra.signal);
+			const result = await computer.call(name, args, extra.signal);
 			return capCallResult(result);
 		}
 
@@ -270,15 +262,15 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 				validateBrowse(name, args);
 				switch (name) {
 					case "browse_open": {
-						const page = await browser.openTab(String(args.url ?? "about:blank"));
-						return {
-							content: [
-								{
-									type: "text",
-									text: JSON.stringify({ tab: page.targetId, url: await page.url(), title: await page.title() }),
-								},
-							],
-						};
+						const page = await browser.openTab(String(args.url ?? "about:blank"), false, extra.signal);
+						try {
+							const text = JSON.stringify({ tab: page.targetId, url: await page.url(), title: await page.title() });
+							extra.signal.throwIfAborted();
+							return { content: [{type: "text", text}] };
+						} catch (error) {
+							await page.close();
+							throw error;
+						}
 					}
 					case "browse_read": {
 						if (typeof args.url === "string" && !args.tab) {

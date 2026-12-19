@@ -440,6 +440,8 @@ export class LocalComputer {
 	private starting?: ComputerClient;
 	private loading?: Promise<void>;
 	private failedAt = 0;
+	private epoch = 0;
+	private queued = 0;
 	private reason?: string;
 	tools: ComputerTool[] = [];
 	onTools?: () => void;
@@ -517,17 +519,22 @@ export class LocalComputer {
 	}
 
 	async stop(): Promise<{ stopped: boolean; epoch?: number }> {
-		if (!this.client || this.client.isStopped) return { stopped: false };
+		this.epoch++;
+		if (!this.client || this.client.isStopped) return { stopped: this.queued > 0 };
 		return this.client.stop();
 	}
 
-	async call(registered: ComputerTool, args: unknown, signal?: AbortSignal): Promise<CallResult> {
+	async call(name: string, args: unknown, signal?: AbortSignal): Promise<CallResult> {
+		const admitted = this.epoch;
 		if (!this.client || this.client.isStopped) {
 			this.failedAt = 0;
-			await this.ready(LOCAL_LOAD_TIMEOUT_MS);
+			this.queued++;
+			try { await this.ready(LOCAL_LOAD_TIMEOUT_MS); } finally { this.queued--; }
 		}
 		if (!this.client) return { content: [{ type: "text", text: await this.status() }], isError: true };
-		return this.client.call(registered.name, args, signal);
+		if (admitted !== this.epoch || signal?.aborted) return {content:[{type:"text",text:"Action cancelled before dispatch"}],isError:true};
+		if (!this.tools.some(t=>t.name === name)) return {content:[{type:"text",text:"Unknown computer tool"}],isError:true};
+		return this.client.call(name, args, signal);
 	}
 
 	close(): void {

@@ -1,3 +1,4 @@
+import { buildSync } from "esbuild";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
@@ -6,7 +7,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -96,6 +97,11 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 		const init = await nextMsg(1);
 		assert.equal(init.result.serverInfo.name, connector ? "local-studio-connector" : "local-studio-computer");
 
+		// Both requests enter before the native process finishes its first handshake.
+		send({jsonrpc:"2.0",id:20,method:"tools/call",params:{name:"computer_click",arguments:{ref:"1"}}});
+		send({jsonrpc:"2.0",id:21,method:"tools/call",params:{name:"computer_stop",arguments:{}}});
+		assert.equal(JSON.parse((await nextMsg(21)).result.content[0].text).stopped,true);
+		assert.match((await nextMsg(20)).result.content[0].text,/cancelled before dispatch/);
 		send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
 		const listed = await nextMsg(2);
 		const names = listed.result.tools.map((t) => t.name);
@@ -155,7 +161,7 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
     <label for="q">Query</label>
     <input id="q" type="text" placeholder="Type here" />
     <button id="go" onclick="document.getElementById('out').textContent = 'Result: ' + document.getElementById('q').value">Run</button>
-    <p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
+    <select><option value="x">First</option><option value="x">Second</option></select><p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
   </main>
 </body>
 </html>`);
@@ -175,6 +181,8 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 			const tabs = await listTabs();
 			const unknown = await connectTab("unknown").then(() => true, () => false);
 			const foreign = await closeTab("unknown");
+			await page.select("select","Second");
+			if (await page.eval("document.querySelector('select').selectedIndex") !== 1) throw Error("Wrong selection");
 			const form = await page.form();
 			const s1 = await page.snapshot();
 			await page.fill("Query", "Skydive");
@@ -279,4 +287,70 @@ test("an interrupted browse and a failed launch both release the profile", {skip
 	child.kill("SIGTERM");
 	assert.deepEqual(await done,[1,null]);
 	assert.deepEqual(readdirSync(dir).filter(n=>n.startsWith("lsc-browser-")),[]);
+});
+
+test("type --clear replaces instead of appending", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsc-type-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const helper = join(dir,"edit.mjs");
+	writeFileSync(helper, readFileSync(fakeHands,"utf8").replace("const checked = parse(name, input);", `
+		if (name === "set_value" || name === "type") return {ok:true, data:name === "type" ? "old" + input.text : input.value};
+		const checked = parse(name,input);`));
+	for (const clear of [true,false]) {
+		const {stdout} = await runCli(["type","--window","12","--label","Note","--text","new",...(clear?["--clear"]:[])], {LOCAL_STUDIO_COMPUTER_BIN:helper});
+		assert.equal(JSON.parse(stdout).data,clear?"new":"oldnew");
+	}
+});
+
+test("tab order, cancellation and failed closes preserve ownership", async t => {
+	const dir=mkdtempSync(join(tmpdir(),"lsc-cdp-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const file=join(dir,"browser.cjs");
+	buildSync({entryPoints:[join(here,"../src/browser.ts")],platform:"node",bundle:true,outfile:file});
+	const {ZeroExtBrowser} = (await import(pathToFileURL(file).href)).default;
+	const browser=new ZeroExtBrowser();
+	let id=0, close="yes", ready, resume;
+	const started=new Promise(resolve=>{ready=resolve});
+	const pause=new Promise(resolve=>{resume=resolve});
+	let abortReady, finish;
+	const navigating=new Promise(resolve=>{abortReady=resolve});
+	const delayed=new Promise(resolve=>{finish=resolve});
+	const closed=[];
+	browser.starting=Promise.resolve({
+		async send(method,params) {
+			if(method==="Target.createTarget") return {targetId:String(++id)};
+			if(method==="Target.attachToTarget") return {sessionId:params.targetId};
+			assert.equal(method,"Target.closeTarget");
+			if(close==="timeout") throw Error("timeout");
+			if(close==="yes") closed.push(params.targetId);
+			return {success:close==="yes"};
+		},
+		session(which) { return {close(){},async send(method){
+			if(method==="Page.enable" && which==="1") { ready(); await pause; }
+			if(method==="Page.navigate") { abortReady(); await delayed; throw Error("Page closed"); }
+			return {};
+		}}; }
+	});
+	const first=browser.openTab();
+	await started;
+	const second=await browser.openTab();
+	resume(); await first;
+	assert.equal(await browser.connectTab(),second);
+	const abort=new AbortController();
+	const pending=browser.openTab("https://example.org/",false,abort.signal);
+	await navigating;
+	abort.abort();
+	assert.deepEqual(closed,["3"]);
+	finish();
+	await assert.rejects(pending);
+	assert.equal(await browser.connectTab(),second);
+	assert.deepEqual(closed,["3"]);
+	for(close of ["refused","timeout"]) {
+		await assert.rejects(browser.closeTab(second.targetId),/refused|timeout/);
+		assert.equal(await browser.connectTab(),second);
+	}
+	await assert.rejects(browser.withTab("about:blank",async()=>true),/timeout/);
+	close="yes";
+	await browser.closeTabs();
+	assert.deepEqual(closed.sort(),["1","2","3","4"]);
 });

@@ -435,8 +435,9 @@ export class ZeroExtPage {
 			const options = [...el.options].filter(o => o.textContent.trim().toLowerCase() === want || o.value.toLowerCase() === want);
 			const opt = options[0];
 			if (options.length !== 1 || el.disabled || opt.disabled) return { ok: false, err: 'Expected one available option' };
-			el.value = opt.value;
+			el.selectedIndex = opt.index;
 			el.dispatchEvent(new Event('change', { bubbles: true }));
+			if (el.options[el.selectedIndex] !== opt) return {ok:false, err:'Selection changed'};
 			return { ok: true, selected: opt.textContent.trim() };
 		})()`);
 		if (!res.ok) throw new Error(res.err ?? `Could not select ${optionText}`);
@@ -513,8 +514,8 @@ export class ZeroExtPage {
 	}
 
 	async close(): Promise<void> {
-		this.cdp.close();
 		await this.closeFn();
+		this.cdp.close();
 	}
 }
 
@@ -534,6 +535,12 @@ export class ZeroExtBrowser {
 	private spawned?: ChildProcess;
 	private profileDir?: string;
 	private openedPages = new Map<string, ZeroExtPage>();
+	private order = 0;
+	private sequence = new Map<string, number>();
+	private pendingCleanup = new Set<() => Promise<void>>();
+	private ordered() {
+		return [...this.openedPages.values()].sort((a,b) => this.sequence.get(a.targetId)! - this.sequence.get(b.targetId)!);
+	}
 	private closed = false;
 
 	private async launch(): Promise<CdpConnection> {
@@ -577,12 +584,14 @@ export class ZeroExtBrowser {
 	}
 
 	async listTabs(): Promise<CdpTarget[]> {
-		return Promise.all([...this.openedPages.values()].map(async page => ({
+		return Promise.all(this.ordered().map(async page => ({
 			id: page.targetId, type: "page", title: await page.title(), url: await page.url(),
 		})));
 	}
 
-	async openTab(url = "about:blank", temporary = false): Promise<ZeroExtPage> {
+	async openTab(url = "about:blank", temporary = false, signal?: AbortSignal): Promise<ZeroExtPage> {
+		const order = ++this.order;
+		signal?.throwIfAborted();
 		const targetUrl = navigationUrl(url);
 		await this.cleaning;
 		if (this.closed) throw new Error("Browser session closed");
@@ -590,27 +599,44 @@ export class ZeroExtBrowser {
 			await this.reset();
 			throw error;
 		}));
+		signal?.throwIfAborted();
 		const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", background: true });
-		const close = async () => {
+		let closing: Promise<void> | undefined;
+		const close = (): Promise<void> => closing ??= cdp.send<{success:boolean}>("Target.closeTarget", {targetId}).then(result => {
+			if (!result.success) throw new Error("Chromium refused to close tab");
 			this.openedPages.delete(targetId);
-			await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
-		};
+			this.sequence.delete(targetId);
+			this.pendingCleanup.delete(close);
+		}).catch(error => {
+			closing = undefined;
+			if (!this.openedPages.has(targetId)) this.pendingCleanup.add(close);
+			throw error;
+		});
+		const cancel = () => { void close().catch(() => {}); };
+		signal?.addEventListener("abort", cancel, {once:true});
 		try {
+			signal?.throwIfAborted();
 			const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
 			const page = new ZeroExtPage(targetId, cdp.session(sessionId), close);
 			await page.init();
 			if (targetUrl !== "about:blank") await page.goto(targetUrl);
 			if (this.closed) throw new Error("Browser session closed");
-			if (!temporary) this.openedPages.set(targetId, page);
+			signal?.throwIfAborted();
+			if (!temporary) {
+				this.sequence.set(targetId, order);
+				this.openedPages.set(targetId, page);
+			}
 			return page;
 		} catch (error) {
 			await close();
 			throw error;
+		} finally {
+			signal?.removeEventListener("abort", cancel);
 		}
 	}
 
 	async connectTab(targetId?: string): Promise<ZeroExtPage> {
-		const page = targetId === undefined ? [...this.openedPages.values()].at(-1) : this.openedPages.get(targetId);
+		const page = targetId === undefined ? this.ordered().at(-1) : this.openedPages.get(targetId);
 		if (!page) throw new Error("No matching tab in this session. Open one first.");
 		return page;
 	}
@@ -665,7 +691,7 @@ export class ZeroExtBrowser {
 	}
 
 	async closeTabs(): Promise<void> {
-		await Promise.all([...this.openedPages.values()].map(page => page.close()));
+		await Promise.all([...this.pendingCleanup].map(close => close()).concat(this.ordered().map(page => page.close())));
 	}
 
 	async shutdown(): Promise<void> {
@@ -699,6 +725,8 @@ export class ZeroExtBrowser {
 		}
 		this.connected?.close();
 		this.openedPages.clear();
+		this.sequence.clear();
+		this.pendingCleanup.clear();
 		if (this.profileDir) {
 			// A late utility process can recreate a subdirectory just after exit.
 			for (const ms of [0, 100, 250, 500]) {

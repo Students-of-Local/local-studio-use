@@ -295,9 +295,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 				process.stderr.write("Usage: lsc type --window <id> --label <label> --text <value>\n");
 				return 2;
 			}
-			return runSingleComputerVerb("type", {
+			const clear = hasFlag(rest, "--clear");
+			return runSingleComputerVerb(clear ? "set_value" : "type", {
 				...(ref ? { ref } : { window: Number(win), label }),
-				text,
+				...(clear ? { value: text } : { text }),
 			});
 		}
 		case "wait-for": {
