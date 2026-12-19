@@ -463,7 +463,6 @@ final class HandsRouter {
         if req.bool("annotate"), out["screenshot"] != nil,
            case .success(let (w, _, _)) = target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)),
            let marks = extractMarksForWindow(w, session: session) {
-            out["annotated"] = .bool(true)
             out["marks"] = .array(marks.map(\.json))
         }
         return .success(.object(out))
@@ -821,7 +820,6 @@ final class HandsRouter {
                     "target": targetJSON(w, scope),
                 ]
                 if req.bool("annotate"), let marks = extractMarksForWindow(w, session: req.session ?? "", windowSize: r.points) {
-                    payload["annotated"] = .bool(true)
                     payload["marks"] = .array(marks.map(\.json))
                 }
                 return .success(.object(payload))
@@ -839,82 +837,16 @@ final class HandsRouter {
     }
 
     private func waitFor(_ req: HandsRequest) -> HandsEnvelope {
-        let timeoutMs = req.int("timeout_ms") ?? 5_000
-        let gone = req.bool("gone")
-        let text = req.string("text")
-        let query = req.string("query")
-        let role = req.string("role")
-        let started = Date()
-        let deadline = started.addingTimeInterval(Double(timeoutMs) / 1000.0)
-        var poll = AdaptivePoll(initial: 0.025, max: 0.10)
-        let session = req.session ?? ""
-
-        while true {
-            if CancelGate.shared.isCurrentCancelled() {
-                return .failure(HandsError(.timeout, "wait_for cancelled", suggestion: "Stopped by caller.", retry: .safe, nextCall: .null))
-            }
-            switch target(req) {
-            case .failure(let e):
-                if gone && (e.code == .windowNotFound || e.code == .appNotFound) {
-                    let elapsed = Int((Date().timeIntervalSince(started) * 1000).rounded())
-                    return .success(.object(["gone": .bool(true), "elapsed_ms": .int(elapsed), "window": req.args["window"] ?? .null]))
-                }
-                return .failure(e)
-            case .success(let (w, scope, _)):
-                if case .success(let data) = read(w, interactive: false, compact: true, depth: 10, register: true, session: session),
-                   let tree = data["tree"] {
-                    let match = findWaitMatch(tree: tree, text: text, query: query, role: role, window: Int(w.id))
-                    let elapsed = Int((Date().timeIntervalSince(started) * 1000).rounded())
-                    if gone {
-                        if match == nil {
-                            return .success(.object(["gone": .bool(true), "elapsed_ms": .int(elapsed), "window": .int(Int(w.id)), "target": targetJSON(w, scope)]))
-                        }
-                    } else if let m = match {
-                        return .success(.object([
-                            "found": .bool(true), "elapsed_ms": .int(elapsed), "window": .int(Int(w.id)),
-                            "matched": .object(["ref": .string(m.ref), "role": .string(m.role), "label": .string(m.label)]),
-                            "target": targetJSON(w, scope),
-                        ]))
-                    }
+        WindowWait.poll(req) {
+            target(req).flatMap { w, scope, _ in
+                guard !CancelGate.isThreadCancelled() else { return .failure(.uncertainAction("wait_for stopped")) }
+                return read(w, interactive: false, compact: false, depth: 64, session: req.session ?? "").map { data in
+                    var result = data.object ?? [:]
+                    result["target"] = targetJSON(w, scope)
+                    return .object(result)
                 }
             }
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                let what = text ?? query ?? role ?? "condition"
-                let why = gone ? "\(what) did not disappear within \(timeoutMs) ms" : "\(what) did not appear within \(timeoutMs) ms"
-                return .failure(HandsError(.timeout, why, suggestion: "Take a snapshot to inspect the window's current state.", retry: .safe,
-                                           nextCall: req.int("window").map { HandsError.call("snapshot", ["window": .int($0)]) }))
-            }
-            let delay = poll.nextDelay(remaining: remaining)
-            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         }
-    }
-
-    private func findWaitMatch(tree: JSONValue, text: String?, query: String?, role: String?, window: Int) -> TextTarget.Match? {
-        if let text {
-            if case .success(let m) = TextTarget.pick(tree: tree, text: text, role: role, window: window) { return m }
-        }
-        let terms: [String] = (query ?? text ?? "").lowercased().split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let wantRole = role?.lowercased().replacingOccurrences(of: " ", with: "")
-        var hit: TextTarget.Match?
-        func walk(_ n: JSONValue) {
-            guard hit == nil, case .object(let o) = n else { return }
-            if let ref = o["ref_id"]?.string ?? o["ref"]?.string {
-                let r = o["role"]?.string ?? ""
-                let roleOK = wantRole == nil || r.lowercased().replacingOccurrences(of: " ", with: "") == wantRole
-                if roleOK {
-                    let labels = ["name", "title", "value", "description"].compactMap { o[$0]?.string }.filter { !$0.isEmpty }
-                    let hay = ([r] + labels).joined(separator: " ").lowercased()
-                    if terms.isEmpty || terms.contains(where: { hay.contains($0) }) {
-                        hit = TextTarget.Match(ref: ref, role: r, label: labels.first ?? r)
-                        return
-                    }
-                }
-            }
-            for c in o["children"]?.array ?? [] { walk(c) }
-        }
-        walk(tree)
-        return hit
     }
 
     // MARK: apps
@@ -991,6 +923,7 @@ final class HandsRouter {
         // This request's own launch: the session's `open` hands the token to the launch's completion, which reports its pid.
         let token = AgentLaunches.shared.newToken()
         let requestStart = Date()
+        guard !CancelGate.isThreadCancelled() else { return .failure(.uncertainAction("open cancelled before launch")) }
         let reply = onMain { () -> Wire.Reply in
             AgentLaunches.shared.current = token
             defer { AgentLaunches.shared.current = nil }
@@ -1037,16 +970,23 @@ final class HandsRouter {
                 return sessionWindows.claim(token, windows: candidates, now: Date())
             }
         }
+        func cancelledOpen() -> HandsEnvelope {
+            childLocked { sessionWindows.cancelOpen(token) }
+            return .failure(.uncertainAction("Open stopped after launch. The app may still be running."))
+        }
         var looked = false
         var openPoll = AdaptivePoll(initial: 0.03, max: 0.15)
         while start != .overlap, window == nil, !looked || Date() < deadline() {
+            if CancelGate.isThreadCancelled() { return cancelledOpen() }
             looked = true
             window = lookOnce()
+            if CancelGate.isThreadCancelled() { return cancelledOpen() }
             if window == nil {
                 let delay = openPoll.nextDelay(remaining: deadline().timeIntervalSinceNow)
                 if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             }
         }
+        if CancelGate.isThreadCancelled() { return cancelledOpen() }
         // The launch's own process, when it started one: the only one a miss below may quit.
         let launched = runningPid == nil ? AgentLaunches.shared.pid(token) : nil
         var missLater = false
@@ -1054,7 +994,7 @@ final class HandsRouter {
             let since = max(requestStart, AgentLaunches.shared.launchedAt(token) ?? requestStart)
             switch OpenMiss.check(wait: wait, mainThread: Thread.isMainThread, elapsed: Date().timeIntervalSince(since)) {
             case .now:
-                let miss = missCheck(pid: pid, display: display, token: token, requestStart: requestStart, look: lookOnce)
+                let miss = missCheck(pid: pid, display: display, token: token, requestStart: requestStart, cancelled: CancelGate.isThreadCancelled, look: lookOnce)
                 if let e = miss.error { return .failure(e) }
                 window = miss.window
             case .after(let delay):
@@ -1065,6 +1005,7 @@ final class HandsRouter {
                 }
             }
         }
+        if CancelGate.isThreadCancelled() { return cancelledOpen() }
         let waited = String(format: "%.1f", Date().timeIntervalSince(requestStart))
         if let window { Trace.log("agent open \(display): window \(window.id) of pid \(window.pid) in \(waited)s") }
         else { Trace.log("agent open \(display): no window identified in \(waited)s (launched pid \(launched.map(String.init) ?? runningPid.map(String.init) ?? "unknown"))") }
@@ -1138,18 +1079,21 @@ final class HandsRouter {
     /// The miss check (`OpenMiss`): the launch's own copy with no window on the agent workspace once the claim has passed
     /// gets one more full look, and is quit when that finds none, so no window of it is left on the user's screen, drawn
     /// now or later. Answers the window that look found, or the error `open` returns for a quit copy.
-    private func missCheck(pid: pid_t, display: String, token: Int, requestStart: Date, look: () -> HandsWindow?) -> (window: HandsWindow?, error: HandsError?) {
+    private func missCheck(pid: pid_t, display: String, token: Int, requestStart: Date, cancelled: () -> Bool = { false }, look: () -> HandsWindow?) -> (window: HandsWindow?, error: HandsError?) {
         // One more full look: an app still starting answers Accessibility late, and its window then joins the agent
         // workspace (`Spaces.adoptBackgroundWindows` takes an agent-started process's windows a moment after). Its bench is
         // cleared first, or the rescan would skip the very app it is for (review 157 F1).
+        guard !cancelled() else { return (nil, nil) }
         Windows.markResponsive(pid)
         onMain { host.rescan() }
         var window: HandsWindow?
         let until = Date().addingTimeInterval(1)
         var missPoll = AdaptivePoll(initial: 0.03, max: 0.12)
         repeat {
+            if cancelled() { return (nil, nil) }
             let delay = missPoll.nextDelay(remaining: until.timeIntervalSinceNow)
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            if cancelled() { return (nil, nil) }
             window = look()
         } while window == nil && Date() < until
         if let window { return (window, nil) }
@@ -1161,6 +1105,7 @@ final class HandsRouter {
         // An app that shows only a dialog (a file it can't open) says why there.
         let dialog = ChildWindowsAX.dialog(of: pid)
         let shown = MenuAX.windows(pid).map { Set($0.compactMap(\.id)) }
+        guard !cancelled() else { return (nil, nil) }
         switch OpenMiss.decide(launched: pid, agentStarted: owned, startedAt: AgentOwned.startTime(pid),
                                requestStart: requestStart.timeIntervalSince1970, held: held.count,
                                unread: OpenMiss.unread(shown: shown, listed: elsewhere, dialog: dialog != nil)) {

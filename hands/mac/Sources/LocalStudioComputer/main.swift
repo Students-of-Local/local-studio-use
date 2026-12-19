@@ -64,6 +64,7 @@ func writeLine(_ text: String) {
 }
 let workerQueue = DispatchQueue(label: "local-studio-computer.mcp-worker")
 let mcpServer = server
+let capacity = DispatchSemaphore(value: 64)
 let reader = Thread {
     setvbuf(stdout, nil, _IOLBF, 0)
     while let line = readLine(strippingNewline: true) {
@@ -73,8 +74,17 @@ let reader = Thread {
             if let reply = mcpServer.handle(line) { writeLine(reply) }
             continue
         }
+        // Never block the reader on a full queue. Stop and cancellation bypass admission.
+        guard line.utf8.count <= 1_048_576, capacity.wait(timeout: .now()) == .success else {
+            if let id = JSONValue.parse(line)?["id"] {
+                writeLine(JSONValue.object(["jsonrpc": "2.0", "id": id,
+                    "error": .object(["code": .int(-32000), "message": "Request too large or queue full"])]).text)
+            }
+            continue
+        }
         let enqueuedEpoch = mcpServer.cancelGate.currentEpoch
         workerQueue.async {
+            defer { capacity.signal() }
             if let reply = mcpServer.handle(line, enqueuedEpoch: enqueuedEpoch) {
                 writeLine(reply)
             }

@@ -47,7 +47,7 @@ enum AXBatch {
         var entries: [String: (value: CFTypeRef?, code: AXError)] = Dictionary(minimumCapacity: attributes.count)
         for (i, attr) in attributes.enumerated() {
             guard i < count, let ptr = CFArrayGetValueAtIndex(values, i) else {
-                entries[attr] = (nil, .noValue)
+                entries[attr] = (nil, .failure)
                 continue
             }
             let obj = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()

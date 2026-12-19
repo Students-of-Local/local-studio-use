@@ -29,7 +29,6 @@ final class ComputerHost {
         h.windows = { [self] in cachedScan() }
         h.freshWindows = { [self] in scan(fresh: true) }
         h.live = { [self] id in
-            if let hit = cachedScan().first(where: { $0.id == id }) { return hit }
             return scan(fresh: true).first(where: { $0.id == id })
         }
         h.titles = { [self] ids in titles(ids) }

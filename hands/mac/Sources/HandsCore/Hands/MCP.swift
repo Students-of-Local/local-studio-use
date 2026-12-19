@@ -191,7 +191,12 @@ public struct HandsMCP {
                 drawnMarks = annotated.drawn
             }
         }
-        return [.object(["type": "text", "text": .string(ShotImage.label(window: window, p, annotatedMarks: drawnMarks))]),
+        var label = ShotImage.label(window: window, p, annotatedMarks: drawnMarks)
+        if drawnMarks > 0 {
+            let digest = SHA256.hash(data: finalPng).map { String(format: "%02x", $0) }.joined()
+            label += " Annotated PNG SHA-256: " + digest
+        }
+        return [.object(["type": "text", "text": .string(label)]),
                 .object(["type": "image", "data": .string(finalPng.base64EncodedString()), "mimeType": "image/png"])]
     }
 
