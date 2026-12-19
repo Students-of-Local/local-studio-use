@@ -163,8 +163,22 @@ public struct FocusReturn: Equatable, Sendable {
 
     public init(lastPerson: Int32? = nil) { self.lastPerson = lastPerson }
 
+    /// Records the user's current frontmost app before an agent launch so focus restoration returns to the exact app
+    /// they were working in (refreshing any stale earlier value whenever a non-agent, non-watched app is in front).
     public mutating func seed(front: Int32?, agentOwned: Bool) {
-        if lastPerson == nil, !agentOwned { lastPerson = front }
+        guard let front, !agentOwned, pids[front] == nil else { return }
+        lastPerson = front
+    }
+
+    /// Checks immediately whether `pid` is currently frontmost during its launch watch, and returns `.returnTo(target)`
+    /// if the user's previous app should receive focus back right away without waiting for an activation notification.
+    public mutating func restoreIfActive(pid: Int32, frontNow: Int32?, now: Date) -> Decision {
+        expire(now: now)
+        guard frontNow == pid, pids[pid] != nil, let target = lastPerson, target != pid else { return .none }
+        let count = returns[pid]?.count ?? 0
+        guard count < Self.maxReturns else { return .none }
+        returns[pid] = Returned(count: count + 1, until: pids[pid] ?? now)
+        return .returnTo(target)
     }
 
     /// Forgets every watch that has ended, and the return counts that went with them. Done first by every call, with

@@ -335,7 +335,7 @@ function acting(w, change) {
 
 /** RunSteps.maxSteps and RunSteps.verbs: the verbs that act on one window. */
 const MAX_STEPS = 32;
-const STEP_VERBS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu"];
+const STEP_VERBS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu", "wait_for"];
 const stepsBad = (why) => new HandsError("bad_arguments", why, 'Example: {"steps":[{"tool":"click","args":{"ref":"5"}},{"tool":"type","args":{"ref":"7","text":"hi"}}]}', "safe", null);
 /** ContextMenu.refClick: left (the default) presses; right opens the context menu; item goes only with right. */
 function rightClick(args) {
@@ -488,6 +488,15 @@ const verbs = {
 			lines.push(`truncated: ${limit} of ${picked.length} rows shown. For the rest call snapshot with ${all}${narrower}`);
 		}
 		return { format: "rows", text: lines.join("\n"), ...shotError };
+	},
+	wait_for(args) {
+		// The fixture only changes on a call, so another poll would see the same controls.
+		const w = windowOf(args);
+		const terms = String(args.query ?? args.text ?? "").toLowerCase().split("|").map(t => t.trim()).filter(Boolean);
+		const hit = rows(tree(w)).find(r => (!args.role || r.role.toLowerCase() === args.role.toLowerCase()) &&
+			(!terms.length || terms.some(term => [r.role, r.name, r.value].join(" ").toLowerCase().includes(term))));
+		if (Boolean(hit) === Boolean(args.gone)) throw new HandsError("timeout", "Condition not met", "Inspect the window.");
+		return { window: w.id, target: target(w), ...(args.gone ? { gone: true } : { found: true }), elapsed_ms: 0 };
 	},
 	find(args) {
 		const w = windowOf(args);
@@ -690,7 +699,7 @@ const verbs = {
 			const name = (tool.startsWith("computer_") ? tool.slice("computer_".length) : tool).replace(/-/g, "_");
 			if (!STEP_VERBS.includes(name)) throw stepsBad(`step ${n}: ${tool} can't be a step; steps are ${STEP_VERBS.map((v) => v.replace(/_/g, "-")).join(", ")}`);
 			const a = { ...(inner ?? {}), ...beside };
-			if (a.wait === undefined && args.wait !== undefined) a.wait = args.wait;
+			if (name !== "wait_for" && a.wait === undefined && args.wait !== undefined) a.wait = args.wait;
 			try {
 				check(name, a);
 			} catch (e) {
@@ -800,6 +809,11 @@ function check(name, args) {
 		if (p.type === "string" && typeof v !== "string") args[k] = JSON.stringify(v);
 	}
 	for (const r of t.inputSchema.required ?? []) if (args[r] === undefined) throw new HandsError("bad_arguments", `${r} is missing`, usage(name));
+	if (name === "wait_for" && (!(args.text || args.query || args.role) || (args.timeout_ms !== undefined && (args.timeout_ms < 50 || args.timeout_ms > 30000))))
+		throw new HandsError("bad_arguments", "Supply a wait condition and a timeout between 50 and 30000 ms", usage(name));
+	if (["toggle", "select", "scroll", "type", "set_value"].includes(name) &&
+		(args.ref === undefined ? args.label === undefined || args.window === undefined : args.label !== undefined || args.window !== undefined || args.role !== undefined))
+		throw new HandsError("bad_arguments", "Pass ref or window and label", usage(name));
 	if (name === "type" && (args.text === undefined) === !args.paste) throw new HandsError("bad_arguments", args.paste ? "pass text or paste: true, not both" : "text is missing (or pass paste: true)", usage(name));
 	if (name === "click") {
 		// A ref names its own window, so a window beside it is harmless; text or role beside it would be a second target.
@@ -819,6 +833,7 @@ function call(name, args) {
 	const window = args.window ?? undefined;
 	try {
 		check(name, args);
+		if (args.label !== undefined && args.ref === undefined) args.ref = textTarget({ ...args, text: args.label }).ref;
 		const data = verbs[name](args);
 		save();
 		return { ok: true, data };

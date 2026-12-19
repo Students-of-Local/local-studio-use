@@ -102,15 +102,23 @@ public enum CloseReadback {
     public static let interval: TimeInterval = 0.1
 
     /// True when the window is gone: `listed` said false within `timeout`, or `inModel` says false after it.
+    /// Returns false immediately if `isCancelled()` fires so cancellation never reports a window closed.
     public static func gone(timeout: TimeInterval = timeout, interval: TimeInterval = interval, mainThread: Bool = false,
                             now: () -> Date = Date.init, sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                            isCancelled: () -> Bool = CancelGate.isThreadCancelled,
                             listed: () -> Bool, inModel: () -> Bool) -> Bool {
         let end = now().addingTimeInterval(timeout)
+        var poll = AdaptivePoll(initial: min(0.02, interval), max: interval)
         while !mainThread {
+            if isCancelled() { return false }
             if !listed() { return true }
-            if now() >= end { break }
-            sleep(interval)
+            if isCancelled() { return false }
+            let remaining = end.timeIntervalSince(now())
+            if remaining <= 0 { break }
+            let delay = poll.nextDelay(remaining: remaining)
+            if delay > 0 { sleep(delay) }
         }
+        if isCancelled() { return false }
         if mainThread, !listed() { return true }
         return !inModel()
     }

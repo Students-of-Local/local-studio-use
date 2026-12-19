@@ -1,11 +1,13 @@
 //! The wire: MCP over stdio, one JSON-RPC message per line (docs/hands-protocol.md, "Transport" and "Methods").
 
 use crate::access::Mode;
+use crate::cancel;
 use crate::engine::{read_only, Engine, Out};
 use crate::envelope::{ok, Code, HResult, HandsError, Retry};
 use crate::tools;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
+use std::sync::{mpsc, Arc, Mutex};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -59,95 +61,146 @@ fn dispatch(engine: &mut Engine, raw: &str, input: &Map<String, Value>) -> HResu
     engine.run(&name, &args)
 }
 
-fn reply(out: &mut impl Write, id: &Value, body: Value) {
+fn reply_locked(out: &Arc<Mutex<std::io::Stdout>>, id: &Value, body: Value) {
     let mut m = Map::new();
     m.insert("jsonrpc".into(), json!("2.0"));
     m.insert("id".into(), id.clone());
     if let Value::Object(b) = body {
         m.extend(b);
     }
-    let _ = writeln!(out, "{}", Value::Object(m));
-    let _ = out.flush();
+    if let Ok(mut guard) = out.lock() {
+        let _ = writeln!(guard, "{}", Value::Object(m));
+        let _ = guard.flush();
+    }
 }
 
 pub fn serve(connector: bool) -> i32 {
-    let mut engine = Engine::new(connector);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    for line in stdin.lock().lines() {
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let (tx, rx) = mpsc::channel::<(Value, Option<cancel::Ticket>)>();
+    let worker_out = Arc::clone(&out);
+    let worker = std::thread::spawn(move || {
+        let mut engine = Engine::new(connector);
+        for (msg, arrived) in rx {
+            let (Some(method), Some(id)) =
+                (msg.get("method").and_then(Value::as_str), msg.get("id"))
+            else {
+                continue;
+            };
+            let params = msg.get("params").cloned().unwrap_or(json!({}));
+            match method {
+                "initialize" => {
+                    let version = params
+                        .get("protocolVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("2025-06-18");
+                    let name = if connector {
+                        "local-studio-connector"
+                    } else {
+                        "local-studio-computer"
+                    };
+                    reply_locked(
+                        &worker_out,
+                        id,
+                        json!({"result": {
+                            "protocolVersion": version,
+                            "capabilities": {"tools": {"listChanged": false}},
+                            "serverInfo": {"name": name, "version": VERSION},
+                            "instructions": INSTRUCTIONS,
+                        }}),
+                    );
+                }
+                "hands/grants" => reply_locked(&worker_out, id, json!({"result": engine.grants()})),
+                "ping" => reply_locked(&worker_out, id, json!({"result": {}})),
+                "tools/list" => reply_locked(&worker_out, id, json!({"result": tools::list()})),
+                "tools/call" => {
+                    let Some(name) = params.get("name").and_then(Value::as_str) else {
+                        reply_locked(
+                            &worker_out,
+                            id,
+                            json!({"error": {"code": -32602, "message": "tools/call needs a name"}}),
+                        );
+                        continue;
+                    };
+                    let empty = Map::new();
+                    let args = params
+                        .get("arguments")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    let Some(tok) = arrived else { continue };
+                    tok.begin();
+                    let (content, is_error) = if cancel::is_current_cancelled() {
+                        let error =
+                            HandsError::new(Code::Timeout, "request cancelled before execution");
+                        (
+                            vec![json!({"type": "text", "text": error.to_value().to_string()})],
+                            true,
+                        )
+                    } else {
+                        call(&mut engine, name, args)
+                    };
+                    drop(tok);
+                    reply_locked(
+                        &worker_out,
+                        id,
+                        json!({"result": {"content": content, "isError": is_error}}),
+                    );
+                }
+                other => reply_locked(
+                    &worker_out,
+                    id,
+                    json!({"error": {"code": -32601, "message": format!("method not found: {other}")}}),
+                ),
+            }
+        }
+    });
+
+    // Handle stop on the reader so it can interrupt the worker even during a wait.
+    for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let msg = match serde_json::from_str::<Value>(&line) {
             Ok(v @ Value::Object(_)) => v,
             _ => {
-                reply(
-                    &mut out,
+                reply_locked(
+                    &out,
                     &Value::Null,
                     json!({"error": {"code": -32700, "message": "parse error"}}),
                 );
                 continue;
             }
         };
-        let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
-        else {
-            continue; // a notification, or a response: no reply
-        };
-        let params = msg.get("params").cloned().unwrap_or(json!({}));
-        match method {
-            "initialize" => {
-                let version = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2025-06-18");
-                let name = if connector {
-                    "local-studio-connector"
-                } else {
-                    "local-studio-computer"
-                };
-                reply(
-                    &mut out,
-                    id,
-                    json!({"result": {
-                        "protocolVersion": version,
-                        "capabilities": {"tools": {"listChanged": false}},
-                        "serverInfo": {"name": name, "version": VERSION},
-                        "instructions": INSTRUCTIONS,
-                    }}),
-                );
+        match msg.get("method").and_then(Value::as_str) {
+            Some("notifications/cancelled") => {
+                cancel::cancel(msg.pointer("/params/requestId"));
             }
-            "hands/grants" => reply(&mut out, id, json!({"result": engine.grants()})),
-            "ping" => reply(&mut out, id, json!({"result": {}})),
-            "tools/list" => reply(&mut out, id, json!({"result": tools::list()})),
-            "tools/call" => {
-                let Some(name) = params.get("name").and_then(Value::as_str) else {
-                    reply(
-                        &mut out,
+            Some("hands/stop") => {
+                let epoch = cancel::stop_all();
+                if let Some(id) = msg.get("id") {
+                    reply_locked(
+                        &out,
                         id,
-                        json!({"error": {"code": -32602, "message": "tools/call needs a name"}}),
+                        json!({"result": {"stopped": true, "epoch": epoch}}),
                     );
-                    continue;
-                };
-                let empty = Map::new();
-                let args = params
-                    .get("arguments")
-                    .and_then(Value::as_object)
-                    .unwrap_or(&empty);
-                let (content, is_error) = call(&mut engine, name, args);
-                reply(
-                    &mut out,
-                    id,
-                    json!({"result": {"content": content, "isError": is_error}}),
-                );
+                }
             }
-            other => reply(
-                &mut out,
-                id,
-                json!({"error": {"code": -32601, "message": format!("method not found: {other}")}}),
-            ),
+            _ => {
+                let ticket = if msg["method"] == "tools/call" {
+                    msg.get("id").map(cancel::register)
+                } else {
+                    None
+                };
+                if tx.send((msg, ticket)).is_err() {
+                    break;
+                }
+            }
         }
     }
-    0
+    drop(tx);
+    if worker.join().is_ok() {
+        0
+    } else {
+        1
+    }
 }
