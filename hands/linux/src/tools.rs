@@ -49,7 +49,7 @@ const REF_HELP: &str =
 const WAIT_HELP: &str = "Seconds to wait, 0 to 120 (default 10), while the person is using the app; the action goes ahead once the app is free. 0 answers in_use at once.";
 
 /// Verbs a `run_steps` step may name.
-pub const STEP_TOOLS: [&str; 10] = [
+pub const STEP_TOOLS: [&str; 11] = [
     "click",
     "type",
     "set_value",
@@ -60,6 +60,7 @@ pub const STEP_TOOLS: [&str; 10] = [
     "select",
     "toggle",
     "menu",
+    "wait_for",
 ];
 /// Verbs that manage windows. A connector is refused them whether or not they are listed.
 pub const MANAGING: [&str; 6] = ["arrange", "move", "close", "switch", "focus", "frame"];
@@ -81,6 +82,7 @@ pub fn all() -> Vec<Tool> {
             p("depth", Int, "How deep to read (default 30)."),
             p("screenshot", Bool, "Also return a picture of the window (longest side 1280), with how its pixels map to window points."),
             p("zoom", Str, "With screenshot: only this region, x,y,width,height in window points, like \"0,0,400,300\"."),
+            p("annotate", Bool, "With screenshot: overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[]."),
         ]},
         Tool { name: "find", read_only: true, summary: "Search one window's accessibility tree and return the matching elements with refs. To click an element by its label, skip find: click with window and text does both.", params: vec![
             p("app", Str, "App name."),
@@ -101,6 +103,7 @@ pub fn all() -> Vec<Tool> {
             p("out", Str, "A file name (no folder) for the PNG."),
             p("zoom", Str, "Only this region of the window, x,y,width,height in window points, like \"0,0,400,300\". Crops the MCP image; the saved file stays whole."),
             p("cursor", Bool, "Draw the pointer. Not offered on Linux: the picture is the app itself."),
+            p("annotate", Bool, "Overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[]."),
         ]},
         Tool { name: "click", read_only: false, summary: "Click an element by ref, or by the text it shows in a window, through its accessibility action: no pointer moves and no window is raised. By text it reads the window when it runs and clicks the element whose label is that text (a partial match only when it is the only one); two matches are refused with their refs. Example: {\"ref\":\"12\"} or {\"window\":4211,\"text\":\"Save\"}", params: vec![
             p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and text instead."),
@@ -151,27 +154,44 @@ pub fn all() -> Vec<Tool> {
             p("steps", Int, "Intermediate moves."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "scroll", read_only: false, summary: "Scroll the view an element is in, by ref, through its scroll bar's value.", params: vec![
-            req("ref", Str, REF_HELP),
+        Tool { name: "scroll", read_only: false, summary: "Scroll the view an element is in, by ref or by label in a window (no snapshot needed), through its scroll bar's value.", params: vec![
+            p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and label instead."),
+            p("window", Int, "With label: the window id."),
+            p("label", Str, "With window: the label of the scrollable element."),
+            p("role", Str, "With label: narrow to a role when the label appears more than once."),
             req("direction", Str, "up, down, left or right."),
             p("amount", Int, "Notches (default 3)."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "select", read_only: false, summary: "Choose an option in a list, combo box or menu by ref.", params: vec![
-            req("ref", Str, REF_HELP),
+        Tool { name: "select", read_only: false, summary: "Choose an option in a list, combo box or menu by ref or by label in a window (no snapshot needed).", params: vec![
+            p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and label instead."),
+            p("window", Int, "With label: the window id."),
+            p("label", Str, "With window: the label of the list, combo box or menu."),
+            p("role", Str, "With label: narrow to a role when the label appears more than once."),
             req("option", Str, "The text of the option to choose."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "toggle", read_only: false, summary: "Flip a checkbox, switch, toggle button or expander by ref. Prints the state it read back.", params: vec![
-            req("ref", Str, REF_HELP),
+        Tool { name: "toggle", read_only: false, summary: "Flip a checkbox, switch, toggle button or expander by ref or by label in a window (no snapshot needed). Prints the state it read back.", params: vec![
+            p("ref", Str, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot. Or pass window and label instead."),
+            p("window", Int, "With label: the window id."),
+            p("label", Str, "With window: the label of the checkbox, switch or toggle."),
+            p("role", Str, "With label: narrow to a role when the label appears more than once."),
             p("wait", Int, WAIT_HELP),
+        ]},
+        Tool { name: "wait_for", read_only: true, summary: "Wait in the background until an element matching text, query or role appears (or disappears with gone: true) in a window. Interruptible via notifications/cancelled or hands/stop.", params: vec![
+            req("window", Int, "Window id."),
+            p("text", Str, "Element label or value to wait for."),
+            p("query", Str, "Snapshot query (any case, several with |) to wait for."),
+            p("role", Str, "Optional role filter."),
+            p("gone", Bool, "Wait until no matching element remains (default false)."),
+            p("timeout_ms", Int, "Milliseconds to wait, 50 to 30000 (default 5000)."),
         ]},
         Tool { name: "menu", read_only: false, summary: "Run a menu-bar command of the window by its titles, through accessibility, without opening the menu on screen. Example: {\"window\":4211,\"path\":\"File > New\"}", params: vec![
             req("window", Int, "Window id."),
             req("path", Str, "Menu titles from the menu bar down, separated by >."),
             p("wait", Int, WAIT_HELP),
         ]},
-        Tool { name: "run_steps", read_only: false, summary: "Several actions in one call, then one read of what changed in the last window. Every step is checked before any runs, and the run stops at the first step that fails, isn't verified or raises a dialog. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu (at most 32). Example: {\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: vec![
+        Tool { name: "run_steps", read_only: false, summary: "Several actions in one call, then one read of what changed in the last window. Every step is checked before any runs, and the run stops at the first step that fails, isn't verified or raises a dialog. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu, wait_for (at most 32). Example: {\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: vec![
             req("steps", Objects, "The actions in order, each {tool, args} with the tool's own arguments."),
             p("wait", Int, WAIT_HELP),
         ]},
@@ -331,14 +351,25 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
                 .suggest("usage: {\"ref\":\"12\"} or {\"window\":4211,\"text\":\"Save\"}"));
         }
     }
-    if name == "type" || name == "set_value" {
+    if matches!(name, "type" | "set_value" | "scroll" | "select" | "toggle") {
         if has("ref") && (has("label") || has("role") || has("window")) {
             return Err(bad("pass ref, or window and label, not both")
-                .suggest("usage: {\"ref\":\"7\",\"text\":\"hello\"} or {\"window\":4211,\"label\":\"Note\",\"text\":\"hello\"}"));
+                .suggest("usage: {\"ref\":\"7\"} or {\"window\":4211,\"label\":\"Save\"}"));
         }
         if !has("ref") && !(has("label") && has("window")) {
             return Err(bad("ref is missing (or pass window and label)")
-                .suggest("usage: {\"ref\":\"7\",\"text\":\"hello\"} or {\"window\":4211,\"label\":\"Note\",\"text\":\"hello\"}"));
+                .suggest("usage: {\"ref\":\"7\"} or {\"window\":4211,\"label\":\"Save\"}"));
+        }
+    }
+    if name == "wait_for" {
+        if !has("text") && !has("query") && !has("role") {
+            return Err(bad("pass text, query or role to wait for")
+                .suggest("usage: {\"window\":4211,\"text\":\"Export\",\"timeout_ms\":5000}"));
+        }
+        if let Some(ms) = out.get("timeout_ms").and_then(Value::as_i64) {
+            if !(50..=30_000).contains(&ms) {
+                return Err(bad(format!("timeout_ms is milliseconds from 50 to 30000, not {ms}")));
+            }
         }
     }
     if name == "snapshot" && !has("app") && !has("window") && !has("root") {

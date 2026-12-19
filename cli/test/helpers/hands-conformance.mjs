@@ -10,22 +10,23 @@ const B = "boolean";
 const STRINGS = "array<string>";
 const OBJECTS = "array<object>";
 
-/** Every helper lists these 17, with exactly these required arguments and at least these properties, of these types. */
+/** Every helper lists these 18, with exactly these required arguments and at least these properties, of these types. */
 export const VERBS = {
 	windows: { readOnly: true, required: [], props: {} },
-	snapshot: { readOnly: true, required: [], props: { app: S, window: I, query: S, since: S, max_elements: I, format: S, interactive: B, compact: B, depth: I, screenshot: B, zoom: S } },
+	snapshot: { readOnly: true, required: [], props: { app: S, window: I, query: S, since: S, max_elements: I, format: S, interactive: B, compact: B, depth: I, screenshot: B, zoom: S, annotate: B } },
 	find: { readOnly: true, required: [], props: { app: S, window: I, role: S, name: S, text: S, value: S, limit: I } },
 	get: { readOnly: true, required: ["ref"], props: { ref: S, property: S, copy: B } },
-	shot: { readOnly: false, required: ["window"], props: { window: I, out: S, zoom: S, cursor: B } },
+	wait_for: { readOnly: true, required: ["window"], props: { window: I, text: S, query: S, role: S, gone: B, timeout_ms: I } },
+	shot: { readOnly: false, required: ["window"], props: { window: I, out: S, zoom: S, cursor: B, annotate: B } },
 	click: { readOnly: false, required: [], props: { ref: S, window: I, text: S, role: S, button: S, item: S, wait: I } },
 	type: { readOnly: false, required: [], props: { ref: S, window: I, label: S, role: S, text: S, paste: B, wait: I } },
 	set_value: { readOnly: false, required: ["value"], props: { ref: S, window: I, label: S, role: S, value: S, wait: I } },
 	press: { readOnly: false, required: ["ref", "key"], props: { ref: S, key: S, wait: I } },
 	click_at: { readOnly: false, required: ["window", "x", "y"], props: { window: I, x: I, y: I, count: I, button: S, item: S, wait: I } },
 	drag: { readOnly: false, required: ["window", "x", "y", "x2", "y2"], props: { window: I, x: I, y: I, x2: I, y2: I, steps: I, wait: I } },
-	scroll: { readOnly: false, required: ["ref", "direction"], props: { ref: S, direction: S, amount: I, wait: I } },
-	select: { readOnly: false, required: ["ref", "option"], props: { ref: S, option: S, wait: I } },
-	toggle: { readOnly: false, required: ["ref"], props: { ref: S, wait: I } },
+	scroll: { readOnly: false, required: ["direction"], props: { ref: S, window: I, label: S, role: S, direction: S, amount: I, wait: I } },
+	select: { readOnly: false, required: ["option"], props: { ref: S, window: I, label: S, role: S, option: S, wait: I } },
+	toggle: { readOnly: false, required: [], props: { ref: S, window: I, label: S, role: S, wait: I } },
 	menu: { readOnly: false, required: ["window", "path"], props: { window: I, path: S, wait: I } },
 	run_steps: { readOnly: false, required: ["steps"], props: { steps: OBJECTS, wait: I } },
 	open: { readOnly: false, required: ["app"], props: { app: S, targets: STRINGS, new_window: B, wait: I } },
@@ -39,7 +40,7 @@ export const CONNECTOR_NAMES = ["local-studio-connector"];
 export const MANAGING = ["arrange", "move", "close", "switch", "focus", "frame"];
 /** Arguments each managing verb accepts, so a refusal is the cap's and not the argument check's. */
 const MANAGING_ARGS = { arrange: { layout: "full" }, move: { window: 1 }, close: { window: 1 }, switch: { workspace: 1 }, focus: { window: 1 }, frame: { window: 1, frame: "0,0,10,10" } };
-export const STEP_TOOLS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu"];
+export const STEP_TOOLS = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu", "wait_for"];
 export const ERROR_CODES = [
 	"outside_agent_workspace",
 	"agent_workspace_off",
@@ -303,6 +304,12 @@ export const CHECKS = [
 				assertError(await s.call("snapshot", { window: 1, format: "xml" }), "bad_arguments");
 				assertError(await s.call("snapshot", { window: 1, since: "yesterday" }), "bad_arguments");
 				assertError(await s.call("toggle", { ref: "1", wait: 121 }), "bad_arguments");
+				assertError(await s.call("toggle", {}), "bad_arguments");
+				assertError(await s.call("toggle", { ref: "1", label: "Auto" }), "bad_arguments");
+				assertError(await s.call("scroll", { direction: "down" }), "bad_arguments");
+				assertError(await s.call("select", { option: "Dark" }), "bad_arguments");
+				assertError(await s.call("wait_for", { window: 1 }), "bad_arguments");
+				assertError(await s.call("wait_for", { window: 1, text: "OK", timeout_ms: 99999 }), "bad_arguments");
 				assertError(await s.call("open", { app: "TextEdit", targets: [1] }), "bad_arguments");
 			} finally {
 				await s.close();
@@ -405,6 +412,22 @@ export const CHECKS = [
 				} finally {
 					await s.close();
 				}
+			}
+		},
+	},
+	{
+		name: "hands/stop and notifications/cancelled are accepted cleanly without stray replies",
+		async run(start) {
+			const s = start(["mcp"]);
+			try {
+				await s.initialize();
+				s.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99999 } }));
+				const stop = await s.result("hands/stop", {});
+				assert.equal(stop.stopped, true);
+				assert.deepEqual(await s.result("ping"), {});
+				assert.deepEqual(s.lines, [], "no stray replies after cancellation");
+			} finally {
+				await s.close();
 			}
 		},
 	},

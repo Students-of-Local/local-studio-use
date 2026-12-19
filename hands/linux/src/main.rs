@@ -3,6 +3,7 @@
 
 mod access;
 mod atspi;
+mod cancel;
 mod confine;
 mod desktop;
 mod engine;

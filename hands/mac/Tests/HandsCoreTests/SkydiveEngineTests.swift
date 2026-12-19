@@ -64,6 +64,40 @@ final class SkydiveEngineTests: XCTestCase {
         XCTAssertTrue(parts.contains { ($0["text"]?.string ?? "").contains("\"marks\"") })
     }
 
+    func testUniversalLabelTargetingForToggleSelectScrollAndWaitFor() {
+        for (name, args) in [
+            ("toggle", ["window": JSONValue.int(7), "label": .string("Dark Mode")]),
+            ("select", ["window": JSONValue.int(7), "label": .string("Format"), "option": .string("PDF")]),
+            ("scroll", ["window": JSONValue.int(7), "label": .string("Layers"), "direction": .string("down")]),
+            ("wait_for", ["window": JSONValue.int(7), "text": .string("Export"), "timeout_ms": .int(2000)]),
+        ] {
+            let parsed = HandsParse.call(name: name, arguments: args)
+            if case .failure(let e) = parsed {
+                XCTFail("\(name) should accept label/wait_for args, got: \(e.message)")
+            }
+        }
+
+        // Wait_for rejects missing condition
+        if case .success = HandsParse.call(name: "wait_for", arguments: ["window": .int(7)]) {
+            XCTFail("wait_for without text/query/role should fail")
+        }
+        // Toggle rejects both ref and label
+        if case .success = HandsParse.call(name: "toggle", arguments: ["ref": .string("1"), "window": .int(7), "label": .string("Dark")]) {
+            XCTFail("toggle with both ref and label should fail")
+        }
+        // run_steps accepts wait_for step
+        let steps = HandsParse.call(name: "run_steps", arguments: [
+            "wait": .int(3),
+            "steps": .array([
+                .object(["tool": .string("click"), "args": .object(["window": .int(7), "text": .string("Export")])]),
+                .object(["tool": .string("wait_for"), "args": .object(["window": .int(7), "text": .string("PDF"), "timeout_ms": .int(2500)])]),
+            ]),
+        ])
+        if case .failure(let e) = steps {
+            XCTFail("run_steps should allow wait_for: \(e.message)")
+        }
+    }
+
     func testSetOfMarksExtractsInteractiveBoundsAndAnnotatesPNG() throws {
         let tree: JSONValue = .object([
             "role": "window",

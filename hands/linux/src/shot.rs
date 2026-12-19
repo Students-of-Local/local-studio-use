@@ -308,9 +308,175 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+pub struct MarkBox {
+    pub id: usize,
+    pub ref_id: String,
+    pub role: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+const DIGIT_GLYPHS: [[u8; 7]; 10] = [
+    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
+    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
+    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
+    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
+    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
+    [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
+    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
+    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
+    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110], // 9
+];
+
+fn blend_px(img: &mut Image, x: i32, y: i32, c: [u8; 4]) {
+    if x < 0 || y < 0 || x >= img.w as i32 || y >= img.h as i32 {
+        return;
+    }
+    let idx = ((y as u32 * img.w + x as u32) * 4) as usize;
+    let a = c[3] as u32;
+    let inv = 255 - a;
+    for (ch, &src) in c.iter().enumerate().take(3) {
+        img.rgba[idx + ch] = ((src as u32 * a + img.rgba[idx + ch] as u32 * inv) / 255) as u8;
+    }
+    img.rgba[idx + 3] = 255;
+}
+
+fn fill_rect(img: &mut Image, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(img.w as i32);
+    let y1 = (y + h).min(img.h as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_px(img, px, py, c);
+        }
+    }
+}
+
+fn stroke_rect(img: &mut Image, x: i32, y: i32, w: i32, h: i32, thick: i32, c: [u8; 4]) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    fill_rect(img, x, y, w, thick, c);
+    fill_rect(img, x, y + h - thick, w, thick, c);
+    fill_rect(img, x, y, thick, h, c);
+    fill_rect(img, x + w - thick, y, thick, h, c);
+}
+
+/// Test the fitted pixel rectangle before reserving a badge number.
+pub fn in_crop(
+    img: &Image,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ox: f64,
+    oy: f64,
+    scale: f64,
+) -> bool {
+    let x = ((x as f64 - ox) * scale).round();
+    let y = ((y as f64 - oy) * scale).round();
+    let w = (w as f64 * scale).round();
+    let h = (h as f64 * scale).round();
+    w > 0.0 && h > 0.0 && x + w > 0.0 && y + h > 0.0 && x < img.w as f64 && y < img.h as f64
+}
+
+/// Overlays crisp Local Studio cobalt (`#346BF1`) Set-of-Marks bounding boxes and numbered pill badges onto `img`.
+pub fn annotate_image(
+    img: &mut Image,
+    marks: &[MarkBox],
+    origin_x: f64,
+    origin_y: f64,
+    px_per_pt: f64,
+) -> usize {
+    if marks.is_empty() || px_per_pt <= 0.0 {
+        return 0;
+    }
+    let cobalt_fill = [0x34, 0x6B, 0xF1, 240];
+    let cobalt_stroke = [0x34, 0x6B, 0xF1, 200];
+    let white = [255, 255, 255, 255];
+    let mut drawn = 0usize;
+    let mut occupied: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for m in marks {
+        let rx = ((m.x as f64 - origin_x) * px_per_pt).round() as i32;
+        let ry = ((m.y as f64 - origin_y) * px_per_pt).round() as i32;
+        let rw = (m.w as f64 * px_per_pt).round() as i32;
+        let rh = (m.h as f64 * px_per_pt).round() as i32;
+        if !in_crop(img, (m.x, m.y, m.w, m.h), origin_x, origin_y, px_per_pt) {
+            continue;
+        }
+        stroke_rect(img, rx, ry, rw, rh, 2, cobalt_stroke);
+
+        let digits: Vec<usize> =
+            m.id.to_string()
+                .bytes()
+                .filter_map(|b| b.is_ascii_digit().then_some((b - b'0') as usize))
+                .collect();
+        let scale = 2i32;
+        let glyph_w = 5 * scale;
+        let glyph_h = 7 * scale;
+        let gap = 2i32;
+        let pad_x = 5i32;
+        let pad_y = 3i32;
+        let bw = digits.len() as i32 * glyph_w
+            + (digits.len().saturating_sub(1) as i32) * gap
+            + pad_x * 2;
+        let bh = glyph_h + pad_y * 2;
+        let bx = rx.clamp(2, (img.w as i32 - bw - 2).max(2));
+        let mut by = ry.clamp(2, (img.h as i32 - bh - 2).max(2));
+        if occupied.iter().any(|&(ox, oy, ow, oh)| {
+            bx < ox + ow && bx + bw > ox && by < oy + oh && by + bh > oy
+        }) {
+            by = (by + bh + 2).clamp(2, (img.h as i32 - bh - 2).max(2));
+        }
+        occupied.push((bx, by, bw, bh));
+
+        fill_rect(img, bx, by, bw, bh, cobalt_fill);
+        stroke_rect(img, bx, by, bw, bh, 1, white);
+        let mut gx = bx + pad_x;
+        for d in digits {
+            for (row_i, &mask) in DIGIT_GLYPHS[d].iter().enumerate() {
+                for col_i in 0..5 {
+                    if (mask & (1 << (4 - col_i))) != 0 {
+                        fill_rect(
+                            img,
+                            gx + col_i * scale,
+                            by + pad_y + row_i as i32 * scale,
+                            scale,
+                            scale,
+                            white,
+                        );
+                    }
+                }
+            }
+            gx += glyph_w + gap;
+        }
+        drawn += 1;
+    }
+    drawn
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offscreen_controls_do_not_use_the_visible_badge_budget() {
+        let img = Image {
+            w: 100,
+            h: 100,
+            rgba: vec![0; 40000],
+        };
+        let visible: Vec<_> = (0..=60)
+            .map(|x| (x * 10, 0, 10, 10))
+            .filter(|r| in_crop(&img, *r, 600.0, 0.0, 1.0))
+            .take(60)
+            .collect();
+        assert_eq!(visible, [(600, 0, 10, 10)]);
+        assert!(in_crop(&img, (595, 0, 10, 10), 600.0, 0.0, 1.0));
+        assert!(!in_crop(&img, (650, 0, 10, 10), 600.0, 0.0, 2.0));
+    }
 
     #[test]
     fn base64_matches_known_vectors() {

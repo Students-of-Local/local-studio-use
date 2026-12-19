@@ -37,6 +37,10 @@
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"annotate": {
+						"description": "With screenshot: overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[].",
+						"type": "boolean"
+					},
 					"app": {
 						"description": "App name or bundle id. With several windows on the agent workspace the newest is read; pass window to choose.",
 						"type": "string"
@@ -413,7 +417,7 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Scroll an element by ref.",
+			"description": "Scroll an element by ref, or by its label in a window (no snapshot needed).",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
@@ -425,17 +429,28 @@
 						"description": "up, down, left or right.",
 						"type": "string"
 					},
+					"label": {
+						"description": "With window: the label of the scrollable element.",
+						"type": "string"
+					},
 					"ref": {
-						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.",
+						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.",
+						"type": "string"
+					},
+					"role": {
+						"description": "With label: narrow to a role when the label appears more than once.",
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait for a busy app, 0 to 120 (default 20). With wait:0, eligible actions run and blocked actions return in_use immediately.",
+						"type": "integer"
+					},
+					"window": {
+						"description": "With label: the window id from `windows`.",
 						"type": "integer"
 					}
 				},
 				"required": [
-					"ref",
 					"direction"
 				],
 				"type": "object"
@@ -447,25 +462,36 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Choose an option in a list, menu or popup by ref.",
+			"description": "Choose an option in a list, menu or popup by ref, or by its label in a window (no snapshot needed).",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"label": {
+						"description": "With window: the label of the list, combo box or popup.",
+						"type": "string"
+					},
 					"option": {
 						"description": "The text of the option to choose.",
 						"type": "string"
 					},
 					"ref": {
-						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.",
+						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.",
+						"type": "string"
+					},
+					"role": {
+						"description": "With label: narrow to a role when the label appears more than once.",
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait for a busy app, 0 to 120 (default 20). With wait:0, eligible actions run and blocked actions return in_use immediately.",
+						"type": "integer"
+					},
+					"window": {
+						"description": "With label: the window id from `windows`.",
 						"type": "integer"
 					}
 				},
 				"required": [
-					"ref",
 					"option"
 				],
 				"type": "object"
@@ -507,19 +533,19 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu (at most 32). Row numbers mean your latest snapshot. Example: {\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}",
+			"description": "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu, wait_for (at most 32). Row numbers use your latest snapshot. To skip waiting for busy apps, use {\"wait\":0,\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
 					"steps": {
-						"description": "The actions in order, each {tool, args} with the tool's own arguments.",
+						"description": "Actions in order, each {tool, args}. A step's wait overrides the batch wait.",
 						"items": {
 							"type": "object"
 						},
 						"type": "array"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait for a busy app, 0 to 120 (default 20). With wait:0, eligible actions run and blocked actions return in_use immediately.",
 						"type": "integer"
 					}
 				},
@@ -535,22 +561,31 @@
 				"openWorldHint": false,
 				"readOnlyHint": false
 			},
-			"description": "Flip a checkbox, switch or disclosure by ref. Prints the state it read back.",
+			"description": "Flip a checkbox, switch or disclosure by ref, or by its label in a window (no snapshot needed). Prints the state it read back.",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"label": {
+						"description": "With window: the label of the checkbox, switch or disclosure.",
+						"type": "string"
+					},
 					"ref": {
-						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5.",
+						"description": "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.",
+						"type": "string"
+					},
+					"role": {
+						"description": "With label: narrow to a role when the label appears more than once.",
 						"type": "string"
 					},
 					"wait": {
-						"description": "Seconds to wait, 0 to 120 (default 20), when the user is using the app; Local Studio waits on its own and goes ahead once the app is free. 0 answers in_use at once.",
+						"description": "Seconds to wait for a busy app, 0 to 120 (default 20). With wait:0, eligible actions run and blocked actions return in_use immediately.",
+						"type": "integer"
+					},
+					"window": {
+						"description": "With label: the window id from `windows`.",
 						"type": "integer"
 					}
 				},
-				"required": [
-					"ref"
-				],
 				"type": "object"
 			},
 			"name": "toggle"
@@ -558,12 +593,57 @@
 		{
 			"annotations": {
 				"openWorldHint": false,
-				"readOnlyHint": false
+				"readOnlyHint": true
 			},
-			"description": "Capture one window as a PNG, even while it is parked out of view. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Needs Screen Recording for Local Studio. Example: {\"window\":4211,\"zoom\":\"0,0,400,300\"}",
+			"description": "Wait in the background until an element matching text, query or role appears (or disappears with gone: true) in a window, without polling round trips. Interruptible via notifications/cancelled or hands/stop. Example: {\"window\":4211,\"text\":\"Export\",\"timeout_ms\":5000}",
 			"inputSchema": {
 				"additionalProperties": false,
 				"properties": {
+					"gone": {
+						"description": "Wait until no matching element remains (default false).",
+						"type": "boolean"
+					},
+					"query": {
+						"description": "Snapshot query (any case, several with |) to wait for.",
+						"type": "string"
+					},
+					"role": {
+						"description": "Optional role filter (button, textfield, sheet, ...).",
+						"type": "string"
+					},
+					"text": {
+						"description": "Element label or value to wait for.",
+						"type": "string"
+					},
+					"timeout_ms": {
+						"description": "Milliseconds to wait, 50 to 30000 (default 5000).",
+						"type": "integer"
+					},
+					"window": {
+						"description": "Window id from `windows`.",
+						"type": "integer"
+					}
+				},
+				"required": [
+					"window"
+				],
+				"type": "object"
+			},
+			"name": "wait_for"
+		},
+		{
+			"annotations": {
+				"openWorldHint": false,
+				"readOnlyHint": false
+			},
+			"description": "Capture one window as a PNG, even while it is parked out of view. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Needs Screen Recording for Local Studio. Example: {\"window\":4211,\"annotate\":true}",
+			"inputSchema": {
+				"additionalProperties": false,
+				"properties": {
+					"annotate": {
+						"description": "Overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[].",
+						"type": "boolean"
+					},
 					"cursor": {
 						"description": "Draw the agent cursor where it last acted in this window, if it did in the last 30 seconds and was on screen. Off by default, so the picture is the app itself.",
 						"type": "boolean"
