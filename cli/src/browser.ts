@@ -126,7 +126,7 @@ class CdpConnection {
 		});
 	}
 
-	send<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
+	send<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000, sessionId?: string): Promise<T> {
 		if (this.closed) return Promise.reject(new Error("CDP connection closed"));
 		const id = this.nextId++;
 		return new Promise<T>((resolve, reject) => {
@@ -136,8 +136,20 @@ class CdpConnection {
 			}, timeoutMs);
 			timer.unref?.();
 			this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-			this.ws.send(JSON.stringify({ id, method, params }));
+			const payload: Record<string, unknown> = { id, method, params };
+			if (sessionId) payload.sessionId = sessionId;
+			this.ws.send(JSON.stringify(payload));
 		});
+	}
+
+	session(sessionId: string): CdpClient {
+		return {
+			send: <T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000) =>
+				this.send<T>(method, params, timeoutMs, sessionId),
+			close: () => {
+				void this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+			},
+		};
 	}
 
 	close(): void {
@@ -146,6 +158,11 @@ class CdpConnection {
 			this.ws.close();
 		}
 	}
+}
+
+interface CdpClient {
+	send<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
+	close(): void;
 }
 
 export interface SnapshotResult {
@@ -173,7 +190,7 @@ export class ZeroExtPage {
 
 	constructor(
 		public readonly targetId: string,
-		private readonly cdp: CdpConnection,
+		private readonly cdp: CdpClient,
 		private readonly owned: boolean,
 		private readonly closeFn: () => Promise<void>,
 	) {}
@@ -487,9 +504,20 @@ async function probeCdpEndpoint(baseUrl: string): Promise<string | undefined> {
 
 export class ZeroExtBrowser {
 	private endpoint?: string;
+	private browserCdp?: CdpConnection;
 	private spawned?: ChildProcess;
 	private profileDir?: string;
 	private openedPages: ZeroExtPage[] = [];
+
+	private async ensureBrowserCdp(): Promise<CdpConnection> {
+		if (this.browserCdp) return this.browserCdp;
+		const ep = await this.ensureReady();
+		const res = await fetch(`${ep}/json/version`);
+		const ver = (await res.json()) as { webSocketDebuggerUrl?: string };
+		if (!ver.webSocketDebuggerUrl) throw new Error("CDP /json/version missing webSocketDebuggerUrl");
+		this.browserCdp = await CdpConnection.connect(ver.webSocketDebuggerUrl);
+		return this.browserCdp;
+	}
 
 	/** Connects to an existing local CDP browser or quietly launches a headless background Chromium. */
 	async ensureReady(): Promise<string> {
@@ -520,6 +548,7 @@ export class ZeroExtBrowser {
 			[
 				"--headless=new",
 				"--remote-debugging-port=0",
+				"--remote-allow-origins=*",
 				`--user-data-dir=${profile}`,
 				"--no-first-run",
 				"--no-default-browser-check",
@@ -560,16 +589,12 @@ export class ZeroExtBrowser {
 	}
 
 	async openTab(url = "about:blank"): Promise<ZeroExtPage> {
-		const ep = await this.ensureReady();
 		const targetUrl = url === "about:blank" ? "about:blank" : /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : `https://${url}`;
-		// Chrome 111+ prefers PUT on /json/new.
-		let res = await fetch(`${ep}/json/new?${encodeURIComponent(targetUrl)}`, { method: "PUT" }).catch(() => undefined);
-		if (!res || !res.ok) res = await fetch(`${ep}/json/new?${encodeURIComponent(targetUrl)}`);
-		const target = (await res.json()) as CdpTarget;
-		if (!target.webSocketDebuggerUrl) throw new Error("CDP target did not provide a WebSocket URL");
-		const cdp = await CdpConnection.connect(target.webSocketDebuggerUrl);
-		const page = new ZeroExtPage(target.id, cdp, true, async () => {
-			await fetch(`${ep}/json/close/${target.id}`).catch(() => {});
+		const bcdp = await this.ensureBrowserCdp();
+		const { targetId } = await bcdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+		const { sessionId } = await bcdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+		const page = new ZeroExtPage(targetId, bcdp.session(sessionId), true, async () => {
+			await bcdp.send("Target.closeTarget", { targetId }).catch(() => {});
 			this.openedPages = this.openedPages.filter((p) => p !== page);
 		});
 		await page.init();
@@ -585,16 +610,16 @@ export class ZeroExtBrowser {
 		} else if (this.openedPages.length) {
 			return this.openedPages[this.openedPages.length - 1];
 		}
-		const ep = await this.ensureReady();
+		const bcdp = await this.ensureBrowserCdp();
 		const tabs = await this.listTabs();
 		const target = targetId ? tabs.find((t) => t.id === targetId) : tabs[0];
-		if (!target?.webSocketDebuggerUrl) {
+		if (!target) {
 			if (!targetId) return this.openTab("about:blank");
 			throw new Error(`No browser tab found with id '${targetId}'`);
 		}
-		const cdp = await CdpConnection.connect(target.webSocketDebuggerUrl);
-		const page = new ZeroExtPage(target.id, cdp, false, async () => {
-			await fetch(`${ep}/json/close/${target.id}`).catch(() => {});
+		const { sessionId } = await bcdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId: target.id, flatten: true });
+		const page = new ZeroExtPage(target.id, bcdp.session(sessionId), false, async () => {
+			await bcdp.send("Target.closeTarget", { targetId: target.id }).catch(() => {});
 			this.openedPages = this.openedPages.filter((p) => p !== page);
 		});
 		await page.init();
@@ -660,6 +685,10 @@ export class ZeroExtBrowser {
 
 	async shutdown(): Promise<void> {
 		await this.closeTabs();
+		if (this.browserCdp) {
+			this.browserCdp.close();
+			this.browserCdp = undefined;
+		}
 		if (this.spawned) {
 			this.spawned.kill();
 			this.spawned = undefined;
