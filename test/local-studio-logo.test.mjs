@@ -38,7 +38,7 @@ test("the script bar embeds the full color mark", () => {
 	assert.ok(!script.includes(JSON.stringify(LOCAL_STUDIO_MARK_MONO)));
 });
 
-test("the default colors are Local Studio's cream, ink and amber, and none of an earlier theme's", () => {
+test("the default colors are Local Studio's neutral and cobalt palette, with none of the superseded amber ember tokens", () => {
 	const css = read("src/app.css");
 	for (const name of ["background", "card", "border", "primary"]) {
 		for (const dark of [false, true]) {
@@ -48,8 +48,7 @@ test("the default colors are Local Studio's cream, ink and amber, and none of an
 		}
 	}
 	for (const file of ["src/app.css", "src/appearance/palettes.ts", "src/components/local-studio-svg.ts", "src/tools/repl/overlay-content.ts", "src/attention/badge.ts"]) {
-		const body = file === "src/components/local-studio-svg.ts" ? read(file).replace(LOCAL_STUDIO_MARK, "") : read(file);
-		assert.doesNotMatch(body, /#(?:1b4ed8|5b84ff|346bf1|7c9cff|2a3fe0|e3a93b|0f1b24|59693f|b8642e)\b/i, file);
+		assert.doesNotMatch(read(file), /#(?:dc6f42|b8512a|e58a4e|7a2448|fbf6ee|120c0f|1f151a|e3a93b|0f1b24|59693f|b8642e)\b/i, file);
 	}
 });
 

@@ -12,7 +12,15 @@ import { APPEARANCE_KEY, appearanceVariables, parseChoice } from "../appearance/
 import { isRestrictedUrl, setCaptureCover, setPointerCue } from "./cdp.js";
 import { BrowserSession, isAgentSession, sessionOwningTab } from "./session.js";
 import { callTab, movedTo, TAB_METHODS } from "./tab-use.js";
-import { MOTE, VEIL_CSS, type VeilCommand, type VeilPageResult, type VeilTheme, veilPage } from "./veil-page.js";
+import {
+	MOTE,
+	PILL_MARK,
+	VEIL_CSS,
+	type VeilCommand,
+	type VeilPageResult,
+	type VeilTheme,
+	veilPage,
+} from "./veil-page.js";
 import {
 	isPointerEnabled,
 	isVeilEnabled,
@@ -173,6 +181,7 @@ async function apply(effect: VeilEffect, late: { fired: boolean } = { fired: fal
 				// this inject must not undo that (PR 219's review, first-F1).
 				pointer: pointer ?? pointerShown,
 				mote: MOTE,
+				mark: PILL_MARK,
 				...(waiting !== undefined ? { waiting } : {}),
 			});
 			if (!result?.tag) await rememberVeilTag(tabId, undefined);

@@ -11,7 +11,7 @@
 @source "../src/**/*.ts";
 
 /* Import Tailwind */
-/* biome-ignore lint/correctness/noInvalidPositionAtImportRule: fuck you */
+/* biome-ignore lint/correctness/noInvalidPositionAtImportRule: Tailwind requires @import after @source directives */
 @import "tailwindcss";
 
 /*
@@ -23,25 +23,25 @@
 	--radius-xl: var(--tk-radius-lg);
 }
 
-/* Local Studio's cream and ink (docs/brand/README.md), before the Appearance tokens load or when they can't. */
+/* Local Studio's default light palette (docs/brand/README.md), before the Appearance tokens load or when they can't. */
 :root {
 	--tk-radius-sm: calc(var(--radius) - 4px);
 	--tk-radius-lg: calc(var(--radius) + 4px);
-	--background: #fbf6ee;
-	--foreground: #1f1418;
-	--card: #fffdf9;
-	--popover: #fffdf9;
-	--primary: #b8512a;
+	--background: #fafafa;
+	--foreground: #1f2328;
+	--card: #ffffff;
+	--popover: #ffffff;
+	--primary: #1b4ed8;
 	--primary-foreground: #ffffff;
-	--secondary: #f3eadd;
-	--muted: #f3eadd;
-	--muted-foreground: #76655f;
-	--accent: #eee2d1;
-	--border: #eadfd0;
-	--tk-accent: #b8512a;
-	--tk-accent-deep: #b8512a;
+	--secondary: #f2f2f2;
+	--muted: #f2f2f2;
+	--muted-foreground: #59636e;
+	--accent: #e8ecf0;
+	--border: #d8dee4;
+	--tk-accent: #1b4ed8;
+	--tk-accent-deep: #1b4ed8;
 	/* Accent text on light backgrounds: 4.5:1 or better on the page, the card and the quiet fill. */
-	--tk-accent-text: #a94b28;
+	--tk-accent-text: #1b4ed8;
 	/* Text and glyphs drawn on --tk-accent. Appearance (src/appearance/tokens.ts) pairs it with the accent per preset. */
 	--tk-on-accent: #ffffff;
 	/* Fixed colors: the recording pill, switch thumbs and their shadow, the success mark. */
@@ -50,7 +50,7 @@
 	--tk-rec-hover: #a82222;
 	--tk-thumb: #fff;
 	--tk-thumb-shadow: rgb(0 0 0 / 0.3);
-	--tk-success: #1e8a55;
+	--tk-success: #1a7f37;
 	--ring: var(--tk-accent-deep);
 	/* The selected Settings chip. Appearance (src/appearance/tokens.ts) sets the same names per preset. */
 	--tk-selected: var(--foreground);
@@ -64,26 +64,26 @@
 }
 
 .dark {
-	--background: #120c0f;
-	--foreground: #f3ebdd;
-	--card: #1f151a;
-	--popover: #1f151a;
-	--primary: #dc6f42;
-	--primary-foreground: #120c0f;
-	--secondary: #261a20;
-	--muted: #261a20;
-	--muted-foreground: #9e8d89;
-	--accent: #2e2127;
-	--border: #2a1d23;
-	--input: #2e2127;
-	--tk-accent: #dc6f42;
-	--tk-accent-deep: #dc6f42;
-	--tk-on-accent: #120c0f;
-	--tk-success: #70d194;
+	--background: #0a0a0a;
+	--foreground: #ececec;
+	--card: #111111;
+	--popover: #111111;
+	--primary: #346bf1;
+	--primary-foreground: #ffffff;
+	--secondary: #161616;
+	--muted: #161616;
+	--muted-foreground: #8b949e;
+	--accent: #1c1c1e;
+	--border: #22262c;
+	--input: #606060;
+	--tk-accent: #346bf1;
+	--tk-accent-deep: #346bf1;
+	--tk-on-accent: #ffffff;
+	--tk-success: #3fb950;
 	--ring: var(--tk-accent);
 	--accent-foreground: var(--foreground);
 	/* 4.5:1 or better on the card under the ask chip's tint. */
-	--tk-accent-text: #dd754a;
+	--tk-accent-text: #5985f0;
 	color-scheme: dark;
 	accent-color: var(--tk-accent);
 }

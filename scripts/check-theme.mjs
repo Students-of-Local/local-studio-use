@@ -27,8 +27,8 @@ export const ALLOWLIST = {
 		why: "The preset palettes: this file is the token source for the panel and the pages.",
 	},
 	"src/components/local-studio-svg.ts": {
-		max: 21,
-		why: "The brand mark (media/brand/BRAND.md): a fixed image, not a theme surface.",
+		max: 1,
+		why: "The brand mark (media/brand/BRAND.md): a single flat cobalt path, not a theme surface.",
 	},
 	"src/dialogs/AppearanceTab.ts": {
 		max: 3,
