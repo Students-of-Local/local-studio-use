@@ -35,10 +35,12 @@ export function findChromiumBinaries(): BrowserCandidate[] {
 						{ name: "Brave", path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
 					]
 				: [
-						{ name: "Chromium", path: "/usr/bin/chromium" },
-						{ name: "Chromium (bin)", path: "/usr/bin/chromium-browser" },
+						// Prefer the native package over a Chromium Snap launcher that may
+						// remap the session's temporary directory or require a login session.
 						{ name: "Chrome", path: "/usr/bin/google-chrome" },
 						{ name: "Chrome Stable", path: "/usr/bin/google-chrome-stable" },
+						{ name: "Chromium", path: "/usr/bin/chromium" },
+						{ name: "Chromium (bin)", path: "/usr/bin/chromium-browser" },
 						{ name: "Helium", path: "/usr/bin/helium-browser" },
 						{ name: "Brave", path: "/usr/bin/brave" },
 						{ name: "Brave Browser", path: "/usr/bin/brave-browser" },
@@ -523,6 +525,7 @@ function navigationUrl(input: string): string {
 
 export class ZeroExtBrowser {
 	private starting?: Promise<CdpConnection>;
+	private connected?: CdpConnection;
 	private spawned?: ChildProcess;
 	private profileDir?: string;
 	private openedPages = new Map<string, ZeroExtPage>();
@@ -556,7 +559,8 @@ export class ZeroExtBrowser {
 			child.once("exit", code => {clearTimeout(timer); reject(new Error("Headless browser exited: " + code));});
 		});
 		if (this.closed) throw new Error("Browser session closed");
-		return CdpConnection.connect(address);
+		this.connected = await CdpConnection.connect(address);
+		return this.connected;
 	}
 
 	async listTabs(): Promise<CdpTarget[]> {
@@ -652,13 +656,25 @@ export class ZeroExtBrowser {
 		const child = this.spawned;
 		if (child?.pid && child.exitCode === null && child.signalCode === null) {
 			await new Promise<void>(resolve => {
+				// Let Chromium flush the profile and stop its writers before removing it.
 				const force = setTimeout(() => child.kill("SIGKILL"), 2000);
 				child.once("exit", () => { clearTimeout(force); resolve(); });
-				child.kill();
+				if (this.connected) {
+					void this.connected.send("Browser.close", {}, 1000).catch(() => {
+						if (child.exitCode === null && child.signalCode === null) child.kill();
+					});
+				} else child.kill();
 			});
 		}
 		(await this.starting?.catch(() => undefined))?.close();
 		this.openedPages.clear();
-		if (this.profileDir) rmSync(this.profileDir, { recursive: true, force: true, maxRetries: 5 });
+		if (this.profileDir) {
+			// A late utility process can recreate a subdirectory just after exit.
+			for (const ms of [0, 100, 250, 500]) {
+				if (ms) await new Promise(resolve => setTimeout(resolve, ms));
+				if (!existsSync(this.profileDir)) return;
+				rmSync(this.profileDir, { recursive: true, force: true, maxRetries: 5 });
+			}
+		}
 	}
 }

@@ -17,7 +17,11 @@ const fakeHands = join(here, "..", "..", "cli", "test", "helpers", "fake-hands.m
 function runCli(args, env = {}) {
 	return execFileAsync(process.execPath, [cliBin, ...args], {
 		env: { ...process.env, ...env },
-		timeout: 30_000,
+		timeout: 45_000,
+	}).catch(error => {
+		// --json sends diagnostics to stdout, which execFile omits from its message.
+		if (error.stdout) error.message += "\n" + error.stdout.slice(0, 1500);
+		throw error;
 	});
 }
 
