@@ -121,15 +121,19 @@ pub fn is_actively_typing_or_clicking(
 
 /// Normalizes a Windows executable path or command name to its lowercase stem without `.exe`/`.lnk`.
 pub fn normalize_app_stem(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let base = trimmed
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(trimmed)
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_lowercase();
     for ext in [".exe", ".com", ".bat", ".cmd", ".lnk", ".msc"] {
         if let Some(stem) = base.strip_suffix(ext) {
-            return stem.to_string();
+            return stem.trim_end_matches('.').to_string();
         }
     }
     base
@@ -265,7 +269,10 @@ mod tests {
         }
         for shell in [
             "cmd.exe",
+            "cmd.exe.",
+            "C:\\Windows\\System32\\cmd.exe.",
             "powershell",
+            "powershell.exe.",
             "pwsh.exe",
             "python3.12.exe",
             "node.exe",

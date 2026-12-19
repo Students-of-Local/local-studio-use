@@ -536,8 +536,10 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
         }
     }
     if let Some(o) = s("out") {
-        if o.is_empty() || o.contains('/') || o.contains('\\') || o.starts_with('.') {
-            return Err(bad(format!("out is a file name with no folder, not {o}")));
+        if !is_safe_out_filename(&o) {
+            return Err(bad(format!(
+                "out is a plain file name with no folder or drive prefix, not {o}"
+            )));
         }
     }
     if let Some(z) = s("zoom") {
@@ -609,6 +611,62 @@ pub fn asked_for_lend(input: &Map<String, Value>) -> HandsError {
     ))
 }
 
+pub fn supports_wait(name: &str) -> bool {
+    let verb = normalize(name);
+    all()
+        .iter()
+        .find(|t| t.name == verb)
+        .is_some_and(|t| t.params.iter().any(|p| p.name == "wait"))
+}
+
+fn is_safe_out_filename(o: &str) -> bool {
+    if o.is_empty()
+        || o.starts_with('.')
+        || o.contains('/')
+        || o.contains('\\')
+        || o.contains(':')
+        || o.chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let mut comps = std::path::Path::new(o).components();
+    if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
+        return false;
+    }
+    let stem = o
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +718,12 @@ mod tests {
         assert!(check("snapshot", &m(json!({"root": "1", "since": "latest"}))).is_err());
         assert!(check("toggle", &m(json!({"ref": "1", "wait": 121}))).is_err());
         assert!(check("shot", &m(json!({"window": 1, "out": "..\\a.png"}))).is_err());
+        assert!(check("shot", &m(json!({"window": 1, "out": "C:escape.png"}))).is_err());
+        assert!(check("shot", &m(json!({"window": 1, "out": "a.png:ads"}))).is_err());
+        assert!(check("shot", &m(json!({"window": 1, "out": "CON.png"}))).is_err());
+        assert!(check("shot", &m(json!({"window": 1, "out": "shot-1.png"}))).is_ok());
+        assert!(!supports_wait("wait_for"));
+        assert!(supports_wait("click"));
         assert!(check(
             "run_steps",
             &m(json!({"steps": [{"tool": "open", "args": {"app": "notepad"}}]}))

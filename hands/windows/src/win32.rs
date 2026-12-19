@@ -92,7 +92,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, SW_SHOWMINNOACTIVE,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WS_EX_TOOLWINDOW,
@@ -1273,20 +1273,57 @@ impl Backend for Win32Backend {
 
     fn element_at_point(&self, hwnd: i64, x: i32, y: i32) -> HResult<Option<ElemInfo>> {
         let state = self.uia()?;
-        let origin = window_rect(to_hwnd(hwnd))
+        let target_hwnd = to_hwnd(hwnd);
+        let origin = window_rect(target_hwnd)
             .map(|r| (r.0, r.1))
             .unwrap_or((0, 0));
         let pt = POINT {
             x: origin.0 + x,
             y: origin.1 + y,
         };
+        let mut target_pid: u32 = 0;
         unsafe {
+            GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
             let Ok(el) = state
                 .uia
                 .ElementFromPointBuildCache(pt, &state.element_cache)
             else {
                 return Ok(None);
             };
+            // Reject elements from an occluding foreground window (different PID or top-level HWND).
+            if target_pid != 0 {
+                if let Ok(el_pid) = el.CurrentProcessId() {
+                    if el_pid as u32 != target_pid {
+                        return Ok(None);
+                    }
+                }
+            }
+            let mut belongs = el
+                .CurrentNativeWindowHandle()
+                .map(|h| h == target_hwnd)
+                .unwrap_or(false);
+            if !belongs {
+                if let Ok(walker) = state.uia.RawViewWalker() {
+                    let mut cur = el.clone();
+                    for _ in 0..32 {
+                        let Ok(parent) = walker.GetParentElement(&cur) else {
+                            break;
+                        };
+                        if parent
+                            .CurrentNativeWindowHandle()
+                            .map(|h| h == target_hwnd)
+                            .unwrap_or(false)
+                        {
+                            belongs = true;
+                            break;
+                        }
+                        cur = parent;
+                    }
+                }
+            }
+            if !belongs {
+                return Ok(None);
+            }
             Ok(Some(extract_cached_info(&el, hwnd, origin, vec![])))
         }
     }
@@ -1481,8 +1518,17 @@ impl Backend for Win32Backend {
                     return Ok((before, after));
                 }
             }
-            // Fallback: background WM_CHAR targeting the element's HWND without SetForegroundWindow.
-            let h = to_hwnd(elem.hwnd);
+            // Fallback: background WM_CHAR targeting the control's own HWND when available.
+            let before = self
+                .probe_element(elem)
+                .ok()
+                .and_then(|i| i.value)
+                .unwrap_or_default();
+            let h = el
+                .CurrentNativeWindowHandle()
+                .ok()
+                .filter(|nh| !nh.0.is_null())
+                .unwrap_or_else(|| to_hwnd(elem.hwnd));
             for unit in text.encode_utf16() {
                 PostMessageW(h, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(|e| {
                     HandsError::new(
@@ -1492,14 +1538,20 @@ impl Backend for Win32Backend {
                     .retry(Retry::Never)
                 })?;
             }
+            std::thread::sleep(Duration::from_millis(30));
+            let after = self
+                .probe_element(elem)
+                .ok()
+                .and_then(|i| i.value)
+                .ok_or_else(|| {
+                    HandsError::new(
+                        Code::ActionFailed,
+                        "posted WM_CHAR in background, but the control did not expose a readable value for readback",
+                    )
+                    .retry(Retry::Never)
+                })?;
+            return Ok((before, after));
         }
-        std::thread::sleep(Duration::from_millis(30));
-        let after = self
-            .probe_element(elem)
-            .ok()
-            .and_then(|i| i.value)
-            .unwrap_or_else(|| text.to_string());
-        Ok((String::new(), after))
     }
 
     fn press_keys(&self, elem: &ElemId, keys: &[KeySpec]) -> HResult<PressOutcome> {
@@ -1513,16 +1565,25 @@ impl Backend for Win32Backend {
         };
         let mut actions = Vec::new();
         let mut method = "uia_pattern";
-        let h = to_hwnd(elem.hwnd);
+        let h = unsafe {
+            el.CurrentNativeWindowHandle()
+                .ok()
+                .filter(|nh| !nh.0.is_null())
+                .unwrap_or_else(|| to_hwnd(elem.hwnd))
+        };
 
         for k in keys {
             let no_mods = !k.ctrl && !k.alt && !k.win;
-            if no_mods
-                && matches!(k.key.as_str(), "return" | "enter" | "kp_enter")
-                && self.invoke_element(elem, 1).is_ok()
-            {
-                actions.push("invoke".into());
-                continue;
+            if no_mods && matches!(k.key.as_str(), "return" | "enter" | "kp_enter") {
+                if let Ok(pat) = unsafe {
+                    el.GetCurrentPattern(UIA_InvokePatternId)
+                        .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+                } {
+                    if unsafe { pat.Invoke() }.is_ok() {
+                        actions.push("invoke".into());
+                        continue;
+                    }
+                }
             }
             if no_mods && k.key == "space" {
                 if let Ok(pat) = unsafe {
@@ -1550,6 +1611,17 @@ impl Backend for Win32Backend {
                         }
                     }
                 }
+            }
+            // Background PostMessageW cannot synthesize global modifier chords reliably.
+            if !no_mods || (k.shift && k.key.chars().count() != 1) {
+                return Err(HandsError::new(
+                    Code::NotSupported,
+                    format!(
+                        "modifier chord {} is not supported in background PostMessageW",
+                        k.raw
+                    ),
+                )
+                .retry(Retry::Never));
             }
             // Background PostMessageW WM_KEYDOWN/WM_CHAR/WM_KEYUP without SetForegroundWindow.
             method = "post_message_key";
@@ -2050,12 +2122,9 @@ impl Backend for Win32Backend {
         }
 
         let prev_fg = unsafe { GetForegroundWindow() };
-        let had: HashSet<i64> = self
-            .list_windows()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|w| w.hwnd)
-            .collect();
+        let existing = self.list_windows().unwrap_or_default();
+        let had: HashSet<i64> = existing.iter().map(|w| w.hwnd).collect();
+        let had_pids: HashSet<u32> = existing.iter().map(|w| w.pid).collect();
 
         let mut cmdline = quote_win_arg(&exe_str);
         for t in targets {
@@ -2066,7 +2135,7 @@ impl Backend for Win32Backend {
         let si = STARTUPINFOW {
             cb: core::mem::size_of::<STARTUPINFOW>() as u32,
             dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: SW_SHOWMINNOACTIVE.0 as u16,
+            wShowWindow: SW_SHOWNOACTIVATE.0 as u16,
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
@@ -2111,8 +2180,7 @@ impl Backend for Win32Backend {
                 if let Some(w) = wins.into_iter().find(|w| {
                     !had.contains(&w.hwnd)
                         && (w.pid == pid
-                            || self.parent_pid(w.pid) == Some(pid)
-                            || guard::normalize_app_stem(&w.app) == guard::normalize_app_stem(app))
+                            || (!had_pids.contains(&w.pid) && self.parent_pid(w.pid) == Some(pid)))
                 }) {
                     found = Some(w);
                     break;
