@@ -27,6 +27,11 @@ enum PermissionGrantCLI {
         let externalTarget = explicitTarget != nil && program.path != responsible.path
         let target = PermissionHelper.dragTarget(for: URL(fileURLWithPath: program.path), displayName: program.name)
             ?? PermissionHelper.DragTarget(url: URL(fileURLWithPath: program.path), displayName: program.name, isAppBundle: !program.plain)
+        if options.targetPath != nil, !FileManager.default.fileExists(atPath: target.url.path) {
+            let text = "local-studio-computer: target not found: \(target.url.path)\n"
+            FileHandle.standardError.write(Data(text.utf8))
+            return 2
+        }
         let kinds = options.scope.kinds
 
         if options.noUI {
@@ -70,8 +75,8 @@ enum PermissionGrantCLI {
             displayName: "local-studio-computer",
             isAppBundle: false
         )
-        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility) {}
-        panel.configure(kind: .accessibility, step: 1, total: 2, done: false, nextKind: .screenRecording)
+        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility, onClose: {}, onNext: {})
+        panel.configure(kind: .accessibility, step: 1, total: 2, done: false, nextKind: .screenRecording, manualAdvance: false)
         guard let view = panel.contentView else { return 1 }
         view.layoutSubtreeIfNeeded()
         let bounds = view.bounds
@@ -473,6 +478,7 @@ private final class PermissionFloaterPanel: NSPanel {
     private let instructionLabel = NSTextField(wrappingLabelWithString: "")
     private let revealButton = GhostButton()
     private let copyButton = GhostButton()
+    private let nextButton = GhostButton()
     private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Waiting")
 
@@ -482,14 +488,23 @@ private final class PermissionFloaterPanel: NSPanel {
 
     private let target: PermissionHelper.DragTarget
     private let onClose: () -> Void
+    private let onNext: () -> Void
     private var copyResetTimer: Timer?
+    private var manualAdvance = false
+    private var hasNextStep = false
 
-    init(target: PermissionHelper.DragTarget, initialKind: PermissionHelper.PermissionKind, onClose: @escaping () -> Void) {
+    init(
+        target: PermissionHelper.DragTarget,
+        initialKind: PermissionHelper.PermissionKind,
+        onClose: @escaping () -> Void,
+        onNext: @escaping () -> Void
+    ) {
         self.target = target
         self.onClose = onClose
+        self.onNext = onNext
         self.tileView = DraggableTargetTileView(target: target, kind: initialKind)
 
-        let rect = NSRect(origin: .zero, size: PermissionHelper.size)
+        let rect = NSRect(origin: .zero, size: PermissionHelper.floaterSize)
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
 
         isOpaque = false
@@ -503,7 +518,7 @@ private final class PermissionFloaterPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         buildUI()
-        configure(kind: initialKind, step: 1, total: 1, done: false, nextKind: nil)
+        configure(kind: initialKind, step: 1, total: 1, done: false, nextKind: nil, manualAdvance: false)
     }
 
     override var canBecomeKey: Bool { false }
@@ -541,6 +556,8 @@ private final class PermissionFloaterPanel: NSPanel {
         panePill.wantsLayer = true
         panePill.layer?.cornerRadius = 5
         panePill.alignment = .center
+        panePill.lineBreakMode = .byTruncatingTail
+        panePill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         panePill.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.target = self
@@ -564,6 +581,12 @@ private final class PermissionFloaterPanel: NSPanel {
         copyButton.action = #selector(copyPathPressed)
         copyButton.translatesAutoresizingMaskIntoConstraints = false
 
+        nextButton.title = "Next"
+        nextButton.target = self
+        nextButton.action = #selector(nextPressed)
+        nextButton.isHidden = true
+        nextButton.translatesAutoresizingMaskIntoConstraints = false
+
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 3
         statusDot.layer?.backgroundColor = FloaterPalette.cobalt.cgColor
@@ -573,7 +596,7 @@ private final class PermissionFloaterPanel: NSPanel {
         statusLabel.textColor = FloaterPalette.muted
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, revealButton, copyButton, statusDot, statusLabel] {
+        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, revealButton, copyButton, nextButton, statusDot, statusLabel] {
             activeContainer.addSubview(sub)
         }
 
@@ -617,6 +640,7 @@ private final class PermissionFloaterPanel: NSPanel {
             brandLabel.centerYAnchor.constraint(equalTo: markView.centerYAnchor),
 
             panePill.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 6),
+            panePill.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -6),
             panePill.centerYAnchor.constraint(equalTo: markView.centerYAnchor),
             panePill.heightAnchor.constraint(equalToConstant: 18),
 
@@ -643,6 +667,11 @@ private final class PermissionFloaterPanel: NSPanel {
             copyButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
             copyButton.widthAnchor.constraint(equalToConstant: 72),
             copyButton.heightAnchor.constraint(equalToConstant: 22),
+
+            nextButton.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
+            nextButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
+            nextButton.widthAnchor.constraint(equalToConstant: 56),
+            nextButton.heightAnchor.constraint(equalToConstant: 22),
 
             statusLabel.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
             statusLabel.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
@@ -678,7 +707,16 @@ private final class PermissionFloaterPanel: NSPanel {
         }
     }
 
-    func configure(kind: PermissionHelper.PermissionKind, step: Int, total: Int, done: Bool, nextKind: PermissionHelper.PermissionKind?) {
+    func configure(
+        kind: PermissionHelper.PermissionKind,
+        step: Int,
+        total: Int,
+        done: Bool,
+        nextKind: PermissionHelper.PermissionKind?,
+        manualAdvance: Bool
+    ) {
+        self.manualAdvance = manualAdvance
+        self.hasNextStep = nextKind != nil
         refreshColors()
         let badge = total > 1 ? "  \(kind.title) \(step)/\(total)  " : "  \(kind.title)  "
         panePill.stringValue = badge
@@ -686,6 +724,7 @@ private final class PermissionFloaterPanel: NSPanel {
         instructionLabel.stringValue = kind.instruction(for: target.displayName)
         doneTitleLabel.stringValue = kind.doneLine(for: target.displayName)
         doneSubLabel.stringValue = nextKind.map { "Opening \($0.title) next..." } ?? "Ready for Local Studio"
+        updateFooterVisibility(width: frame.width)
 
         if done && doneContainer.isHidden {
             doneContainer.alphaValue = 0
@@ -710,6 +749,20 @@ private final class PermissionFloaterPanel: NSPanel {
         }
     }
 
+    func updateFooterVisibility(width: CGFloat) {
+        let compact = width < 240
+        if manualAdvance {
+            statusDot.isHidden = true
+            statusLabel.isHidden = true
+            nextButton.title = hasNextStep ? "Next" : "Done"
+            nextButton.isHidden = compact
+        } else {
+            nextButton.isHidden = true
+            statusDot.isHidden = compact
+            statusLabel.isHidden = compact
+        }
+    }
+
     @objc private func revealPressed() {
         NSWorkspace.shared.activateFileViewerSelecting([target.url])
     }
@@ -722,6 +775,10 @@ private final class PermissionFloaterPanel: NSPanel {
         copyResetTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
             self?.copyButton.title = "Copy path"
         }
+    }
+
+    @objc private func nextPressed() {
+        onNext()
     }
 
     @objc private func closePressed() {
@@ -776,8 +833,18 @@ private final class PermissionFloaterController {
         guard now - lastScreenProbeTime >= 0.75 else { return }
         lastScreenProbeTime = now
         screenProbeInFlight = true
-        // Spawn a fresh child probe so macOS SkyLight does not serve a stale per-process negative cache.
-        let exe = URL(fileURLWithPath: CommandLine.arguments[0])
+        // Spawn a fresh child probe using our verified absolute executable path so macOS SkyLight does not serve a
+        // stale per-process negative cache and `$PATH` invocations never resolve relative to the working directory.
+        let ownPath = AccessibilityGrant.ownPath
+        guard ownPath.hasPrefix("/") else {
+            screenProbeInFlight = false
+            return
+        }
+        let exe = URL(fileURLWithPath: ownPath).resolvingSymlinksInPath()
+        guard exe.isFileURL, exe.path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: exe.path) else {
+            screenProbeInFlight = false
+            return
+        }
         probeQueue.async { [weak self] in
             let proc = Process()
             proc.executableURL = exe
@@ -802,9 +869,16 @@ private final class PermissionFloaterController {
 
     func run() -> Bool {
         guard let first = flow.current else { return true }
-        let floater = PermissionFloaterPanel(target: target, initialKind: first) { [weak self] in
-            self?.dismiss(allGranted: false)
-        }
+        let floater = PermissionFloaterPanel(
+            target: target,
+            initialKind: first,
+            onClose: { [weak self] in
+                self?.dismiss(allGranted: false)
+            },
+            onNext: { [weak self] in
+                self?.advanceManual()
+            }
+        )
         self.panel = floater
         openPane(first)
 
@@ -819,6 +893,19 @@ private final class PermissionFloaterController {
             NSApp.run()
         }
         return allGranted
+    }
+
+    private func advanceManual() {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch flow.advance(now: now) {
+        case .openPane(let next):
+            openPane(next)
+            updatePanel(settingsRect: currentSettingsRect())
+        case .finished(let ok):
+            dismiss(allGranted: ok)
+        case .none:
+            break
+        }
     }
 
     private func openPane(_ kind: PermissionHelper.PermissionKind) {
@@ -853,17 +940,25 @@ private final class PermissionFloaterController {
             if case .done = flow.phase { return true }
             return false
         }()
-        panel.configure(kind: kind, step: flow.stepNumber, total: flow.totalSteps, done: isDone, nextKind: flow.nextPending)
+        panel.configure(
+            kind: kind,
+            step: flow.stepNumber,
+            total: flow.totalSteps,
+            done: isDone,
+            nextKind: flow.nextPending,
+            manualAdvance: externalTarget
+        )
 
         if let settingsRect {
             let screens = NSScreen.screens.map(\.visibleFrame)
-            let desired = PermissionHelper.frame(beside: settingsRect, screens: screens)
+            let desired = PermissionHelper.frame(beside: settingsRect, screens: screens, size: PermissionHelper.floaterSize)
             let moved = lastFrame.map {
                 abs($0.origin.x - desired.origin.x) > 1 || abs($0.origin.y - desired.origin.y) > 1
                     || abs($0.width - desired.width) > 1 || abs($0.height - desired.height) > 1
             } ?? true
             if moved {
                 panel.setFrame(desired, display: true, animate: lastFrame != nil)
+                panel.updateFooterVisibility(width: desired.width)
                 lastFrame = desired
             }
         }

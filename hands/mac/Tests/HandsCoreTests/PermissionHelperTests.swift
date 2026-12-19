@@ -197,4 +197,32 @@ final class PermissionHelperTests: XCTestCase {
             XCTFail("expected error when --target has no path")
         }
     }
+
+    func testLegacyHostContractAndFloaterSizeAndManualAdvance() {
+        // Legacy host app contract preserved verbatim.
+        XCTAssertEqual(PermissionHelper.size, CGSize(width: 260, height: 92))
+        XCTAssertEqual(PermissionHelper.floaterSize, CGSize(width: 300, height: 156))
+        XCTAssertEqual(PermissionHelper.instruction, "Drag Local Studio into the list, then switch it on")
+
+        // Non-standardized .app path resolves as an app bundle.
+        let nonStd = URL(fileURLWithPath: "/Applications/Local Studio.app/Contents/..")
+        let target = PermissionHelper.dragTarget(for: nonStd)
+        XCTAssertEqual(target?.isAppBundle, true)
+        XCTAssertEqual(target?.url.path, "/Applications/Local Studio.app")
+
+        // Floater size placement also avoids the Privacy list area.
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let settings = CGRect(x: 100, y: 150, width: 715, height: 600)
+        let placed = PermissionHelper.frame(beside: settings, screens: [screen], size: PermissionHelper.floaterSize)
+        XCTAssertEqual(placed.size, PermissionHelper.floaterSize)
+        XCTAssertTrue(placed.intersection(PermissionHelper.listArea(of: settings)).isNull)
+
+        // Manual advance steps through all panes for external --target mode.
+        var flow = PermissionHelper.Flow(kinds: [.accessibility, .screenRecording], isGranted: { _ in false }, now: 0)
+        XCTAssertEqual(flow.current, .accessibility)
+        XCTAssertEqual(flow.advance(now: 1), .openPane(.screenRecording))
+        XCTAssertEqual(flow.current, .screenRecording)
+        XCTAssertEqual(flow.advance(now: 2), .finished(allGranted: false))
+        XCTAssertTrue(flow.isFinished)
+    }
 }

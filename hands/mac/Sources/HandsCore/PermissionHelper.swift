@@ -6,8 +6,10 @@ import Foundation
 /// resolution, argument parsing, and state machine in Foundation, tested without AppKit.
 public enum PermissionHelper {
     public static let settingsBundleID = "com.apple.systempreferences"
-    /// The helper's size: brand header, draggable target tile, instruction line, and quick actions.
-    public static let size = CGSize(width: 300, height: 156)
+    /// Legacy single-line drag helper size (kept for the Local Studio host app).
+    public static let size = CGSize(width: 260, height: 92)
+    /// Rich CLI drag floater size: brand header, draggable target tile, instruction line, and quick actions.
+    public static let floaterSize = CGSize(width: 300, height: 156)
     public static let gap: CGFloat = 12
     /// System Settings' sidebar, the one part of its window the helper may cover when no screen has room beside it.
     public static let settingsSidebarWidth: CGFloat = 215
@@ -142,7 +144,8 @@ public enum PermissionHelper {
     /// binary) to the `DragTarget` macOS accepts in Privacy & Security lists.
     public static func dragTarget(for url: URL, displayName: String? = nil) -> DragTarget? {
         guard url.isFileURL else { return nil }
-        let path = url.standardizedFileURL.path
+        let std = url.standardizedFileURL
+        let path = std.path
         guard !path.isEmpty, path != "/" else { return nil }
         if let range = path.range(of: ".app/") {
             let bundlePath = String(path[..<range.lowerBound]) + ".app"
@@ -150,7 +153,7 @@ public enum PermissionHelper {
             let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
             return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
         }
-        if url.pathExtension.lowercased() == "app" {
+        if std.pathExtension.lowercased() == "app" {
             let bundleURL = URL(fileURLWithPath: path)
             let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
             return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
@@ -340,13 +343,27 @@ public enum PermissionHelper {
             return .finished(allGranted: false)
         }
 
+        /// Manually advances to the next pending pane (used when helping grant an external `--target` app whose TCC
+        /// state this process cannot poll directly).
+        public mutating func advance(now: TimeInterval) -> Transition {
+            let candidate = index + 1
+            if candidate < queue.count {
+                index = candidate
+                phase = .waiting(since: now)
+                return .openPane(queue[candidate])
+            }
+            index = queue.count
+            phase = .closed
+            return .finished(allGranted: false)
+        }
+
         public mutating func dismiss() {
             index = queue.count
             phase = .closed
         }
     }
 
-    /// Default copy lines (retained for compatibility).
-    public static let instruction = PermissionKind.accessibility.instruction(for: "Local Studio")
-    public static let doneLine = PermissionKind.accessibility.doneLine(for: "Local Studio")
+    /// Default copy lines (retained for the legacy host app across Privacy panes).
+    public static let instruction = "Drag Local Studio into the list, then switch it on"
+    public static let doneLine = "Local Studio is on"
 }

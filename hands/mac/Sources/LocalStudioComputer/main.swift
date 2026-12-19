@@ -5,7 +5,7 @@ import HandsCore
 // (docs/hands-protocol.md in the Local Studio repo). Its tools act on Mac apps in the background through Accessibility.
 // `--connector` is for an assistant on another machine: never more than Default access, and no managing verbs.
 
-let usage = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer grant [accessibility|screen-recording|all] [--no-ui]\n"
+let usage = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer grant [accessibility|screen-recording|all] [--no-ui] [--target <path>]\n"
 let version = "0.1.0"
 
 let args = Array(CommandLine.arguments.dropFirst())
