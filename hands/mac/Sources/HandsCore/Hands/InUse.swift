@@ -104,16 +104,26 @@ public enum InUseWait {
     }
 
     /// Looks, then pauses with adaptive backoff up to `poll` seconds between looks, until `check` is ready or refuses,
-    /// or `bound` seconds have passed. A bound of 0 looks once.
+    /// `isCancelled()` fires, or `bound` seconds have passed. A bound of 0 looks once.
     public static func run(bound: TimeInterval, poll: TimeInterval = InUseRule.poll, now: () -> Date,
-                           sleep: (TimeInterval) -> Void, check: () -> Step) -> Outcome {
+                           sleep: (TimeInterval) -> Void,
+                           isCancelled: () -> Bool = CancelGate.isThreadCancelled,
+                           check: () -> Step) -> Outcome {
         let start = now()
         var backoff = AdaptivePoll(initial: min(0.05, poll), max: poll)
         while true {
+            if isCancelled() {
+                return .refused(HandsError(.timeout, "request cancelled",
+                                           suggestion: "The request was cancelled while waiting.", retry: .safe, nextCall: .null))
+            }
             switch check() {
             case .ready: return .ready(waited: now().timeIntervalSince(start))
             case .refused(let e): return .refused(e)
             case .busy(let s):
+                if isCancelled() {
+                    return .refused(HandsError(.timeout, "request cancelled",
+                                               suggestion: "The request was cancelled while waiting.", retry: .safe, nextCall: .null))
+                }
                 let waited = now().timeIntervalSince(start)
                 guard waited < bound else { return .timedOut(s, waited: waited) }
                 let delay = backoff.nextDelay(remaining: bound - waited)

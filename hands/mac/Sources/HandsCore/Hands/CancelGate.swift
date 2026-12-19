@@ -16,10 +16,22 @@ public final class CancelGate: @unchecked Sendable {
         }
     }
 
+    private static let threadScopeKey = "local-studio-computer.cancelGate.scope"
+
+    private final class ThreadScope {
+        let gate: CancelGate
+        let token: Token
+        init(gate: CancelGate, token: Token) {
+            self.gate = gate
+            self.token = token
+        }
+    }
+
     private let lock = NSLock()
     private var epoch: UInt64 = 0
     private var activeToken: Token?
     private var cancelledIds: Set<String> = []
+    private var cancelledOrder: [String] = []
     private let maxTrackedIds = 256
 
     public init() {}
@@ -30,11 +42,12 @@ public final class CancelGate: @unchecked Sendable {
         return epoch
     }
 
-    /// Starts tracking an active request on the worker thread.
+    /// Starts tracking an active request on the worker thread. Pass `enqueuedEpoch` captured when the request was read
+    /// so a `hands/stop` arriving while the request was queued revokes it before execution.
     @discardableResult
-    public func begin(requestId: String? = nil) -> Token {
+    public func begin(requestId: String? = nil, enqueuedEpoch: UInt64? = nil) -> Token {
         lock.lock(); defer { lock.unlock() }
-        let tok = Token(epoch: epoch, requestId: requestId)
+        let tok = Token(epoch: enqueuedEpoch ?? epoch, requestId: requestId)
         activeToken = tok
         return tok
     }
@@ -43,17 +56,48 @@ public final class CancelGate: @unchecked Sendable {
     public func end(_ token: Token) {
         lock.lock(); defer { lock.unlock() }
         if activeToken == token { activeToken = nil }
-        if let id = token.requestId { cancelledIds.remove(id) }
+        if let id = token.requestId {
+            cancelledIds.remove(id)
+            cancelledOrder.removeAll { $0 == id }
+        }
     }
 
-    /// Cancels a single JSON-RPC request id (standard MCP `notifications/cancelled`).
+    /// Cancels a single JSON-RPC request id (standard MCP `notifications/cancelled`) without affecting other live requests.
     public func cancel(requestId: String) {
         lock.lock(); defer { lock.unlock() }
-        if cancelledIds.count >= maxTrackedIds { cancelledIds.removeAll(keepingCapacity: true) }
-        cancelledIds.insert(requestId)
-        if activeToken?.requestId == requestId {
-            epoch &+= 1
+        if !cancelledIds.contains(requestId) {
+            if cancelledOrder.count >= maxTrackedIds {
+                let oldest = cancelledOrder.removeFirst()
+                cancelledIds.remove(oldest)
+            }
+            cancelledIds.insert(requestId)
+            cancelledOrder.append(requestId)
         }
+    }
+
+    /// Runs `body` with `(self, token)` bound to the current thread so nested wait helpers observe this gate's
+    /// cancellation without depending on `CancelGate.shared`.
+    public func withActive<R>(_ token: Token, _ body: () -> R) -> R {
+        let dict = Thread.current.threadDictionary
+        let previous = dict[Self.threadScopeKey]
+        dict[Self.threadScopeKey] = ThreadScope(gate: self, token: token)
+        defer {
+            if let previous {
+                dict[Self.threadScopeKey] = previous
+            } else {
+                dict.removeObject(forKey: Self.threadScopeKey)
+            }
+        }
+        return body()
+    }
+
+    /// True if the active scoped request on the current thread (or `CancelGate.shared`'s current request when unscoped)
+    /// has been cancelled or stopped.
+    public static func isThreadCancelled() -> Bool {
+        if let scope = Thread.current.threadDictionary[threadScopeKey] as? ThreadScope {
+            return scope.gate.isCancelled(scope.token)
+        }
+        return shared.isCurrentCancelled()
     }
 
     /// Immediately revokes all in-flight and queued work (`hands/stop`), returning the new epoch.

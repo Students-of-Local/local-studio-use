@@ -67,8 +67,9 @@ public struct HandsMCP {
         })
     }
 
-    /// The reply to one line, or nil when none is owed (a notification).
-    public func handle(_ line: String) -> String? {
+    /// The reply to one line, or nil when none is owed (a notification). Pass `enqueuedEpoch` captured when the line
+    /// was queued so a `hands/stop` arriving while queued revokes the request before execution.
+    public func handle(_ line: String, enqueuedEpoch: UInt64? = nil) -> String? {
         guard let msg = JSONValue.parse(line), case .object = msg else {
             return reply(id: .null, error: (-32700, "parse error"))
         }
@@ -105,7 +106,7 @@ public struct HandsMCP {
         case "tools/call":
             guard let name = msg["params"]?["name"]?.string else { return reply(id: id, error: (-32602, "tools/call needs a name")) }
             let args = msg["params"]?["arguments"] ?? .object([:])
-            let token = cancelGate.begin(requestId: CancelGate.idKey(id))
+            let token = cancelGate.begin(requestId: CancelGate.idKey(id), enqueuedEpoch: enqueuedEpoch)
             defer { cancelGate.end(token) }
             let envelope: HandsEnvelope
             if cancelGate.isCancelled(token) {
@@ -122,7 +123,9 @@ public struct HandsMCP {
                 case .success(var r):
                     // A model reads rows far cheaper than the tree: they are the default here, never on the command line.
                     if r.verb == "snapshot", r.args["format"] == nil { r.args["format"] = "rows" }
-                    envelope = HandsNextCall.fill(perform(r), window: r.int("window"))
+                    envelope = cancelGate.withActive(token) {
+                        HandsNextCall.fill(perform(r), window: r.int("window"))
+                    }
                 }
             }
             // Rows go out as they are: one line per element, not a JSON string full of escapes.

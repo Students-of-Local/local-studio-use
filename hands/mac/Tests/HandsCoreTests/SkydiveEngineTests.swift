@@ -121,4 +121,61 @@ final class SkydiveEngineTests: XCTestCase {
         XCTAssertNotEqual(annotated.png, pic.png)
         XCTAssertTrue(ShotImage.label(window: 7, pic, annotatedMarks: annotated.drawn).contains("Annotated with 2 Set-of-Marks badges"))
     }
+
+    func testEnqueuedEpochRevokesQueuedCallAndInFlightWaitsAbortOnCustomGate() {
+        let gate = CancelGate()
+        let t1 = gate.begin(requestId: "i:1")
+        let t2 = gate.begin(requestId: "i:2")
+        // Cancelling i:2 must not cancel unrelated token t1.
+        gate.cancel(requestId: "i:2")
+        XCTAssertFalse(gate.isCancelled(t1))
+        XCTAssertTrue(gate.isCancelled(t2))
+        gate.end(t2)
+        gate.end(t1)
+
+        // Request queued at epoch E is revoked if hands/stop advances epoch before dequeue.
+        var executed = false
+        let queuedGate = CancelGate()
+        let server = HandsMCP(version: "0.1.0", session: "test", perform: { _ in
+            executed = true
+            return .success(.object([:]))
+        }, cancelGate: queuedGate)
+        let enqueuedAt = queuedGate.currentEpoch
+        _ = server.handle(#"{"jsonrpc":"2.0","id":10,"method":"hands/stop","params":{}}"#)
+        let reply = server.handle(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"windows","arguments":{}}}"#, enqueuedEpoch: enqueuedAt)
+        XCTAssertFalse(executed)
+        XCTAssertEqual(JSONValue.parse(reply ?? "")?["result"]?["isError"]?.bool, true)
+
+        // Non-shared CancelGate propagates through HandsMCP.handle into wait loops so hands/stop aborts on the next poll.
+        let liveGate = CancelGate()
+        var waitPolls = 0
+        var clock = Date(timeIntervalSince1970: 5000)
+        var inUseCancelled = false
+        var closeCancelled = false
+        var textCancelled = false
+        let liveServer = HandsMCP(version: "0.1.0", session: "test", perform: { _ in
+            let outcome = InUseWait.run(
+                bound: 20,
+                poll: 0.25,
+                now: { clock },
+                sleep: { d in clock = clock.addingTimeInterval(d) },
+                check: {
+                    waitPolls += 1
+                    if waitPolls == 1 { liveGate.stopAll() }
+                    return .busy(.front)
+                }
+            )
+            if case .refused(let e) = outcome, e.code == .timeout { inUseCancelled = true }
+            closeCancelled = !CloseReadback.gone(timeout: 2, now: { clock }, sleep: { _ in }, listed: { true }, inModel: { false })
+            if case .failure(let e) = TextTarget.pickWhenShown(text: "Save", role: nil, window: 7, within: 2, read: { .success(.object([:])) }, sleep: { _ in }, now: { clock }), e.code == .timeout {
+                textCancelled = true
+            }
+            return .success(.object([:]))
+        }, cancelGate: liveGate)
+        _ = liveServer.handle(#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"windows","arguments":{}}}"#)
+        XCTAssertEqual(waitPolls, 1)
+        XCTAssertTrue(inUseCancelled)
+        XCTAssertTrue(closeCancelled)
+        XCTAssertTrue(textCancelled)
+    }
 }

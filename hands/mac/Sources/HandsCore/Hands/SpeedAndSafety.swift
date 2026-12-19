@@ -27,14 +27,17 @@ public struct AdaptivePoll: Equatable, Sendable {
         return raw
     }
 
-    /// Repeatedly evaluates `check` until it returns a non-nil value or `deadline` passes.
+    /// Repeatedly evaluates `check` until it returns a non-nil value, `isCancelled()` becomes true, or `deadline` passes.
     public static func wait<T>(initial: TimeInterval, max: TimeInterval, factor: Double = 1.5,
                                deadline: Date, now: () -> Date = Date.init,
                                sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                               isCancelled: () -> Bool = CancelGate.isThreadCancelled,
                                check: () -> T?) -> T? {
         var poll = AdaptivePoll(initial: initial, max: max, factor: factor)
         while true {
+            if isCancelled() { return nil }
             if let hit = check() { return hit }
+            if isCancelled() { return nil }
             let remaining = deadline.timeIntervalSince(now())
             guard remaining > 0 else { return nil }
             let delay = poll.nextDelay(remaining: remaining)
@@ -50,27 +53,32 @@ public final class ShortCache<Value>: @unchecked Sendable {
     private let ttl: TimeInterval
     private let clock: () -> TimeInterval
     private var entry: (value: Value, storedAt: TimeInterval)?
+    private var generation: UInt64 = 0
 
     public init(ttl: TimeInterval, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.ttl = Swift.max(0, ttl)
         self.clock = clock
     }
 
-    /// Returns the cached value when within `ttl` and `!fresh`; otherwise computes, stores, and returns a new value.
+    /// Returns the cached value when within `ttl` and `!fresh`; otherwise computes, stores (only if no invalidation
+    /// raced during `compute` and the value did not already age past `ttl`), and returns a new value.
     public func get(fresh: Bool = false, compute: () -> Value) -> Value {
-        let now = clock()
-        if !fresh {
-            lock.lock()
-            let cached = entry
-            lock.unlock()
-            if let cached, now - cached.storedAt <= ttl {
-                return cached.value
-            }
-        }
-        let value = compute()
-        let storedAt = clock()
+        let startedAt = clock()
         lock.lock()
-        entry = (value, storedAt)
+        if !fresh, let cached = entry, startedAt - cached.storedAt <= ttl {
+            lock.unlock()
+            return cached.value
+        }
+        let startGen = generation
+        lock.unlock()
+
+        let value = compute()
+        let finishedAt = clock()
+        lock.lock()
+        if generation == startGen && finishedAt - startedAt <= ttl {
+            generation &+= 1
+            entry = (value, startedAt)
+        }
         lock.unlock()
         return value
     }
@@ -86,6 +94,7 @@ public final class ShortCache<Value>: @unchecked Sendable {
 
     public func invalidate() {
         lock.lock()
+        generation &+= 1
         entry = nil
         lock.unlock()
     }

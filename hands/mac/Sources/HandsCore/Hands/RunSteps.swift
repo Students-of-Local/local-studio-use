@@ -7,7 +7,7 @@ public enum RunSteps {
     public static let maxSteps = 32
     /// What a step may be: the verbs that act on one window. Not open, close, move or arrange (they manage windows and run
     /// their own serial work), not reads (the run reads once at the end), and never run-steps itself.
-    public static let verbs: Set<String> = ["click", "type", "set-value", "press", "click-at", "drag", "scroll", "select", "toggle", "menu", "wait-for"]
+    public static let verbs: Set<String> = ["click", "type", "set-value", "press", "click-at", "drag", "scroll", "select", "toggle", "menu"]
     /// No new step starts after this many seconds, well inside the transaction's budget.
     public static let deadline: TimeInterval = 40
 
