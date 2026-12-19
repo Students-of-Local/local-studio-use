@@ -62,18 +62,56 @@ pub struct AgentDisplay {
     keep: OwnedFd,
 }
 
-/// The compositor's socket, from `WAYLAND_DISPLAY` (a name in `XDG_RUNTIME_DIR`, or an absolute path).
+/// The compositor's socket, from `WAYLAND_DISPLAY` (a name in `XDG_RUNTIME_DIR`, or an absolute path),
+/// falling back to probing `XDG_RUNTIME_DIR` (or `/run/user/$UID`) for a live `wayland-*` socket when
+/// started from SSH or a service without `WAYLAND_DISPLAY`.
 pub fn display_socket() -> Option<PathBuf> {
-    let d = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|d| !d.is_empty())?;
-    if d.starts_with('/') {
-        return Some(PathBuf::from(d));
-    }
     let rt = std::env::var("XDG_RUNTIME_DIR")
         .ok()
-        .filter(|d| !d.is_empty())?;
-    Some(Path::new(&rt).join(d))
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    if let Some(d) = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
+        let p = if d.starts_with('/') {
+            PathBuf::from(d)
+        } else {
+            rt.join(d)
+        };
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&rt)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            name.starts_with("wayland-")
+                && !name.ends_with(".lock")
+                && UnixStream::connect(p).is_ok()
+        })
+        .collect();
+    found.sort();
+    // Prefer wayland-1 / wayland-0 when unambiguous, or first live compositor socket.
+    if let Some(p) = found
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("wayland-1"))
+    {
+        return Some(p.clone());
+    }
+    if let Some(p) = found
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("wayland-0"))
+    {
+        return Some(p.clone());
+    }
+    found.into_iter().next()
 }
 
 /// A random id that names one launch: 128 bits from the kernel.
