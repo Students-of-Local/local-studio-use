@@ -1883,7 +1883,9 @@ impl Backend for Win32Backend {
         amount: i64,
     ) -> HResult<(String, bool)> {
         let state = self.uia()?;
-        let mut cur = resolve_uia_element(state, elem)?;
+        // Keep the original control for the wheel fallback when no ancestor supports ScrollPattern.
+        let el = resolve_uia_element(state, elem)?;
+        let mut cur = el.clone();
         let walker = unsafe { state.uia.ControlViewWalker().ok() };
         let mut scroll_pat: Option<IUIAutomationScrollPattern> = None;
         for _ in 0..10 {
