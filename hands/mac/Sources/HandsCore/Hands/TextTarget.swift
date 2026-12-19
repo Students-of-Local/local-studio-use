@@ -78,16 +78,19 @@ extension TextTarget {
                                      sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
                                      now: () -> Date = Date.init) -> Result<Match, HandsError> {
         let deadline = now().addingTimeInterval(within)
+        var poll = AdaptivePoll(initial: min(0.03, shownStep), max: shownStep)
         while true {
             let tree: JSONValue
             switch read() {
             case .failure(let e): return .failure(e)
             case .success(let t): tree = t
             }
-            guard now() < deadline else { return pick(tree: tree, text: text, role: role, window: window) }
+            let remaining = deadline.timeIntervalSince(now())
+            guard remaining > 0 else { return pick(tree: tree, text: text, role: role, window: window) }
             let exact = pick(tree: tree, text: text, role: role, window: window, exactOnly: true)
             guard case .failure(let e) = exact, e.code == .actionFailed else { return exact }
-            sleep(shownStep)
+            let delay = poll.nextDelay(remaining: remaining)
+            if delay > 0 { sleep(delay) }
         }
     }
 }

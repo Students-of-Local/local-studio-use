@@ -71,7 +71,7 @@ final class BackgroundBatchTests: XCTestCase {
 
     func testWaitZeroChecksOnceAndNeverBypassesFocus() throws {
         let params = try XCTUnwrap(JSONValue.parse(batch)?["params"]?["arguments"])
-        let cases: [(Int?, Int, TimeInterval)] = [(0, 1, 0), (nil, 81, 20)]
+        let cases: [(Int?, Int, TimeInterval)] = [(0, 1, 0), (nil, 84, 20)]
         for (wait, checks, seconds) in cases {
             let steps = try RunSteps.parse(params["steps"], session: "test", wait: wait).get()
             let click = steps[1], key = steps[2]
