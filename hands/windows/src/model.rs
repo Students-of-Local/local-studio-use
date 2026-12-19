@@ -238,6 +238,9 @@ pub trait Backend {
     fn probe_element(&self, elem: &ElemId) -> HResult<ElemInfo>;
     fn element_at_point(&self, hwnd: i64, x: i32, y: i32) -> HResult<Option<ElemInfo>>;
     fn invoke_element(&self, elem: &ElemId, count: i64) -> HResult<String>;
+    /// Returns true only if this call opened a previously collapsed submenu.
+    fn expand_menu(&self, elem: &ElemId) -> HResult<bool>;
+    fn collapse_menu(&self, elem: &ElemId) -> HResult<()>;
     fn post_click_at(&self, hwnd: i64, x: i32, y: i32, button: &str, count: i64)
         -> HResult<String>;
     fn set_value(&self, elem: &ElemId, value: &str) -> HResult<(String, String)>;
@@ -261,7 +264,13 @@ pub trait Backend {
         steps: i32,
     ) -> HResult<String>;
     fn capture_window(&self, hwnd: i64) -> HResult<Image>;
-    fn open_app(&self, app: &str, targets: &[String], mode: Mode) -> HResult<LaunchResult>;
+    fn open_app(
+        &self,
+        app: &str,
+        targets: &[String],
+        mode: Mode,
+        wait: std::time::Duration,
+    ) -> HResult<LaunchResult>;
     fn close_window(&self, hwnd: i64) -> HResult<()>;
     fn open_accessibility_settings(&self) -> Result<(), String>;
 }

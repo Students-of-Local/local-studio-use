@@ -1,7 +1,7 @@
 //! Non-interruption safety guard, app allowlist / sandbox policy, and key spec parsing.
 //! 100% pure Rust so every edge case is unit-tested on all platforms.
 
-use crate::envelope::{bad, HResult};
+use crate::envelope::{bad, Code, HResult, HandsError, Retry};
 use crate::model::{ForegroundState, KeySpec};
 use std::path::Path;
 
@@ -225,6 +225,49 @@ pub fn parse_keys(keys: &str) -> HResult<Vec<KeySpec>> {
         return Err(bad("key names 1 to 64 keys, separated by spaces"));
     }
     Ok(out)
+}
+
+/// Win32 virtual-key codes shared by portable preflight and native delivery.
+pub fn key_to_vk(key: &str) -> Option<u16> {
+    Some(match key {
+        "return" | "enter" | "kp_enter" => 0x0D,
+        "tab" => 0x09,
+        "space" => 0x20,
+        "backspace" => 0x08,
+        "delete" | "del" => 0x2E,
+        "escape" | "esc" => 0x1B,
+        "home" => 0x24,
+        "end" => 0x23,
+        "left" | "arrowleft" => 0x25,
+        "right" | "arrowright" => 0x27,
+        "up" | "arrowup" => 0x26,
+        "down" | "arrowdown" => 0x28,
+        "pageup" | "prior" => 0x21,
+        "pagedown" | "next" => 0x22,
+        "insert" | "ins" => 0x2D,
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            0x6F + key[1..].parse::<u16>().ok()?
+        }
+        s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+            s.as_bytes()[0].to_ascii_uppercase() as u16
+        }
+        _ => return None,
+    })
+}
+
+pub fn supported_keys(keys: &str) -> HResult<Vec<KeySpec>> {
+    let specs = parse_keys(keys)?;
+    for k in &specs {
+        let character = k.key.chars().count() == 1;
+        if k.ctrl || k.alt || k.win || (!character && (k.shift || key_to_vk(&k.key).is_none())) {
+            return Err(HandsError::new(
+                Code::NotSupported,
+                format!("unsupported background key {}", k.raw),
+            )
+            .retry(Retry::Never));
+        }
+    }
+    Ok(specs)
 }
 
 #[cfg(test)]

@@ -52,18 +52,18 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
     IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
     ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-    ToggleState_Indeterminate, ToggleState_On, TreeScope_Element, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
-    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemRowPropertyId,
-    UIA_GridRowCountPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-    UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Element,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId,
+    UIA_GridItemRowPropertyId, UIA_GridRowCountPropertyId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
     UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsSelectionPatternAvailablePropertyId,
     UIA_IsTextPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
@@ -81,11 +81,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
     UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, LASTINPUTINFO, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
@@ -102,6 +98,7 @@ const MK_LBUTTON_FLAG: usize = 0x0001;
 const MK_RBUTTON_FLAG: usize = 0x0002;
 const VT_ARRAY_MASK: u16 = 0x2000;
 const VT_I4_CODE: u16 = 3;
+const VT_BSTR_CODE: u16 = 8;
 
 struct UiaState {
     uia: IUIAutomation,
@@ -119,6 +116,24 @@ impl Win32Backend {
         Win32Backend { uia }
     }
 
+    // Capture the owner before any slow UIA work, then check again at every
+    // mutation boundary. A paired button/key release must still be delivered.
+    fn action_guard(&self, hwnd: i64) -> impl Fn() -> HResult<()> + '_ {
+        let owner = move || {
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(to_hwnd(hwnd), Some(&mut pid));
+            }
+            pid
+        };
+        let pid = owner();
+        let initial = crate::access::settings();
+        move || {
+            check_access(&initial)?;
+            check_target(hwnd, pid, owner(), self.foreground_state())
+        }
+    }
+
     fn uia(&self) -> HResult<&UiaState> {
         self.uia.as_ref().map_err(|e| {
             HandsError::new(
@@ -127,6 +142,169 @@ impl Win32Backend {
             )
             .suggest("Run inside an interactive Windows desktop session.")
         })
+    }
+}
+
+fn check_access(initial: &crate::access::Settings) -> HResult<()> {
+    let current = crate::access::settings();
+    if crate::cancel::is_current_cancelled() {
+        return Err(HandsError::new(Code::Timeout, "request cancelled").retry(Retry::Never));
+    }
+    if current.mode == Mode::ReadOnly
+        || current.mode != initial.mode
+        || current.apps != initial.apps
+    {
+        return Err(
+            HandsError::new(Code::PermissionDenied, "access changed or is read-only")
+                .retry(Retry::Never),
+        );
+    }
+    Ok(())
+}
+
+fn check_target(hwnd: i64, pid: u32, live_pid: u32, fg: ForegroundState) -> HResult<()> {
+    if pid == 0 || live_pid != pid {
+        return Err(
+            HandsError::new(Code::WindowNotFound, "target window changed or closed")
+                .retry(Retry::Never),
+        );
+    }
+    if fg.hwnd == 0 || fg.pid == 0 || guard::is_window_in_use(hwnd, pid, fg) {
+        return Err(HandsError::new(
+            Code::InUse,
+            "cannot confirm the target is in the background",
+        )
+        .retry(Retry::Never));
+    }
+    Ok(())
+}
+
+fn action_failed(operation: &str, error: windows::core::Error) -> HandsError {
+    HandsError::new(Code::ActionFailed, format!("{operation} failed: {error}")).retry(Retry::Never)
+}
+
+fn unverified(message: &str) -> HandsError {
+    HandsError::new(Code::Unverified, message).retry(Retry::Never)
+}
+
+/// A failed pre-read must never reach the writer. After dispatch, an unknown
+/// result must never allow automatic retry or a second delivery mechanism.
+fn observe_change<T>(
+    mut read: impl FnMut() -> Option<T>,
+    write: impl FnOnce(&T) -> HResult<()>,
+) -> HResult<(T, T)> {
+    let before =
+        read().ok_or_else(|| unverified("could not read the control before the action"))?;
+    write(&before)?;
+    let after =
+        read().ok_or_else(|| unverified("could not verify the control after the action"))?;
+    Ok((before, after))
+}
+
+fn expanded(pat: &IUIAutomationExpandCollapsePattern) -> Option<bool> {
+    let state = unsafe { pat.CurrentExpandCollapseState() }.ok()?;
+    if state == ExpandCollapseState_Expanded {
+        Some(true)
+    } else if state == ExpandCollapseState_Collapsed {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn set_expanded(
+    pat: &IUIAutomationExpandCollapsePattern,
+    want: bool,
+    check: &impl Fn() -> HResult<()>,
+) -> HResult<bool> {
+    let before = expanded(pat)
+        .ok_or_else(|| unverified("not a submenu or its expansion state is unknown"))?;
+    if before == want {
+        return Ok(false);
+    }
+    check()?;
+    unsafe {
+        if want {
+            pat.Expand()
+        } else {
+            pat.Collapse()
+        }
+    }
+    .map_err(|e| action_failed("ExpandCollapse", e))?;
+    if expanded(pat) != Some(want) {
+        return Err(unverified("could not verify the requested expansion state"));
+    }
+    Ok(true)
+}
+
+fn option_value_matches(item: &ElemInfo, value: &str) -> bool {
+    let shown = value.trim().to_lowercase();
+    !shown.is_empty()
+        && (item.name.trim().to_lowercase() == shown
+            || item
+                .value
+                .as_deref()
+                .is_some_and(|v| v.trim().to_lowercase() == shown))
+}
+
+fn verified_selection(
+    item: &ElemInfo,
+    selected: Option<bool>,
+    parent_value: impl FnOnce() -> Option<String>,
+) -> HResult<String> {
+    match selected {
+        Some(true) => Ok(item.name.clone()),
+        Some(false) => Err(unverified("the requested item is not selected")),
+        None => parent_value()
+            .filter(|value| option_value_matches(item, value))
+            .ok_or_else(|| {
+                unverified("could not confirm the requested option in the selected value")
+            }),
+    }
+}
+
+fn choose_option<'a>(tree: &'a UiTree, option: &str) -> HResult<&'a ElemInfo> {
+    let needle = option.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err(HandsError::new(
+            Code::BadArguments,
+            "option cannot be empty",
+        ));
+    }
+    let mut has_exact = false;
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
+    for node in tree.nodes.iter().skip(1) {
+        let item = &node.info;
+        let name = item.name.trim().to_lowercase();
+        let value = item.value.as_deref().unwrap_or("").trim().to_lowercase();
+        let is_exact = name == needle || value == needle;
+        // A disabled or unsupported exact match must not redirect the action
+        // to a different, selectable substring match.
+        has_exact |= is_exact;
+        if !item.enabled
+            || !(item.patterns.has(PatternFlags::SELECTION_ITEM)
+                || item.patterns.has(PatternFlags::INVOKE))
+        {
+            continue;
+        }
+        if is_exact {
+            exact.push(item);
+        } else if name.contains(&needle) || value.contains(&needle) {
+            partial.push(item);
+        }
+    }
+    let matches = if has_exact { exact } else { partial };
+    match matches.as_slice() {
+        [item] => Ok(*item),
+        [] => Err(HandsError::new(
+            Code::NotSupported,
+            "no matching option under element",
+        )),
+        _ => Err(HandsError::new(
+            Code::AmbiguousTarget,
+            "multiple options match the request",
+        )),
     }
 }
 
@@ -397,13 +575,12 @@ fn variant_f64(v: &VARIANT) -> Option<f64> {
 }
 
 fn variant_string(v: &VARIANT) -> Option<String> {
-    let b = BSTR::try_from(v).ok()?;
-    let s = b.to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
+    // UIA returns its reserved NotSupported object for unavailable properties.
+    // Only a real BSTR, including an empty one, represents a readable text value.
+    if unsafe { v.as_raw().Anonymous.Anonymous.vt } != VT_BSTR_CODE {
+        return None;
     }
+    BSTR::try_from(v).ok().map(|b| b.to_string())
 }
 
 fn safearray_to_i32_vec(psa: *mut SAFEARRAY) -> Vec<i32> {
@@ -530,7 +707,7 @@ fn extract_cached_info(
             && !readonly;
 
         let mut value = el
-            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
+            .GetCachedPropertyValueEx(UIA_ValueValuePropertyId, TRUE)
             .ok()
             .and_then(|v| variant_string(&v));
         if value.is_none() && patterns.has(PatternFlags::RANGE_VALUE) {
@@ -640,6 +817,12 @@ fn format_number(n: f64) -> String {
     }
 }
 
+fn matches_identity(elem: &ElemId, runtime_id: &[i32], control_type: Option<i32>) -> bool {
+    !elem.runtime_id.is_empty()
+        && elem.runtime_id == runtime_id
+        && Some(elem.control_type) == control_type
+}
+
 fn resolve_uia_element(state: &UiaState, elem: &ElemId) -> HResult<IUIAutomationElement> {
     let hwnd = to_hwnd(elem.hwnd);
     unsafe {
@@ -652,8 +835,11 @@ fn resolve_uia_element(state: &UiaState, elem: &ElemId) -> HResult<IUIAutomation
         let root = state.uia.ElementFromHandle(hwnd).map_err(|e| {
             HandsError::new(Code::StaleRef, format!("window element unavailable: {e}"))
         })?;
-        if elem.tree_path.is_empty() && elem.runtime_id.is_empty() {
-            return Ok(root);
+        if elem.runtime_id.is_empty() {
+            return Err(HandsError::new(
+                Code::StaleRef,
+                "cannot verify an element without a UIA runtime ID",
+            ));
         }
 
         // Fast path: walk exact cached tree_path using ControlViewWalker and verify RuntimeId.
@@ -678,16 +864,20 @@ fn resolve_uia_element(state: &UiaState, elem: &ElemId) -> HResult<IUIAutomation
             }
             if ok {
                 let rid = cached_runtime_id(&cur);
-                if elem.runtime_id.is_empty() || rid == elem.runtime_id {
+                if matches_identity(elem, &rid, cur.CurrentControlType().ok().map(|ct| ct.0)) {
                     return Ok(cur);
                 }
             }
         }
 
         // Fallback: single-pass cached subtree scan matching RuntimeId (handles small tree shifts).
-        if !elem.runtime_id.is_empty() {
-            if let Ok(cached_root) = root.BuildUpdatedCache(&state.subtree_cache) {
-                if let Some(found) = find_cached_by_runtime_id(&cached_root, &elem.runtime_id) {
+        if let Ok(cached_root) = root.BuildUpdatedCache(&state.subtree_cache) {
+            if let Some(found) = find_cached_by_runtime_id(&cached_root, &elem.runtime_id) {
+                if matches_identity(
+                    elem,
+                    &cached_runtime_id(&found),
+                    found.CurrentControlType().ok().map(|ct| ct.0),
+                ) {
                     return Ok(found);
                 }
             }
@@ -767,48 +957,6 @@ fn read_text_pattern(el: &IUIAutomationElement) -> Option<String> {
         let range = pat.DocumentRange().ok()?;
         range.GetText(-1).ok().map(|b| b.to_string())
     }
-}
-
-fn key_to_vk(key: &str) -> Option<u16> {
-    let vk = match key {
-        "return" | "enter" | "kp_enter" => VK_RETURN.0,
-        "tab" => VK_TAB.0,
-        "space" => VK_SPACE.0,
-        "backspace" => VK_BACK.0,
-        "delete" | "del" => VK_DELETE.0,
-        "escape" | "esc" => VK_ESCAPE.0,
-        "home" => VK_HOME.0,
-        "end" => VK_END.0,
-        "left" | "arrowleft" => VK_LEFT.0,
-        "right" | "arrowright" => VK_RIGHT.0,
-        "up" | "arrowup" => VK_UP.0,
-        "down" | "arrowdown" => VK_DOWN.0,
-        "pageup" | "prior" => VK_PRIOR.0,
-        "pagedown" | "next" => VK_NEXT.0,
-        "insert" | "ins" => VK_INSERT.0,
-        "f1" => VK_F1.0,
-        "f2" => VK_F2.0,
-        "f3" => VK_F3.0,
-        "f4" => VK_F4.0,
-        "f5" => VK_F5.0,
-        "f6" => VK_F6.0,
-        "f7" => VK_F7.0,
-        "f8" => VK_F8.0,
-        "f9" => VK_F9.0,
-        "f10" => VK_F10.0,
-        "f11" => VK_F11.0,
-        "f12" => VK_F12.0,
-        s if s.len() == 1 => {
-            let b = s.as_bytes()[0].to_ascii_uppercase();
-            if b.is_ascii_alphanumeric() {
-                b as u16
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    Some(vk)
 }
 
 fn resolve_exe_path(app: &str, system_only: bool) -> Option<PathBuf> {
@@ -935,6 +1083,14 @@ impl Backend for Win32Backend {
         }
 
         let enum_ok = self.list_windows().is_ok();
+        if !enum_ok {
+            missing.push(MissingGrant {
+                grant: "windows".into(),
+                message: "EnumWindows failed".into(),
+                suggestion: "Check that the helper is running in an interactive desktop session."
+                    .into(),
+            });
+        }
         grants.push(GrantRow {
             name: "Windows".into(),
             ok: enum_ok,
@@ -1035,7 +1191,8 @@ impl Backend for Win32Backend {
                 fg_pid,
                 out: Vec::new(),
             };
-            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Collect as isize));
+            EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Collect as isize))
+                .map_err(|e| action_failed("EnumWindows", e))?;
             Ok(ctx.out)
         }
     }
@@ -1354,6 +1511,7 @@ impl Backend for Win32Backend {
     }
 
     fn invoke_element(&self, elem: &ElemId, count: i64) -> HResult<String> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
         let times = count.max(1);
@@ -1363,6 +1521,7 @@ impl Backend for Win32Backend {
                 .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
             {
                 for _ in 0..times {
+                    check()?;
                     pat.Invoke().map_err(|e| {
                         HandsError::new(Code::ActionFailed, format!("Invoke failed: {e}"))
                             .retry(Retry::Never)
@@ -1375,6 +1534,7 @@ impl Backend for Win32Backend {
                 .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
             {
                 for _ in 0..times {
+                    check()?;
                     pat.Toggle().map_err(|e| {
                         HandsError::new(Code::ActionFailed, format!("Toggle failed: {e}"))
                             .retry(Retry::Never)
@@ -1387,6 +1547,7 @@ impl Backend for Win32Backend {
                 .and_then(|u| u.cast::<IUIAutomationSelectionItemPattern>())
             {
                 for _ in 0..times {
+                    check()?;
                     pat.Select().map_err(|e| {
                         HandsError::new(Code::ActionFailed, format!("Select failed: {e}"))
                             .retry(Retry::Never)
@@ -1398,13 +1559,10 @@ impl Backend for Win32Backend {
                 .GetCurrentPattern(UIA_ExpandCollapsePatternId)
                 .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
             {
-                let cur = pat
-                    .CurrentExpandCollapseState()
-                    .unwrap_or(ExpandCollapseState_Collapsed);
-                if cur == ExpandCollapseState_Expanded {
-                    let _ = pat.Collapse();
-                } else {
-                    let _ = pat.Expand();
+                for _ in 0..times {
+                    let before = expanded(&pat)
+                        .ok_or_else(|| unverified("cannot determine expansion state"))?;
+                    set_expanded(&pat, !before, &check)?;
                 }
                 return Ok("uia_expand_collapse".into());
             }
@@ -1418,6 +1576,7 @@ impl Backend for Win32Backend {
             )
             .retry(Retry::Never));
         };
+        check()?;
         self.post_click_at(elem.hwnd, x + bw / 2, y + bh / 2, "left", times)
     }
 
@@ -1429,6 +1588,7 @@ impl Backend for Win32Backend {
         button: &str,
         count: i64,
     ) -> HResult<String> {
+        let check = self.action_guard(hwnd);
         let top = to_hwnd(hwnd);
         let times = count.clamp(1, 3);
         unsafe {
@@ -1451,6 +1611,7 @@ impl Backend for Win32Backend {
                 } else {
                     down
                 };
+                check()?;
                 PostMessageW(h, msg_down, mask, lp).map_err(|e| {
                     HandsError::new(
                         Code::PermissionDenied,
@@ -1471,6 +1632,7 @@ impl Backend for Win32Backend {
     }
 
     fn set_value(&self, elem: &ElemId, value: &str) -> HResult<(String, String)> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
         unsafe {
@@ -1479,39 +1641,29 @@ impl Backend for Win32Backend {
                 .and_then(|u| u.cast::<IUIAutomationRangeValuePattern>())
             {
                 if let Ok(num) = value.trim().parse::<f64>() {
-                    let before = pat.CurrentValue().map(format_number).unwrap_or_default();
-                    pat.SetValue(num).map_err(|e| {
-                        HandsError::new(
-                            Code::ActionFailed,
-                            format!("RangeValuePattern::SetValue failed: {e}"),
-                        )
-                        .retry(Retry::Never)
-                    })?;
-                    let after = pat.CurrentValue().map(format_number).unwrap_or_default();
-                    return Ok((before, after));
+                    return observe_change(
+                        || pat.CurrentValue().ok().map(format_number),
+                        |_| {
+                            check()?;
+                            pat.SetValue(num)
+                                .map_err(|e| action_failed("RangeValuePattern::SetValue", e))
+                        },
+                    );
                 }
             }
             if let Ok(pat) = el
                 .GetCurrentPattern(UIA_ValuePatternId)
                 .and_then(|u| u.cast::<IUIAutomationValuePattern>())
             {
-                let before = pat
-                    .CurrentValue()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let bstr = BSTR::from(value);
-                pat.SetValue(&bstr).map_err(|e| {
-                    HandsError::new(
-                        Code::ActionFailed,
-                        format!("ValuePattern::SetValue failed: {e}"),
-                    )
-                    .retry(Retry::Never)
-                })?;
-                let after = pat
-                    .CurrentValue()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                return Ok((before, after));
+                return observe_change(
+                    || pat.CurrentValue().ok().map(|b| b.to_string()),
+                    |_| {
+                        let bstr = BSTR::from(value);
+                        check()?;
+                        pat.SetValue(&bstr)
+                            .map_err(|e| action_failed("ValuePattern::SetValue", e))
+                    },
+                );
             }
         }
         Err(HandsError::new(
@@ -1522,6 +1674,7 @@ impl Backend for Win32Backend {
     }
 
     fn type_text(&self, elem: &ElemId, text: &str) -> HResult<(String, String)> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
         unsafe {
@@ -1529,19 +1682,16 @@ impl Backend for Win32Backend {
                 .GetCurrentPattern(UIA_ValuePatternId)
                 .and_then(|u| u.cast::<IUIAutomationValuePattern>())
             {
-                let before = pat
-                    .CurrentValue()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let combined = format!("{before}{text}");
-                let bstr = BSTR::from(combined.as_str());
-                if pat.SetValue(&bstr).is_ok() {
-                    let after = pat
-                        .CurrentValue()
-                        .map(|b| b.to_string())
-                        .unwrap_or_default();
-                    return Ok((before, after));
-                }
+                return observe_change(
+                    || pat.CurrentValue().ok().map(|b| b.to_string()),
+                    |before| {
+                        let combined = format!("{before}{text}");
+                        let bstr = BSTR::from(combined.as_str());
+                        check()?;
+                        pat.SetValue(&bstr)
+                            .map_err(|e| action_failed("ValuePattern::SetValue", e))
+                    },
+                );
             }
             // Fallback: background WM_CHAR targeting the control's own HWND when available.
             // Verify readable value or TextPattern BEFORE mutating the control so we never blind-type.
@@ -1563,6 +1713,7 @@ impl Backend for Win32Backend {
                 .filter(|nh| !nh.0.is_null())
                 .unwrap_or_else(|| to_hwnd(elem.hwnd));
             for unit in text.encode_utf16() {
+                check()?;
                 PostMessageW(h, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(|e| {
                     HandsError::new(
                         Code::PermissionDenied,
@@ -1589,6 +1740,7 @@ impl Backend for Win32Backend {
     }
 
     fn press_keys(&self, elem: &ElemId, keys: &[KeySpec]) -> HResult<PressOutcome> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
         let before_val = unsafe {
@@ -1613,10 +1765,10 @@ impl Backend for Win32Backend {
                     el.GetCurrentPattern(UIA_InvokePatternId)
                         .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
                 } {
-                    if unsafe { pat.Invoke() }.is_ok() {
-                        actions.push("invoke".into());
-                        continue;
-                    }
+                    check()?;
+                    unsafe { pat.Invoke() }.map_err(|e| action_failed("Invoke", e))?;
+                    actions.push("invoke".into());
+                    continue;
                 }
             }
             if no_mods && k.key == "space" {
@@ -1624,10 +1776,10 @@ impl Backend for Win32Backend {
                     el.GetCurrentPattern(UIA_TogglePatternId)
                         .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
                 } {
-                    if unsafe { pat.Toggle() }.is_ok() {
-                        actions.push("toggle".into());
-                        continue;
-                    }
+                    check()?;
+                    unsafe { pat.Toggle() }.map_err(|e| action_failed("Toggle", e))?;
+                    actions.push("toggle".into());
+                    continue;
                 }
             }
             if no_mods && k.key == "backspace" {
@@ -1635,15 +1787,16 @@ impl Backend for Win32Backend {
                     el.GetCurrentPattern(UIA_ValuePatternId)
                         .and_then(|u| u.cast::<IUIAutomationValuePattern>())
                 } {
-                    if let Ok(cur) = unsafe { pat.CurrentValue() } {
-                        let mut s = cur.to_string();
-                        s.pop();
-                        let bstr = BSTR::from(s.as_str());
-                        if unsafe { pat.SetValue(&bstr) }.is_ok() {
-                            actions.push("backspace".into());
-                            continue;
-                        }
-                    }
+                    let mut s = unsafe { pat.CurrentValue() }
+                        .map_err(|_| unverified("could not read the control before backspace"))?
+                        .to_string();
+                    s.pop();
+                    let bstr = BSTR::from(s.as_str());
+                    check()?;
+                    unsafe { pat.SetValue(&bstr) }
+                        .map_err(|e| action_failed("ValuePattern::SetValue", e))?;
+                    actions.push("backspace".into());
+                    continue;
                 }
             }
             // Background PostMessageW cannot synthesize global modifier chords reliably.
@@ -1668,6 +1821,7 @@ impl Backend for Win32Backend {
                         ch
                     };
                     for unit in ch.to_string().encode_utf16() {
+                        check()?;
                         PostMessageW(h, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).map_err(
                             |e| {
                                 HandsError::new(
@@ -1679,7 +1833,8 @@ impl Backend for Win32Backend {
                         )?;
                     }
                     actions.push(k.raw.clone());
-                } else if let Some(vk) = key_to_vk(&k.key) {
+                } else if let Some(vk) = guard::key_to_vk(&k.key) {
+                    check()?;
                     PostMessageW(h, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1)).map_err(|e| {
                         HandsError::new(
                             Code::PermissionDenied,
@@ -1717,7 +1872,8 @@ impl Backend for Win32Backend {
                 .ok()
                 .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()))
         };
-        let changed = before_val != after_val;
+        let changed =
+            matches!((&before_val, &after_val), (Some(before), Some(after)) if before != after);
         Ok(PressOutcome {
             value: after_val,
             changed,
@@ -1727,6 +1883,7 @@ impl Backend for Win32Backend {
     }
 
     fn toggle_element(&self, elem: &ElemId) -> HResult<(bool, bool, String)> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
         unsafe {
@@ -1734,46 +1891,40 @@ impl Backend for Win32Backend {
                 .GetCurrentPattern(UIA_TogglePatternId)
                 .and_then(|u| u.cast::<IUIAutomationTogglePattern>())
             {
-                let before = pat
-                    .CurrentToggleState()
-                    .map(|s| s == ToggleState_On)
-                    .unwrap_or(false);
-                pat.Toggle().map_err(|e| {
-                    HandsError::new(
-                        Code::ActionFailed,
-                        format!("TogglePattern::Toggle failed: {e}"),
-                    )
-                    .retry(Retry::Never)
-                })?;
-                let after = pat
-                    .CurrentToggleState()
-                    .map(|s| s == ToggleState_On)
-                    .unwrap_or(!before);
+                let (before, after) = observe_change(
+                    || {
+                        let state = pat.CurrentToggleState().ok()?;
+                        if state == ToggleState_On {
+                            Some(true)
+                        } else if state == ToggleState_Off {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    },
+                    |_| {
+                        check()?;
+                        pat.Toggle().map_err(|e| action_failed("Toggle", e))
+                    },
+                )?;
                 return Ok((before, after, "uia_toggle".into()));
             }
             if let Ok(pat) = el
                 .GetCurrentPattern(UIA_ExpandCollapsePatternId)
                 .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
             {
-                let before = pat
-                    .CurrentExpandCollapseState()
-                    .map(|s| {
-                        s == ExpandCollapseState_Expanded
-                            || s == ExpandCollapseState_PartiallyExpanded
-                    })
-                    .unwrap_or(false);
-                let res = if before { pat.Collapse() } else { pat.Expand() };
-                res.map_err(|e| {
-                    HandsError::new(Code::ActionFailed, format!("ExpandCollapse failed: {e}"))
-                        .retry(Retry::Never)
-                })?;
-                let after = pat
-                    .CurrentExpandCollapseState()
-                    .map(|s| {
-                        s == ExpandCollapseState_Expanded
-                            || s == ExpandCollapseState_PartiallyExpanded
-                    })
-                    .unwrap_or(!before);
+                let (before, after) = observe_change(
+                    || expanded(&pat),
+                    |before| {
+                        check()?;
+                        if *before {
+                            pat.Collapse()
+                        } else {
+                            pat.Expand()
+                        }
+                        .map_err(|e| action_failed("ExpandCollapse", e))
+                    },
+                )?;
                 return Ok((before, after, "uia_expand_collapse".into()));
             }
         }
@@ -1784,96 +1935,99 @@ impl Backend for Win32Backend {
         .retry(Retry::Never))
     }
 
+    fn expand_menu(&self, elem: &ElemId) -> HResult<bool> {
+        let check = self.action_guard(elem.hwnd);
+        let el = resolve_uia_element(self.uia()?, elem)?;
+        let pat = unsafe { el.GetCurrentPattern(UIA_ExpandCollapsePatternId) }
+            .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            .map_err(|_| HandsError::new(Code::NotSupported, "menu item has no submenu"))?;
+        set_expanded(&pat, true, &check)
+    }
+
+    fn collapse_menu(&self, elem: &ElemId) -> HResult<()> {
+        let check = self.action_guard(elem.hwnd);
+        let el = resolve_uia_element(self.uia()?, elem)?;
+        let pat = unsafe { el.GetCurrentPattern(UIA_ExpandCollapsePatternId) }
+            .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            .map_err(|_| HandsError::new(Code::NotSupported, "menu item has no submenu"))?;
+        set_expanded(&pat, false, &check).map(|_| ())
+    }
+
     fn select_option(&self, elem: &ElemId, option: &str) -> HResult<(String, bool, String)> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         let el = resolve_uia_element(state, elem)?;
-        let mut expanded_here = false;
-        unsafe {
-            if let Ok(exp) = el
-                .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
-            {
-                if exp
-                    .CurrentExpandCollapseState()
-                    .is_ok_and(|s| s == ExpandCollapseState_Collapsed)
-                {
-                    let _ = exp.Expand();
-                    expanded_here = true;
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-            }
-        }
-        let sub = self.walk_tree(elem.hwnd, Some(elem), 6, 1000)?;
-        let needle = option.trim().to_lowercase();
-        let found = sub.nodes.iter().skip(1).find(|n| {
-            let nm = n.info.name.trim().to_lowercase();
-            let val = n.info.value.as_deref().unwrap_or("").trim().to_lowercase();
-            nm == needle || val == needle || nm.contains(&needle)
-        });
-        let Some(item) = found else {
-            if expanded_here {
-                unsafe {
-                    if let Ok(exp) = el
-                        .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                        .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
-                    {
-                        let _ = exp.Collapse();
-                    }
-                }
-            }
-            return Err(HandsError::new(
-                Code::NotSupported,
-                format!("no option matching \"{option}\" found under element"),
-            )
-            .retry(Retry::Safe));
+        let expander = unsafe { el.GetCurrentPattern(UIA_ExpandCollapsePatternId) }
+            .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            .ok();
+        let expanded_here = if let Some(exp) = &expander {
+            set_expanded(exp, true, &check)?
+        } else {
+            false
         };
-        let item_el = resolve_uia_element(state, &item.info.id)?;
-        let how = unsafe {
-            if let Ok(sel) = item_el
-                .GetCurrentPattern(UIA_SelectionItemPatternId)
-                .and_then(|u| u.cast::<IUIAutomationSelectionItemPattern>())
+        let select = || {
+            if expanded_here {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            const DEPTH: usize = 30;
+            const LIMIT: usize = 6000;
+            let sub = self.walk_tree(elem.hwnd, Some(elem), DEPTH, LIMIT)?;
+            if sub.nodes.len() >= LIMIT
+                || sub
+                    .nodes
+                    .iter()
+                    .any(|n| n.info.id.tree_path.len() >= elem.tree_path.len() + DEPTH)
             {
-                sel.Select().map_err(|e| {
-                    HandsError::new(
-                        Code::ActionFailed,
-                        format!("SelectionItemPattern::Select failed: {e}"),
-                    )
-                    .retry(Retry::Never)
-                })?;
-                "uia_selection_item"
-            } else if let Ok(inv) = item_el
-                .GetCurrentPattern(UIA_InvokePatternId)
-                .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
-            {
-                inv.Invoke().map_err(|e| {
-                    HandsError::new(Code::ActionFailed, format!("Invoke failed: {e}"))
-                        .retry(Retry::Never)
-                })?;
-                "uia_invoke"
-            } else {
                 return Err(HandsError::new(
-                    Code::NotSupported,
-                    "matching option supports neither SelectionItemPattern nor InvokePattern",
+                    Code::AmbiguousTarget,
+                    "cannot verify a unique option in a truncated list",
                 )
                 .retry(Retry::Never));
             }
-        };
-        if expanded_here {
-            unsafe {
-                if let Ok(exp) = el
-                    .GetCurrentPattern(UIA_ExpandCollapsePatternId)
-                    .and_then(|u| u.cast::<IUIAutomationExpandCollapsePattern>())
+            let item = choose_option(&sub, option)?;
+            let item_el = resolve_uia_element(state, &item.id)?;
+            let (how, selected) = unsafe {
+                if let Ok(sel) = item_el
+                    .GetCurrentPattern(UIA_SelectionItemPatternId)
+                    .and_then(|u| u.cast::<IUIAutomationSelectionItemPattern>())
                 {
-                    let _ = exp.Collapse();
+                    check()?;
+                    sel.Select()
+                        .map_err(|e| action_failed("SelectionItemPattern::Select", e))?;
+                    (
+                        "uia_selection_item",
+                        sel.CurrentIsSelected().ok().map(|v| v.as_bool()),
+                    )
+                } else if let Ok(inv) = item_el
+                    .GetCurrentPattern(UIA_InvokePatternId)
+                    .and_then(|u| u.cast::<IUIAutomationInvokePattern>())
+                {
+                    check()?;
+                    inv.Invoke().map_err(|e| action_failed("Invoke", e))?;
+                    ("uia_invoke", None)
+                } else {
+                    return Err(HandsError::new(
+                        Code::NotSupported,
+                        "matching option supports neither SelectionItemPattern nor InvokePattern",
+                    )
+                    .retry(Retry::Never));
                 }
+            };
+            let shown = verified_selection(item, selected, || {
+                self.probe_element(elem).ok().and_then(|i| i.value)
+            })?;
+            Ok((shown, true, how.into()))
+        };
+        let result = select();
+        if let Some(exp) = expander.filter(|_| expanded_here) {
+            // Clean up our own expansion on both success and error, unless
+            // the user or cancellation has taken back control.
+            let cleanup = set_expanded(&exp, false, &check);
+            if result.is_ok() {
+                cleanup?;
             }
         }
-        let shown = self
-            .probe_element(elem)
-            .ok()
-            .and_then(|i| i.value.filter(|v| !v.is_empty()).or(Some(i.name)))
-            .unwrap_or_else(|| item.info.name.clone());
-        Ok((shown, true, how.into()))
+        result
     }
 
     fn scroll_element(
@@ -1882,6 +2036,7 @@ impl Backend for Win32Backend {
         direction: &str,
         amount: i64,
     ) -> HResult<(String, bool)> {
+        let check = self.action_guard(elem.hwnd);
         let state = self.uia()?;
         // Keep the original control for the wheel fallback when no ancestor supports ScrollPattern.
         let el = resolve_uia_element(state, elem)?;
@@ -1912,13 +2067,6 @@ impl Backend for Win32Backend {
                 _ => (ScrollAmount_NoAmount, ScrollAmount_NoAmount),
             };
             let vertical = direction == "up" || direction == "down";
-            let before = unsafe {
-                if vertical {
-                    pat.CurrentVerticalScrollPercent().unwrap_or(0.0)
-                } else {
-                    pat.CurrentHorizontalScrollPercent().unwrap_or(0.0)
-                }
-            };
             let (large_h, large_v) = match direction {
                 "up" => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
                 "down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
@@ -1932,18 +2080,24 @@ impl Backend for Win32Backend {
             } else {
                 (h_amt, v_amt)
             };
-            for _ in 0..steps.max(1) {
-                unsafe {
-                    let _ = pat.Scroll(sh, sv);
-                }
-            }
-            let after = unsafe {
-                if vertical {
-                    pat.CurrentVerticalScrollPercent().unwrap_or(before)
-                } else {
-                    pat.CurrentHorizontalScrollPercent().unwrap_or(before)
-                }
-            };
+            let (before, after) = observe_change(
+                || unsafe {
+                    let percent = if vertical {
+                        pat.CurrentVerticalScrollPercent()
+                    } else {
+                        pat.CurrentHorizontalScrollPercent()
+                    }
+                    .ok()?;
+                    (0.0..=100.0).contains(&percent).then_some(percent)
+                },
+                |_| {
+                    for _ in 0..steps.max(1) {
+                        check()?;
+                        unsafe { pat.Scroll(sh, sv) }.map_err(|e| action_failed("Scroll", e))?;
+                    }
+                    Ok(())
+                },
+            )?;
             let changed = (after - before).abs() > 1e-4;
             return Ok((format!("{}%", format_number(after)), changed));
         }
@@ -1969,6 +2123,7 @@ impl Backend for Win32Backend {
         let rect = window_rect(h).unwrap_or((0, 0, 200, 200));
         let lp = make_lparam(rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
         unsafe {
+            check()?;
             PostMessageW(h, msg, wparam, lp).map_err(|e| {
                 HandsError::new(
                     Code::PermissionDenied,
@@ -1977,7 +2132,9 @@ impl Backend for Win32Backend {
                 .retry(Retry::Never)
             })?;
         }
-        Ok((format!("{direction}:{amount}"), true))
+        Err(unverified(
+            "wheel message posted without a readable scroll position",
+        ))
     }
 
     fn drag_points(
@@ -1989,6 +2146,7 @@ impl Backend for Win32Backend {
         y2: i32,
         steps: i32,
     ) -> HResult<String> {
+        let check = self.action_guard(hwnd);
         let top = to_hwnd(hwnd);
         let steps = steps.clamp(1, 100);
         unsafe {
@@ -2009,6 +2167,7 @@ impl Backend for Win32Backend {
             } else {
                 (sx + (x2 - x), sy + (y2 - y))
             };
+            check()?;
             PostMessageW(
                 h,
                 WM_LBUTTONDOWN,
@@ -2022,25 +2181,23 @@ impl Backend for Win32Backend {
                 )
                 .retry(Retry::Never)
             })?;
-            for i in 1..=steps {
+            let mut last = make_lparam(sx, sy);
+            let movement = (1..=steps).try_for_each(|i| {
+                check()?;
                 let t = i as f64 / steps as f64;
                 let mx = sx + ((ex - sx) as f64 * t).round() as i32;
                 let my = sy + ((ey - sy) as f64 * t).round() as i32;
-                let _ = PostMessageW(
-                    h,
-                    WM_MOUSEMOVE,
-                    WPARAM(MK_LBUTTON_FLAG),
-                    make_lparam(mx, my),
-                );
+                let pos = make_lparam(mx, my);
+                PostMessageW(h, WM_MOUSEMOVE, WPARAM(MK_LBUTTON_FLAG), pos)
+                    .map_err(|e| action_failed("PostMessageW drag move", e))?;
+                last = pos;
                 std::thread::sleep(Duration::from_millis(8));
-            }
-            PostMessageW(h, WM_LBUTTONUP, WPARAM(0), make_lparam(ex, ey)).map_err(|e| {
-                HandsError::new(
-                    Code::ActionFailed,
-                    format!("PostMessageW drag end failed: {e}"),
-                )
-                .retry(Retry::Never)
-            })?;
+                Ok(())
+            });
+            // Release at the last delivered point even when the loop stopped early.
+            PostMessageW(h, WM_LBUTTONUP, WPARAM(0), last)
+                .map_err(|e| action_failed("PostMessageW drag end", e))?;
+            movement?;
         }
         Ok("post_message_drag".into())
     }
@@ -2152,7 +2309,13 @@ impl Backend for Win32Backend {
         }
     }
 
-    fn open_app(&self, app: &str, targets: &[String], mode: Mode) -> HResult<LaunchResult> {
+    fn open_app(
+        &self,
+        app: &str,
+        targets: &[String],
+        mode: Mode,
+        wait: std::time::Duration,
+    ) -> HResult<LaunchResult> {
         let settings = crate::access::settings();
         let explicitly_listed = settings
             .apps
@@ -2192,7 +2355,7 @@ impl Backend for Win32Backend {
         }
 
         let prev_fg = unsafe { GetForegroundWindow() };
-        let existing = self.list_windows().unwrap_or_default();
+        let existing = self.list_windows()?;
         let had: HashSet<i64> = existing.iter().map(|w| w.hwnd).collect();
         let had_pids: HashSet<u32> = existing.iter().map(|w| w.pid).collect();
 
@@ -2210,6 +2373,7 @@ impl Backend for Win32Backend {
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
+        check_access(&settings)?;
         let pid = unsafe {
             CreateProcessW(
                 PCWSTR(app_wide.as_ptr()),
@@ -2246,12 +2410,13 @@ impl Backend for Win32Backend {
             }
         };
 
-        let deadline = Instant::now() + Duration::from_secs(7);
+        let deadline = Instant::now() + wait;
         let mut found: Option<WinInfo> = None;
         let mut focus_changed = false;
         let mut focus_returned = false;
 
         while Instant::now() < deadline {
+            check_access(&settings)?;
             unsafe {
                 let cur_fg = GetForegroundWindow();
                 let cur_fg_id = cur_fg.0 as i64;
@@ -2279,9 +2444,12 @@ impl Backend for Win32Backend {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(
+                Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
 
+        check_access(&settings)?;
         // One final focus restore check only if the newly launched app took foreground focus.
         unsafe {
             let cur_fg = GetForegroundWindow();
@@ -2318,11 +2486,13 @@ impl Backend for Win32Backend {
     }
 
     fn close_window(&self, hwnd: i64) -> HResult<()> {
+        let check = self.action_guard(hwnd);
         let h = to_hwnd(hwnd);
         unsafe {
             if !IsWindow(h).as_bool() {
                 return Ok(());
             }
+            check()?;
             PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(|e| {
                 HandsError::new(
                     Code::PermissionDenied,
@@ -2352,5 +2522,116 @@ impl Backend for Win32Backend {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_initial_value_read_never_calls_the_writer() {
+        let mut value = String::from("existing");
+        let error = observe_change(
+            || None::<String>,
+            |before| {
+                value = format!("{before}suffix");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, Code::Unverified);
+        assert_eq!(value, "existing");
+    }
+
+    #[test]
+    fn missing_state_before_or_after_mutation_cannot_verify_a_toggle() {
+        for initial in [None, Some(false), Some(true)] {
+            let mut readings = [initial, None].into_iter();
+            let mut calls = 0;
+            let error = observe_change(
+                || readings.next().flatten(),
+                |_| {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(calls, usize::from(initial.is_some()));
+            assert_eq!((error.code, error.retry), (Code::Unverified, Retry::Never));
+        }
+    }
+
+    #[test]
+    fn stable_identity_is_required_even_if_position_and_role_are_unchanged() {
+        let mut id = ElemId {
+            control_type: 42,
+            tree_path: vec![0, 2],
+            ..Default::default()
+        };
+        assert!(!matches_identity(&id, &[], Some(42)));
+        id.runtime_id = vec![1, 2];
+        assert!(!matches_identity(&id, &[1, 3], Some(42)));
+        assert!(!matches_identity(&id, &[1, 2], Some(43)));
+        assert!(matches_identity(&id, &[1, 2], Some(42)));
+    }
+
+    #[test]
+    fn selection_requires_a_unique_best_match_and_live_confirmation() {
+        let mut tree = UiTree::default();
+        for name in ["List", "Production Backup", "Production"] {
+            tree.nodes.push(UiNode {
+                info: ElemInfo {
+                    name: name.into(),
+                    enabled: true,
+                    patterns: PatternFlags(PatternFlags::SELECTION_ITEM),
+                    ..Default::default()
+                },
+                kids: Vec::new(),
+            });
+        }
+        let item = choose_option(&tree, "production").unwrap();
+        assert_eq!(item.name, "Production");
+        assert_eq!(
+            choose_option(&tree, "prod").unwrap_err().code,
+            Code::AmbiguousTarget
+        );
+        assert!(verified_selection(item, None, || None).is_err());
+        assert!(verified_selection(item, None, || Some("Production Backup".into())).is_err());
+        assert!(verified_selection(item, Some(false), || Some("Production".into())).is_err());
+        assert!(verified_selection(item, None, || Some("Production".into())).is_ok());
+        assert!(verified_selection(item, Some(true), || None).is_ok());
+        tree.nodes[2].info.enabled = false;
+        assert!(choose_option(&tree, "Production").is_err());
+        tree.nodes[2].info.enabled = true;
+        tree.nodes.push(tree.nodes[2].clone());
+        assert_eq!(
+            choose_option(&tree, "Production").unwrap_err().code,
+            Code::AmbiguousTarget
+        );
+    }
+
+    #[test]
+    fn repeated_actions_stop_on_owner_or_foreground_change() {
+        let mut fg = ForegroundState {
+            hwnd: 8,
+            pid: 2,
+            idle_ms: 0,
+        };
+        assert!(check_target(7, 1, 1, fg).is_ok());
+        assert_eq!(
+            check_target(7, 1, 9, fg).unwrap_err().code,
+            Code::WindowNotFound
+        );
+        fg.pid = 1;
+        assert_eq!(check_target(7, 1, 1, fg).unwrap_err().code, Code::InUse);
+        assert!(check_target(7, 1, 1, ForegroundState::default()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn empty_bstr_is_readable_but_a_missing_property_is_not() {
+        assert_eq!(variant_string(&VARIANT::from("")), Some(String::new()));
+        assert_eq!(variant_string(&VARIANT::default()), None);
     }
 }

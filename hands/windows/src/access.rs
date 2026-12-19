@@ -193,38 +193,55 @@ pub struct AgentProcess {
 
 /// Processes agents started on this machine, kept in the state folder across helper runs, as `pid start_time [scoped]`
 /// lines so a reused PID isn't confused with an earlier agent launch.
-pub struct AgentProcesses;
+pub enum AgentProcesses {
+    File(PathBuf),
+    Memory(std::cell::RefCell<String>),
+}
 
 impl AgentProcesses {
-    fn path() -> PathBuf {
-        state_dir().join("hands-agent-processes")
+    pub fn new() -> Self {
+        if cfg!(test) {
+            Self::Memory(Default::default())
+        } else {
+            Self::File(state_dir().join("hands-agent-processes"))
+        }
     }
 
-    pub fn load_with<F>(start_time: F) -> Vec<AgentProcess>
+    pub fn load_with<F>(&self, start_time: F) -> Vec<AgentProcess>
     where
         F: Fn(u32) -> Option<u64>,
     {
-        let text = fs::read_to_string(Self::path()).unwrap_or_default();
+        let text = match self {
+            Self::File(path) => fs::read_to_string(path).unwrap_or_default(),
+            Self::Memory(text) => text.borrow().clone(),
+        };
         parse_processes(&text)
             .into_iter()
             .filter(|p| start_time(p.pid) == Some(p.start))
             .collect()
     }
 
-    pub fn add_with<F>(pid: u32, scoped: bool, start_time: F)
+    pub fn add_with<F>(&self, pid: u32, scoped: bool, start_time: F)
     where
         F: Fn(u32) -> Option<u64>,
     {
         let Some(start) = start_time(pid) else {
             return;
         };
-        let mut all = Self::load_with(&start_time);
+        let mut all = self.load_with(&start_time);
         if !all.iter().any(|p| p.pid == pid && p.start == start) {
             all.push(AgentProcess { pid, start, scoped });
         }
-        let _ = fs::create_dir_all(state_dir());
         let text = format_processes(&all);
-        let _ = fs::write(Self::path(), text);
+        match self {
+            Self::File(path) => {
+                if let Some(dir) = path.parent() {
+                    let _ = fs::create_dir_all(dir);
+                }
+                let _ = fs::write(path, text);
+            }
+            Self::Memory(records) => *records.borrow_mut() = text,
+        }
     }
 
     /// The PIDs an agent under `mode` may use: an app started under Full Access isn't handed to a Default session.

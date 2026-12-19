@@ -179,7 +179,7 @@ pub fn all() -> Vec<Tool> {
             summary: "Send key actions to an element by ref in the background: prefers UIA patterns (Invoke, Value edit) and falls back to targeted PostMessageW WM_KEYDOWN/WM_CHAR/WM_KEYUP without SetForegroundWindow.",
             params: vec![
                 req("ref", Str, REF_HELP),
-                req("key", Str, "Key name with optional modifiers, like Return or ctrl+a; several keys separated by spaces (at most 64)."),
+                req("key", Str, "Key names like Return or BackSpace, or characters like shift+a. Separate up to 64 keys with spaces. Ctrl, Alt and Win chords are unsupported."),
                 p("wait", Int, WAIT_HELP),
             ],
         },
@@ -547,10 +547,7 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
     }
     if name == "press" {
         let keys = s("key").unwrap_or_default();
-        let n = keys.split_whitespace().count();
-        if n == 0 || n > 64 {
-            return Err(bad("key names 1 to 64 keys, separated by spaces"));
-        }
+        crate::guard::supported_keys(&keys)?;
     }
     if name == "run_steps" {
         let steps = out["steps"].as_array().cloned().unwrap_or_default();
@@ -587,13 +584,28 @@ pub fn check(name: &str, input: &Map<String, Value>) -> HResult<Map<String, Valu
 
 /// `x,y,width,height` in window points.
 pub fn parse_zoom(z: &str) -> HResult<(i32, i32, i32, i32)> {
-    let parts: Vec<i32> = z.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let parts = z
+        .split(',')
+        .map(|x| x.trim().parse::<i32>())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default();
     if parts.len() != 4 || parts[2] <= 0 || parts[3] <= 0 || parts[0] < 0 || parts[1] < 0 {
         return Err(bad(format!(
             "zoom is x,y,width,height in window points, like \"0,0,400,300\", not {z}"
         )));
     }
     Ok((parts[0], parts[1], parts[2], parts[3]))
+}
+
+/// Reject clipped crops so the advertised region and annotation mapping agree.
+pub fn zoom_in_window(z: &str, width: u32, height: u32) -> HResult<(i32, i32, i32, i32)> {
+    let (x, y, w, h) = parse_zoom(z)?;
+    if x as u32 + w as u32 > width || y as u32 + h as u32 > height {
+        return Err(bad(format!(
+            "zoom {z} is outside the window ({width}x{height} points)"
+        )));
+    }
+    Ok((x, y, w, h))
 }
 
 /// What an agent gets for `lend` or `return`: the person's verbs, never an agent's.
@@ -734,5 +746,24 @@ mod tests {
             &m(json!({"steps": [{"tool": "computer_click", "args": {"ref": "1"}}]}))
         )
         .is_ok());
+    }
+
+    #[test]
+    fn zoom_rejects_clipped_and_overflowing_regions_but_accepts_exact_edges() {
+        for region in [
+            "750,0,200,100",
+            "0,590,10,20",
+            "5,0,2147483647,1",
+            "0,0,1,1,extra",
+        ] {
+            assert_eq!(
+                zoom_in_window(region, 800, 600).unwrap_err().code,
+                Code::BadArguments
+            );
+        }
+        assert_eq!(
+            zoom_in_window("750,550,50,50", 800, 600).unwrap(),
+            (750, 550, 50, 50)
+        );
     }
 }

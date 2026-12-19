@@ -296,17 +296,25 @@ pub fn header(snapshot: &str, window: i64, title: &str, app: &str, refs: usize) 
     )
 }
 
-/// Indices of rows matching `query` (`|`-separated terms, any case, in role, name or value), with parents.
-pub fn query_filter(rows: &[Row], query: &str) -> Vec<usize> {
+/// Match the displayed and underlying UIA roles, name, or value. Ancestors are
+/// rendering context only and do not count as matches in wait_for.
+pub fn query_matcher(query: &str) -> impl Fn(&Row) -> bool {
     let terms: Vec<String> = query
         .split('|')
         .map(|t| t.trim().to_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    move |r| {
+        let hay = format!("{} {} {} {}", r.role, r.raw_role, r.name, r.value).to_lowercase();
+        terms.iter().any(|t| hay.contains(t))
+    }
+}
+
+pub fn query_filter(rows: &[Row], query: &str) -> Vec<usize> {
+    let matches = query_matcher(query);
     let mut keep = vec![false; rows.len()];
     for (i, r) in rows.iter().enumerate() {
-        let hay = format!("{} {} {} {}", r.role, r.raw_role, r.name, r.value).to_lowercase();
-        if terms.iter().any(|t| hay.contains(t)) {
+        if matches(r) {
             let mut up = Some(i);
             while let Some(j) = up {
                 keep[j] = true;

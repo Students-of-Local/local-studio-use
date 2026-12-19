@@ -1,5 +1,5 @@
 //! Thread-safe cancellation gate shared between the stdio reader thread and the worker executing
-//! a hands request. `notifications/cancelled` or `hands/stop` bumps the epoch immediately.
+//! a hands request. Only a global stop revokes all calls queued in the current epoch.
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -66,9 +66,6 @@ pub fn cancel_id(request_id: String) {
     if g.cancelled_ids.len() >= 256 {
         g.cancelled_ids.clear();
     }
-    if g.active.as_ref().and_then(|t| t.request_id.as_deref()) == Some(request_id.as_str()) {
-        EPOCH.fetch_add(1, Ordering::SeqCst);
-    }
     g.cancelled_ids.insert(request_id);
 }
 
@@ -87,4 +84,44 @@ pub fn is_current_cancelled() -> bool {
     tok.request_id
         .as_ref()
         .is_some_and(|id| g.cancelled_ids.contains(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_one_id_leaves_the_next_queued_request_live() {
+        // Keep this test in a separate process: the production gate is global.
+        const CHILD: &str = "LSC_CANCEL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cancel::tests::cancelling_one_id_leaves_the_next_queued_request_live",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let epoch = current_epoch();
+        let active = begin(Some("n:1".into()), Some(epoch));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(("n:2".to_string(), current_epoch())).unwrap();
+            cancel_id("n:1".into());
+        })
+        .join()
+        .unwrap();
+        assert!(is_current_cancelled());
+        end(&active);
+        let (id, queued_epoch) = rx.recv().unwrap();
+        let next = begin(Some(id), Some(queued_epoch));
+        assert!(!is_current_cancelled());
+        stop_all();
+        assert!(is_current_cancelled());
+        end(&next);
+    }
 }

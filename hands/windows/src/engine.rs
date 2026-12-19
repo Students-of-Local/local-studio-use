@@ -44,6 +44,7 @@ struct Snap {
 
 #[derive(Clone, Debug)]
 struct ScopedWin {
+    start_time: Option<u64>,
     win: WinInfo,
     scope: &'static str,
     kind: &'static str,
@@ -67,6 +68,7 @@ pub struct Engine<B: Backend> {
     clipboard: Option<String>,
     /// Windows this session opened, pinned to (pid, start_time, scoped) so HWND recycling or Full->Default narrowing never leaks ownership.
     opened: Vec<OpenedWin>,
+    processes: AgentProcesses,
     /// Optional mode override for deterministic unit tests.
     mode_override: Option<Mode>,
     seq: u64,
@@ -95,6 +97,10 @@ fn snapshot_id(seq: u64) -> String {
 
 fn arg_str(a: &Map<String, Value>, k: &str) -> Option<String> {
     a.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn launch_wait(a: &Map<String, Value>) -> Duration {
+    Duration::from_secs(arg_i(a, "wait").unwrap_or(7).clamp(0, 7) as u64)
 }
 
 fn arg_i(a: &Map<String, Value>, k: &str) -> Option<i64> {
@@ -134,6 +140,7 @@ impl<B: Backend> Engine<B> {
             last_rows: HashMap::new(),
             clipboard: None,
             opened: Vec::new(),
+            processes: AgentProcesses::new(),
             mode_override: None,
             seq: 0,
         }
@@ -145,10 +152,19 @@ impl<B: Backend> Engine<B> {
         self
     }
 
+    fn settings(&self) -> access::Settings {
+        match self.mode_override {
+            Some(mode) => access::Settings {
+                mode,
+                apps: vec![],
+                problem: None,
+            },
+            None => access::settings(),
+        }
+    }
+
     pub fn mode(&self) -> Mode {
-        let base = self
-            .mode_override
-            .unwrap_or_else(|| access::settings().mode);
+        let base = self.settings().mode;
         if self.connector {
             base.for_remote()
         } else {
@@ -176,7 +192,9 @@ impl<B: Backend> Engine<B> {
 
     fn all_windows(&self) -> HResult<Vec<ScopedWin>> {
         let mode = self.mode();
-        let started = AgentProcesses::load_with(|pid| self.backend.process_start_time(pid));
+        let started = self
+            .processes
+            .load_with(|pid| self.backend.process_start_time(pid));
         let mine = AgentProcesses::eligible(&started, mode);
         let raw = self.backend.list_windows()?;
         let fg = self.backend.foreground_state();
@@ -203,6 +221,7 @@ impl<B: Backend> Engine<B> {
             };
             let kind = if w.dialog { "dialog" } else { "window" };
             out.push(ScopedWin {
+                start_time: self.backend.process_start_time(w.pid),
                 win: w,
                 scope,
                 kind,
@@ -339,7 +358,7 @@ impl<B: Backend> Engine<B> {
             return Err(read_only("this action"));
         }
         let now = self.window(window, mode)?;
-        if now.win.pid != w.win.pid {
+        if now.win.pid != w.win.pid || now.start_time != w.start_time {
             return Err(HandsError::new(
                 Code::WindowNotFound,
                 format!("window {window} changed while the action waited"),
@@ -347,6 +366,19 @@ impl<B: Backend> Engine<B> {
             .next("windows", json!({})));
         }
         Ok(now)
+    }
+
+    /// A lookup can block while the person takes over or revokes access.
+    /// Never wait again or deliver to a replacement window after that lookup.
+    fn before_action(&self, w: &ScopedWin) -> HResult<()> {
+        let now = self.acting_window(w.win.hwnd, Some(0))?;
+        if now.win.pid != w.win.pid || now.start_time != w.start_time {
+            return Err(
+                HandsError::new(Code::WindowNotFound, "window changed during lookup")
+                    .next("windows", json!({})),
+            );
+        }
+        Ok(())
     }
 
     fn read_rows(
@@ -499,29 +531,32 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    fn pid_windows(&self, pid: u32) -> Vec<(i64, String, bool)> {
-        self.backend
+    fn opened_since(&self, pid: u32, before: &[WinInfo]) -> HResult<Vec<Value>> {
+        let old: HashSet<i64> = before
+            .iter()
+            .filter(|w| w.pid == pid)
+            .map(|w| w.hwnd)
+            .collect();
+        Ok(self
+            .backend
             .list_windows()
-            .unwrap_or_default()
+            .map_err(|_| {
+                HandsError::new(
+                    Code::ActionFailed,
+                    "action returned but checking for new windows failed",
+                )
+                .retry(Retry::Never)
+            })?
             .into_iter()
-            .filter(|w| w.pid == pid && pid != 0)
-            .map(|w| (w.hwnd, w.title, w.dialog))
-            .collect()
-    }
-
-    fn opened_since(&self, pid: u32, before: &[(i64, String, bool)]) -> Vec<Value> {
-        let old: HashSet<i64> = before.iter().map(|x| x.0).collect();
-        self.pid_windows(pid)
-            .into_iter()
-            .filter(|x| !old.contains(&x.0))
-            .map(|(hwnd, title, dialog)| {
+            .filter(|w| pid != 0 && w.pid == pid && !old.contains(&w.hwnd))
+            .map(|w| {
                 json!({
-                    "window": hwnd,
-                    "kind": if dialog { "dialog" } else { "window" },
-                    "title": title,
+                    "window": w.hwnd,
+                    "kind": if w.dialog { "dialog" } else { "window" },
+                    "title": w.title,
                 })
             })
-            .collect()
+            .collect())
     }
 
     fn observe_click_effect(
@@ -529,16 +564,16 @@ impl<B: Backend> Engine<B> {
         elem: &ElemId,
         pid: u32,
         before_info: Option<&ElemInfo>,
-        before_wins: &[(i64, String, bool)],
-    ) -> (Vec<Value>, &'static str) {
-        let opened = self.opened_since(pid, before_wins);
+        before_wins: &[WinInfo],
+    ) -> HResult<(Vec<Value>, &'static str)> {
+        let opened = self.opened_since(pid, before_wins)?;
         if !opened.is_empty() {
-            return (opened, "opened_surface");
+            return Ok((opened, "opened_surface"));
         }
         let Some(before) = before_info else {
-            return (vec![], "action_returned");
+            return Ok((vec![], "action_returned"));
         };
-        match self.backend.probe_element(elem) {
+        Ok(match self.backend.probe_element(elem) {
             Err(_) => (vec![], "element_gone"),
             Ok(after) => {
                 if !before.offscreen && after.offscreen {
@@ -555,7 +590,7 @@ impl<B: Backend> Engine<B> {
                     (vec![], "action_returned")
                 }
             }
-        }
+        })
     }
 
     fn target_json(w: &ScopedWin) -> Value {
@@ -615,7 +650,7 @@ impl<B: Backend> Engine<B> {
             "desktop": "win32",
             "windows": list,
         });
-        if let Some(p) = access::settings().problem {
+        if let Some(p) = self.settings().problem {
             data["settings_problem"] = json!(p);
         }
         Ok(Out::data(data))
@@ -863,24 +898,16 @@ impl<B: Backend> Engine<B> {
         annotate: bool,
     ) -> HResult<(Value, Vec<Value>)> {
         let (pw, ph) = w.win.rect.map(|r| (r.2, r.3)).unwrap_or((0, 0));
-        let zoom = match zoom {
-            Some(z) => {
-                let (x, y, zw, zh) = tools::parse_zoom(&z)?;
-                if pw > 0 && (x >= pw || y >= ph) {
-                    return Err(bad(format!(
-                        "zoom {z} is outside the window ({pw}x{ph} points)"
-                    )));
-                }
-                Some((x, y, zw, zh))
-            }
-            None => None,
-        };
         let img = self.backend.capture_window(w.win.hwnd)?;
-        let (points_w, points_h) = if pw > 0 {
+        let (points_w, points_h) = if pw > 0 && ph > 0 {
             (pw as u32, ph as u32)
         } else {
             (img.w, img.h)
         };
+        let zoom = zoom
+            .as_deref()
+            .map(|z| tools::zoom_in_window(z, points_w, points_h))
+            .transpose()?;
         let dir = access::shots_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| engine_err(format!("can't make {}: {e}", dir.display())))?;
@@ -1019,6 +1046,7 @@ impl<B: Backend> Engine<B> {
         let gone = arg_b(a, "gone");
         let text = arg_str(a, "text");
         let query = arg_str(a, "query");
+        let query_match = query.as_deref().map(rows::query_matcher);
         let role = arg_str(a, "role");
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
@@ -1054,16 +1082,7 @@ impl<B: Backend> Engine<B> {
                                 let hay = format!("{} {}", r.name, r.value).to_lowercase();
                                 return hay.contains(&needle);
                             }
-                            if let Some(q) = &query {
-                                let hay =
-                                    format!("{} {} {}", r.role, r.name, r.value).to_lowercase();
-                                return q
-                                    .split('|')
-                                    .map(|p| p.trim().to_lowercase())
-                                    .filter(|p| !p.is_empty())
-                                    .any(|p| hay.contains(&p));
-                            }
-                            true
+                            query_match.as_ref().is_none_or(|matches| matches(r))
                         });
                         let elapsed = started.elapsed().as_millis() as u64;
                         if gone {
@@ -1129,6 +1148,7 @@ impl<B: Backend> Engine<B> {
                 let r = arg_str(a, "ref").unwrap_or_default();
                 let (_, row, window) = self.resolve(&r)?;
                 let w = self.acting_window(window, wait)?;
+                self.before_action(&w)?;
                 let mut out = match name {
                     "click" => self.click_row(&row, &w, a)?,
                     "type" => self.type_text(&row, a)?,
@@ -1161,7 +1181,8 @@ impl<B: Backend> Engine<B> {
         }
         let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
         let before_info = self.backend.probe_element(&row.elem).ok();
-        let before_wins = self.pid_windows(w.win.pid);
+        let before_wins = self.backend.list_windows()?;
+        self.before_action(w)?;
         let method = if button == "right" {
             let Some((x, y, bw, bh)) = before_info.as_ref().and_then(|i| i.bounds) else {
                 return Err(not_supported(
@@ -1174,7 +1195,7 @@ impl<B: Backend> Engine<B> {
             self.backend.invoke_element(&row.elem, 1)?
         };
         let (opened, effect) =
-            self.observe_click_effect(&row.elem, w.win.pid, before_info.as_ref(), &before_wins);
+            self.observe_click_effect(&row.elem, w.win.pid, before_info.as_ref(), &before_wins)?;
         let mut out = json!({
             "action": "click",
             "verified": true,
@@ -1197,8 +1218,7 @@ impl<B: Backend> Engine<B> {
         let text = arg_str(a, "text").unwrap_or_default();
         let role = arg_str(a, "role");
         let all = self.read_rows(&w, 30, None, None)?;
-        let id = self.store_with_baseline(w.win.hwnd, all.clone(), None, true);
-        self.latest = Some(id.clone());
+        let id = self.store_with_baseline(w.win.hwnd, all.clone(), None, false);
         let t = text.trim().to_lowercase();
         let label = |r: &Row| {
             if r.name.is_empty() {
@@ -1333,6 +1353,7 @@ impl<B: Backend> Engine<B> {
             1 => {
                 let r = hits[0].clone();
                 let matched_ref = format!("@{id}:e{}", r.number);
+                self.before_action(&w)?;
                 let mut out = match name {
                     "type" => self.type_text(&r, a)?,
                     "set_value" => self.set_value(&r, &arg_str(a, "value").unwrap_or_default())?,
@@ -1389,17 +1410,16 @@ impl<B: Backend> Engine<B> {
         );
         let count = arg_i(a, "count").unwrap_or(1);
         let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
-        let before_wins = self.pid_windows(w.win.pid);
+        let before_wins = self.backend.list_windows()?;
         let hit = self.backend.element_at_point(w.win.hwnd, x, y)?;
+        self.before_action(&w)?;
         let method = if button == "left" {
             if let Some(el) = &hit {
                 if el.patterns.has(PatternFlags::INVOKE)
                     || el.patterns.has(PatternFlags::TOGGLE)
                     || el.patterns.has(PatternFlags::SELECTION_ITEM)
                 {
-                    self.backend
-                        .invoke_element(&el.id, count)
-                        .or_else(|_| self.backend.post_click_at(w.win.hwnd, x, y, "left", count))?
+                    self.backend.invoke_element(&el.id, count)?
                 } else {
                     self.backend
                         .post_click_at(w.win.hwnd, x, y, "left", count)?
@@ -1412,7 +1432,7 @@ impl<B: Backend> Engine<B> {
             self.backend
                 .post_click_at(w.win.hwnd, x, y, "right", count)?
         };
-        let opened = self.opened_since(w.win.pid, &before_wins);
+        let opened = self.opened_since(w.win.pid, &before_wins)?;
         let mut out = json!({
             "action": "click_at",
             "at": {"x": x, "y": y},
@@ -1442,6 +1462,7 @@ impl<B: Backend> Engine<B> {
             arg_i(a, "y2").unwrap_or(0) as i32,
         );
         let steps = arg_i(a, "steps").unwrap_or(8).clamp(1, 100) as i32;
+        self.before_action(&w)?;
         let method = self.backend.drag_points(w.win.hwnd, x, y, x2, y2, steps)?;
         Ok(json!({
             "action": "drag",
@@ -1516,7 +1537,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn press(&self, row: &Row, keys: &str) -> HResult<Value> {
-        let specs = guard::parse_keys(keys)?;
+        let specs = guard::supported_keys(keys)?;
         let outcome = self.backend.press_keys(&row.elem, &specs)?;
         let mut evidence = json!({
             "kind": if outcome.changed { "value_readback" } else { "uia_or_background_message" },
@@ -1589,6 +1610,39 @@ impl<B: Backend> Engine<B> {
         }))
     }
 
+    /// Only descend through the current menu's structural wrappers. A matching
+    /// command below a sibling submenu or in an unrelated popup is never a hit.
+    fn menu_child(&self, hwnd: i64, parent: &ElemInfo, title: &str) -> HResult<Option<ElemInfo>> {
+        let tree = self.backend.walk_tree(hwnd, Some(&parent.id), 4, 500)?;
+        let Some(root) = tree.nodes.first() else {
+            return Ok(None);
+        };
+        let mut pending = root.kids.clone();
+        let mut found = None;
+        while let Some(i) = pending.pop() {
+            let node = &tree.nodes[i];
+            let info = &node.info;
+            if matches!(info.role.as_str(), "menuitem" | "menu" | "button")
+                && info.name.trim().eq_ignore_ascii_case(title)
+            {
+                if found.is_some() {
+                    return Err(HandsError::new(
+                        Code::AmbiguousTarget,
+                        format!("multiple menu items named {title}"),
+                    ));
+                }
+                found = Some(info.clone());
+            } else if !matches!(info.role.as_str(), "menuitem" | "button" | "menubar")
+                && (info.role != "menu"
+                    || info.name.is_empty()
+                    || info.name.eq_ignore_ascii_case(&parent.name))
+            {
+                pending.extend_from_slice(&node.kids);
+            }
+        }
+        Ok(found)
+    }
+
     fn menu(&self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
         let window = arg_i(a, "window").unwrap_or(0);
         let w = self.acting_window(window, wait)?;
@@ -1629,14 +1683,8 @@ impl<B: Backend> Engine<B> {
         });
         let mut first_hit: Option<ElemInfo> = None;
         for idx in bar_indices {
-            let sub = self
-                .backend
-                .walk_tree(w.win.hwnd, Some(&tree.nodes[idx].info.id), 4, 500)?;
-            if let Some(node) = sub.nodes.iter().skip(1).find(|n| {
-                (n.info.role == "menuitem" || n.info.role == "menu" || n.info.role == "button")
-                    && n.info.name.trim().eq_ignore_ascii_case(&path[0])
-            }) {
-                first_hit = Some(node.info.clone());
+            first_hit = self.menu_child(w.win.hwnd, &tree.nodes[idx].info, &path[0])?;
+            if first_hit.is_some() {
                 break;
             }
         }
@@ -1647,65 +1695,49 @@ impl<B: Backend> Engine<B> {
             ))
             .retry(Retry::Safe));
         };
-        let mut cur_elem = first_node.id.clone();
-        let mut last_info = first_node;
-        let mut expanded_stack: Vec<ElemId> = Vec::new();
-        for (depth, title) in path.iter().enumerate().skip(1) {
-            // Only expand an intermediate menu if it is not already expanded so we never toggle it closed.
-            if !last_info.expanded.unwrap_or(false) {
-                let _ = self.backend.invoke_element(&cur_elem, 1);
-                expanded_stack.push(cur_elem.clone());
-            }
-            let sub = self
-                .backend
-                .walk_tree(w.win.hwnd, Some(&cur_elem), 4, 500)?;
-            let mut found = sub
-                .nodes
-                .iter()
-                .skip(1)
-                .find(|n| {
-                    (n.info.role == "menuitem" || n.info.role == "menu" || n.info.role == "button")
-                        && n.info.name.trim().eq_ignore_ascii_case(title)
-                })
-                .map(|n| n.info.clone());
-            // Some Win32/UIA popups detach from the MenuItem into a window-rooted Menu node.
-            if found.is_none() {
-                if let Ok(full) = self.backend.walk_tree(w.win.hwnd, None, 8, 1000) {
-                    found = full
-                        .nodes
-                        .iter()
-                        .find(|n| {
-                            n.info.role == "menuitem"
-                                && n.info.name.trim().eq_ignore_ascii_case(title)
-                        })
-                        .map(|n| n.info.clone());
+        let mut expanded = Vec::new();
+        let result = (|| {
+            let mut current = first_node;
+            for (depth, title) in path.iter().enumerate().skip(1) {
+                if !current.enabled || !current.patterns.has(PatternFlags::EXPAND_COLLAPSE) {
+                    return Err(not_supported(format!(
+                        "{} is not an enabled submenu",
+                        path[..depth].join(" > ")
+                    )));
                 }
-            }
-            let Some(node) = found else {
-                // Collapse any menus we opened before returning the error.
-                for opened in expanded_stack.into_iter().rev() {
-                    let _ = self.backend.invoke_element(&opened, 1);
+                self.before_action(&w)?;
+                if self.backend.expand_menu(&current.id)? {
+                    expanded.push(current.id.clone());
                 }
-                let so_far = path[..depth].join(" > ");
+                current = self
+                    .menu_child(w.win.hwnd, &current, title)?
+                    .ok_or_else(|| {
+                        not_supported(format!(
+                            "no menu item {} under {}",
+                            rows::quoted(title),
+                            path[..depth].join(" > ")
+                        ))
+                        .retry(Retry::Safe)
+                    })?;
+            }
+            if !current.enabled {
                 return Err(not_supported(format!(
-                    "no menu item {} under {so_far}",
-                    rows::quoted(title),
-                ))
-                .retry(Retry::Safe));
-            };
-            cur_elem = node.id.clone();
-            last_info = node;
-        }
-        if !last_info.enabled {
-            for opened in expanded_stack.into_iter().rev() {
-                let _ = self.backend.invoke_element(&opened, 1);
+                    "{} is disabled right now",
+                    path.join(" > ")
+                )));
             }
-            return Err(not_supported(format!(
-                "{} is disabled right now",
-                path.join(" > ")
-            )));
+            self.before_action(&w)?;
+            self.backend.invoke_element(&current.id, 1)
+        })();
+        if result.is_err() {
+            for opened in expanded.iter().rev() {
+                if self.before_action(&w).is_err() {
+                    break;
+                }
+                let _ = self.backend.collapse_menu(opened);
+            }
         }
-        let method = self.backend.invoke_element(&cur_elem, 1)?;
+        let method = result?;
         Ok(json!({
             "action": "menu",
             "path": path.join(" > "),
@@ -1715,47 +1747,58 @@ impl<B: Backend> Engine<B> {
         }))
     }
 
+    fn act_step(&mut self, verb: &str, args: &Map<String, Value>) -> HResult<Value> {
+        // Clicks already observe surfaces immediately around their dispatch.
+        if matches!(verb, "wait_for" | "click" | "click_at") {
+            return self.act(verb, args);
+        }
+        let before = self.backend.list_windows()?;
+        let mut result = self.act(verb, args)?;
+        let pid = result["target"]["pid"]
+            .as_u64()
+            .ok_or_else(|| engine_err("missing target for window observation"))?
+            as u32;
+        let opened = self.opened_since(pid, &before)?;
+        if !opened.is_empty() {
+            result["opened"] = json!(opened);
+        }
+        Ok(result)
+    }
+
     fn run_steps(&mut self, a: &Map<String, Value>) -> HResult<Out> {
-        let steps = a
-            .get("steps")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let wait = arg_i(a, "wait");
+        let checked = tools::check("run_steps", a)?;
+        let steps = checked["steps"].as_array().expect("validated steps");
+        let wait = arg_i(&checked, "wait");
         let of = steps.len();
+        let mut prepared = Vec::with_capacity(of);
+        for step in steps {
+            let verb = tools::normalize(step["tool"].as_str().unwrap_or(""));
+            let mut args = tools::check(
+                &verb,
+                &step["args"].as_object().cloned().unwrap_or_default(),
+            )?;
+            if let Some(wv) = wait {
+                if tools::supports_wait(&verb) {
+                    args.entry("wait").or_insert(json!(wv));
+                }
+            }
+            // Preserve bare-row visibility checks before converting to full refs.
+            // Execution still probes the element again in case it became stale.
+            if let Some(r) = arg_str(&args, "ref").filter(|r| !r.trim().starts_with('@')) {
+                let (sid, row, _) = self.resolve(&r)?;
+                args.insert("ref".into(), json!(format!("@{sid}:e{}", row.number)));
+            }
+            prepared.push((verb, args));
+        }
         let mut results = vec![];
         let mut stopped: Option<String> = None;
         let mut last_window: Option<i64> = None;
-        for (i, step) in steps.iter().enumerate() {
+        for (i, (verb, args)) in prepared.into_iter().enumerate() {
             if cancel::is_current_cancelled() {
                 stopped = Some("cancelled by caller".into());
                 break;
             }
-            let verb = tools::normalize(step["tool"].as_str().unwrap_or(""));
-            let mut args = step
-                .get("args")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if let (Some(wv), false) = (wait, args.contains_key("wait")) {
-                if tools::supports_wait(&verb) {
-                    args.insert("wait".into(), json!(wv));
-                }
-            }
-            let args = match tools::check(&verb, &args) {
-                Ok(checked) => checked,
-                Err(e) => {
-                    results.push(json!({
-                        "step": i + 1,
-                        "tool": verb,
-                        "ok": false,
-                        "error": e.to_value()["error"].clone(),
-                    }));
-                    stopped = Some(format!("step {} failed", i + 1));
-                    break;
-                }
-            };
-            match self.act(&verb, &args) {
+            match self.act_step(&verb, &args) {
                 Ok(v) => {
                     last_window = v["target"]["window"].as_i64().or(last_window);
                     let verified = v["verified"].as_bool().unwrap_or(true);
@@ -1857,7 +1900,7 @@ impl<B: Backend> Engine<B> {
             )
             .suggest("Name the app's own executable instead."));
         }
-        let settings = access::settings();
+        let settings = self.settings();
         if mode != Mode::Full && !guard::is_startable_default(trimmed, trimmed, &settings.apps) {
             return Err(HandsError::new(
                 Code::NeedsLend,
@@ -1901,10 +1944,21 @@ impl<B: Backend> Engine<B> {
         {
             resolved_targets.push(handoff_target(t.as_str().unwrap_or(""))?);
         }
-        let launch = self.backend.open_app(trimmed, &resolved_targets, mode)?;
+        if cancel::is_current_cancelled() {
+            return Err(HandsError::new(Code::Timeout, "open cancelled"));
+        }
+        if self.mode() != mode {
+            return Err(HandsError::new(
+                Code::PermissionDenied,
+                "access changed before launch",
+            ));
+        }
+        let launch = self
+            .backend
+            .open_app(trimmed, &resolved_targets, mode, launch_wait(a))?;
         let scoped = mode != Mode::Full;
         let start_time = self.backend.process_start_time(launch.pid);
-        AgentProcesses::add_with(launch.pid, scoped, |pid| {
+        self.processes.add_with(launch.pid, scoped, |pid| {
             self.backend.process_start_time(pid)
         });
         let hwnd = launch.hwnd.ok_or_else(|| {
@@ -1966,6 +2020,7 @@ impl<B: Backend> Engine<B> {
                 ),
             ));
         }
+        self.before_action(&w)?;
         self.backend.close_window(id)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut closed = false;
@@ -2047,6 +2102,12 @@ mod tests {
         selected: RefCell<String>,
         scroll_pos: RefCell<i64>,
         last_action: RefCell<String>,
+        during_lookup: Option<&'static str>,
+        fail_double_click: bool,
+        raise_dialog: bool,
+        already_open: bool,
+        menu_changes: RefCell<Vec<&'static str>>,
+        value_window: RefCell<Option<i64>>,
     }
 
     impl MockBackend {
@@ -2074,6 +2135,42 @@ mod tests {
                 selected: RefCell::new("Alpha".into()),
                 scroll_pos: RefCell::new(0),
                 last_action: RefCell::new(String::new()),
+                during_lookup: None,
+                fail_double_click: false,
+                raise_dialog: false,
+                already_open: false,
+                menu_changes: RefCell::new(vec![]),
+                value_window: RefCell::new(None),
+            }
+        }
+
+        fn lookup_event(&self) {
+            match self.during_lookup {
+                Some("foreground") => {
+                    *self.fg.borrow_mut() = ForegroundState {
+                        hwnd: 1001,
+                        pid: 500,
+                        idle_ms: 0,
+                    }
+                }
+                Some("replace") => self.windows.borrow_mut()[0].pid = 501,
+                Some("stop") => {
+                    cancel::stop_all();
+                }
+                _ => {}
+            }
+        }
+
+        fn maybe_dialog(&self) {
+            if self.raise_dialog {
+                self.windows.borrow_mut().push(WinInfo {
+                    hwnd: 3333,
+                    pid: 500,
+                    title: "Confirm".into(),
+                    dialog: true,
+                    visible: true,
+                    ..Default::default()
+                });
             }
         }
 
@@ -2118,7 +2215,7 @@ mod tests {
                                 ..Default::default()
                             },
                             role: "edit".into(),
-                            name: "Editor".into(),
+                            name: "Subject".into(),
                             value: Some(self.value.borrow().clone()),
                             bounds: Some((10, 50, 400, 200)),
                             enabled: true,
@@ -2188,7 +2285,7 @@ mod tests {
                             role: "menuitem".into(),
                             name: "File".into(),
                             enabled: true,
-                            patterns: PatternFlags(PatternFlags::INVOKE),
+                            patterns: PatternFlags(PatternFlags::EXPAND_COLLAPSE),
                             ..Default::default()
                         },
                         kids: vec![7],
@@ -2210,7 +2307,15 @@ mod tests {
                     },
                 ],
             };
-            t.nodes[0].kids = vec![1, 2, 3, 4, 5];
+            let mut edit = t.nodes[6].clone();
+            edit.info.id.runtime_id = vec![1, 8];
+            edit.info.name = "Format".into();
+            edit.kids = vec![9];
+            let mut delete = t.nodes[7].clone();
+            delete.info.id.runtime_id = vec![1, 9];
+            delete.info.name = "Delete".into();
+            t.nodes[5].kids.push(8);
+            t.nodes.extend([edit, delete]);
             t
         }
     }
@@ -2248,12 +2353,16 @@ mod tests {
 
         fn walk_tree(
             &self,
-            _hwnd: i64,
+            hwnd: i64,
             root: Option<&ElemId>,
             _max_depth: usize,
             _max_nodes: usize,
         ) -> HResult<UiTree> {
-            let tree = self.make_tree();
+            self.lookup_event();
+            let mut tree = self.make_tree();
+            for node in &mut tree.nodes {
+                node.info.id.hwnd = hwnd;
+            }
             if let Some(r) = root {
                 if let Some(pos) = tree.nodes.iter().position(|n| n.info.id == *r) {
                     let mut sub = vec![tree.nodes[pos].clone()];
@@ -2277,18 +2386,47 @@ mod tests {
             self.make_tree()
                 .nodes
                 .into_iter()
-                .find(|n| n.info.id == *elem)
+                .find(|n| n.info.id.runtime_id == elem.runtime_id)
                 .map(|n| n.info)
                 .ok_or_else(|| HandsError::new(Code::StaleRef, "gone"))
         }
 
         fn element_at_point(&self, _hwnd: i64, _x: i32, _y: i32) -> HResult<Option<ElemInfo>> {
+            self.lookup_event();
             Ok(Some(self.make_tree().nodes[1].info.clone()))
         }
 
-        fn invoke_element(&self, elem: &ElemId, _count: i64) -> HResult<String> {
+        fn invoke_element(&self, elem: &ElemId, count: i64) -> HResult<String> {
             *self.last_action.borrow_mut() = format!("invoke:{:?}", elem.runtime_id);
+            if count == 2 && self.fail_double_click {
+                return Err(HandsError::new(
+                    Code::ActionFailed,
+                    "second invocation failed",
+                ));
+            }
+            self.maybe_dialog();
             Ok("uia_invoke".into())
+        }
+
+        fn expand_menu(&self, elem: &ElemId) -> HResult<bool> {
+            assert!(self
+                .probe_element(elem)?
+                .patterns
+                .has(PatternFlags::EXPAND_COLLAPSE));
+            if self.already_open {
+                return Ok(false);
+            }
+            self.menu_changes.borrow_mut().push("expand");
+            Ok(true)
+        }
+
+        fn collapse_menu(&self, elem: &ElemId) -> HResult<()> {
+            assert!(self
+                .probe_element(elem)?
+                .patterns
+                .has(PatternFlags::EXPAND_COLLAPSE));
+            self.menu_changes.borrow_mut().push("collapse");
+            Ok(())
         }
 
         fn post_click_at(
@@ -2303,7 +2441,8 @@ mod tests {
             Ok("post_message".into())
         }
 
-        fn set_value(&self, _elem: &ElemId, value: &str) -> HResult<(String, String)> {
+        fn set_value(&self, elem: &ElemId, value: &str) -> HResult<(String, String)> {
+            *self.value_window.borrow_mut() = Some(elem.hwnd);
             let before = self.value.borrow().clone();
             *self.value.borrow_mut() = value.to_string();
             Ok((before, value.to_string()))
@@ -2318,6 +2457,9 @@ mod tests {
 
         fn press_keys(&self, _elem: &ElemId, keys: &[KeySpec]) -> HResult<PressOutcome> {
             let before = self.value.borrow().clone();
+            if keys.iter().any(|k| k.key == "return") {
+                self.maybe_dialog();
+            }
             if keys.iter().any(|k| k.key == "backspace") {
                 self.value.borrow_mut().pop();
             }
@@ -2377,7 +2519,13 @@ mod tests {
             })
         }
 
-        fn open_app(&self, app: &str, _targets: &[String], _mode: Mode) -> HResult<LaunchResult> {
+        fn open_app(
+            &self,
+            app: &str,
+            _targets: &[String],
+            _mode: Mode,
+            _wait: std::time::Duration,
+        ) -> HResult<LaunchResult> {
             let hwnd = 2002;
             self.windows.borrow_mut().push(WinInfo {
                 hwnd,
@@ -2411,6 +2559,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn launch_wait_respects_short_deadlines_and_caps_long_ones() {
+        assert_eq!(launch_wait(&map(json!({}))), Duration::from_secs(7));
+        for (input, seconds) in [(0, 0), (1, 1), (7, 7), (8, 7)] {
+            assert_eq!(
+                launch_wait(&map(json!({"wait": input}))),
+                Duration::from_secs(seconds)
+            );
+        }
+    }
+
     fn map(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
     }
@@ -2427,7 +2586,7 @@ mod tests {
             .text
             .unwrap();
         assert!(snap.contains("[1] button \"Save\""));
-        assert!(snap.contains("[2] textfield \"Editor\" =\"hello\""));
+        assert!(snap.contains("[2] textfield \"Subject\" =\"hello\""));
 
         let typed = eng
             .run("type", &map(json!({"ref": "2", "text": " world"})))
@@ -2442,7 +2601,7 @@ mod tests {
             .unwrap()
             .text
             .unwrap();
-        assert!(diff_snap.contains("~ [2] textfield \"Editor\" =\"hello world\""));
+        assert!(diff_snap.contains("~ [2] textfield \"Subject\" =\"hello world\""));
 
         let toggled = eng.run("toggle", &map(json!({"ref": "3"}))).unwrap_err();
         assert_eq!(toggled.code, Code::StaleBareRow);
@@ -2577,12 +2736,216 @@ mod tests {
         assert_eq!(item_err.code, Code::NotSupported);
 
         // Narrowing from Full to Default must not leak ownership of a Full-opened window.
+        let full = eng.run("windows", &map(json!({}))).unwrap().data.unwrap();
+        assert!(full["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == wid));
         eng.mode_override = Some(Mode::Default);
         let wins = eng.run("windows", &map(json!({}))).unwrap().data.unwrap();
         let list = wins["windows"].as_array().unwrap();
         assert!(
-            !list.iter().any(|w| w["window"] == json!(wid)),
+            !list.iter().any(|w| w["id"] == wid),
             "Full-opened window must not remain owned after narrowing to Default"
         );
+    }
+
+    #[test]
+    fn lookup_must_not_outlive_background_access_or_window_identity() {
+        for (verb, args) in [
+            ("set_value", json!({"label":"Subject", "value":"changed"})),
+            ("click", json!({"text":"Save"})),
+            ("click_at", json!({"x":10,"y":10})),
+            ("menu", json!({"path":"File > New"})),
+        ] {
+            for (event, expected) in [
+                ("foreground", Code::InUse),
+                ("replace", Code::WindowNotFound),
+            ] {
+                let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+                eng.backend.during_lookup = Some(event);
+                let mut args = map(args.clone());
+                args.insert("window".into(), json!(1001));
+                let err = eng.run(verb, &args).unwrap_err();
+                assert_eq!(err.code, expected, "{verb} after {event}");
+                assert!(eng.backend.last_action.borrow().is_empty());
+                assert!(eng.backend.menu_changes.borrow().is_empty());
+                assert_eq!(*eng.backend.value.borrow(), "hello");
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_lookup_stops_delivery() {
+        // The cancellation epoch is shared by all requests in a helper process.
+        const CHILD: &str = "LSC_LOOKUP_CANCEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::tests::cancellation_during_lookup_stops_delivery",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let token = cancel::begin(Some("s:lookup".into()), None);
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        eng.backend.during_lookup = Some("stop");
+        let err = eng
+            .run(
+                "type",
+                &map(json!({"window":1001,"label":"Subject","text":"!"})),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, Code::Timeout);
+        assert_eq!(*eng.backend.value.borrow(), "hello");
+        cancel::end(&token);
+    }
+
+    #[test]
+    fn partial_double_click_never_replays_through_messages() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        eng.backend.fail_double_click = true;
+        let err = eng
+            .run(
+                "click_at",
+                &map(json!({"window":1001,"x":10,"y":10,"count":2})),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, Code::ActionFailed);
+        assert_eq!(*eng.backend.last_action.borrow(), "invoke:[1, 1]");
+    }
+
+    #[test]
+    fn menu_never_invokes_an_intermediate_leaf_or_another_branch() {
+        for path in ["File > New > Missing", "File > Delete"] {
+            for preopened in [true, false] {
+                let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+                eng.backend.already_open = preopened;
+                let err = eng
+                    .run("menu", &map(json!({"window":1001, "path":path})))
+                    .unwrap_err();
+                assert_eq!(err.code, Code::NotSupported);
+                assert!(eng.backend.last_action.borrow().is_empty());
+                let expected = if preopened {
+                    vec![]
+                } else {
+                    vec!["expand", "collapse"]
+                };
+                assert_eq!(*eng.backend.menu_changes.borrow(), expected);
+            }
+        }
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        eng.run(
+            "menu",
+            &map(json!({"window":1001, "path":"Format > Delete"})),
+        )
+        .unwrap();
+        assert_eq!(*eng.backend.last_action.borrow(), "invoke:[1, 9]");
+    }
+
+    #[test]
+    fn later_invalid_key_rejects_the_entire_batch() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        eng.run("snapshot", &map(json!({"window":1001}))).unwrap();
+        for key in [
+            "hyper+x",
+            "Return UnknownKey",
+            "ctrl+a",
+            "shift+Return",
+            "alt+F4",
+            "win+d",
+        ] {
+            let args = map(json!({"steps":[
+                {"tool":"set_value","args":{"ref":"2","value":"changed"}},
+                {"tool":"press","args":{"ref":"1","key":key}}
+            ]}));
+            assert!(tools::check("run_steps", &args).is_err(), "{key}");
+            assert!(eng.run("run_steps", &args).is_err(), "{key}");
+            assert_eq!(*eng.backend.value.borrow(), "hello");
+        }
+        assert!(guard::supported_keys("shift+a Return F12 tab").is_ok());
+    }
+
+    #[test]
+    fn a_new_dialog_stops_the_batch_after_menu_or_press() {
+        for step in [
+            json!({"tool":"menu","args":{"window":1001,"path":"File > New"}}),
+            json!({"tool":"press","args":{"ref":"1","key":"Return"}}),
+        ] {
+            let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+            eng.backend.raise_dialog = true;
+            eng.run("snapshot", &map(json!({"window":1001}))).unwrap();
+            let out = eng
+                .run(
+                    "run_steps",
+                    &map(json!({"steps":[step,
+                        {"tool":"set_value","args":{"ref":"2","value":"changed"}}
+                    ]})),
+                )
+                .unwrap()
+                .data
+                .unwrap();
+            assert_eq!(out["done"], 1);
+            assert_eq!(out["complete"], false);
+            assert_eq!(out["steps"][0]["opened"][0]["window"], 3333);
+            assert_eq!(out["steps"][0]["opened"][0]["kind"], "dialog");
+            assert_eq!(*eng.backend.value.borrow(), "hello");
+        }
+    }
+
+    #[test]
+    fn internal_text_lookups_cannot_redirect_bare_refs_across_windows() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        eng.run("open", &map(json!({"app":"notepad"}))).unwrap();
+        eng.run("snapshot", &map(json!({"window":1001}))).unwrap();
+        let original = eng.latest.clone();
+        eng.run("click", &map(json!({"window":2002,"text":"Save"})))
+            .unwrap();
+        assert_eq!(eng.latest, original);
+        assert!(!eng.last_rows.contains_key(&2002));
+        let out = eng
+            .run(
+                "run_steps",
+                &map(json!({"steps":[
+                    {"tool":"click","args":{"window":2002,"text":"Save"}},
+                    {"tool":"set_value","args":{"ref":2,"value":"changed"}}
+                ]})),
+            )
+            .unwrap()
+            .data
+            .unwrap();
+        assert_eq!(out["complete"], true);
+        assert_eq!(*eng.backend.value_window.borrow(), Some(1001));
+    }
+
+    #[test]
+    fn raw_role_query_matches_snapshot_and_wait_in_both_directions() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        let mut args = map(json!({"window":1001,"query":"edit"}));
+        let snapshot = eng.run("snapshot", &args).unwrap().text.unwrap();
+        assert!(snapshot.contains("textfield \"Subject\""));
+        args.insert("timeout_ms".into(), json!(50));
+        let found = eng.run("wait_for", &args).unwrap().data.unwrap();
+        assert_eq!(found["matched"]["role"], "textfield");
+        args.insert("gone".into(), json!(true));
+        assert_eq!(eng.run("wait_for", &args).unwrap_err().code, Code::Timeout);
+    }
+
+    #[test]
+    fn mock_launch_uses_an_isolated_registry_and_preserves_other_records() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        assert!(matches!(eng.processes, AgentProcesses::Memory(_)));
+        eng.processes.add_with(777, true, |_| Some(12345));
+        eng.run("open", &map(json!({"app":"notepad"}))).unwrap();
+        let all = eng.processes.load_with(|_| Some(12345));
+        assert_eq!(AgentProcesses::ids(&all, Mode::Full), vec![777, 700]);
+        assert_eq!(AgentProcesses::ids(&all, Mode::Default), vec![777]);
+        let other = Engine::new(false, MockBackend::new());
+        assert!(other.processes.load_with(|_| Some(12345)).is_empty());
     }
 }

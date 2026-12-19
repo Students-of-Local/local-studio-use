@@ -82,6 +82,14 @@ impl Backend for StubBackend {
         Err(Self::unsupported())
     }
 
+    fn expand_menu(&self, _elem: &ElemId) -> HResult<bool> {
+        Err(Self::unsupported())
+    }
+
+    fn collapse_menu(&self, _elem: &ElemId) -> HResult<()> {
+        Err(Self::unsupported())
+    }
+
     fn post_click_at(
         &self,
         _hwnd: i64,
@@ -138,7 +146,13 @@ impl Backend for StubBackend {
         Err(Self::unsupported())
     }
 
-    fn open_app(&self, _app: &str, _targets: &[String], _mode: Mode) -> HResult<LaunchResult> {
+    fn open_app(
+        &self,
+        _app: &str,
+        _targets: &[String],
+        _mode: Mode,
+        _wait: std::time::Duration,
+    ) -> HResult<LaunchResult> {
         Err(Self::unsupported())
     }
 
