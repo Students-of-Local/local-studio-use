@@ -401,15 +401,16 @@ extension HandsRouter {
         let titleBar = me.map { BackgroundAX.titleBarHeight($0.element, windowTop: server.frame.minY) } ?? 0
         // Windows that cannot be mapped count against the keys: one of them could take the key.
         let siblings = axWindows.mapped.filter { $0.id != w.id && !$0.minimized }.count + axWindows.unmapped
+        let front = frontPid()
         let facts = BackgroundFacts(
             kind: kind, app: w.app, pid: w.pid, window: w.id, scope: scope, pidIsAgentOwned: owned.contains(w.pid),
             windowOwnerPid: server.pid, axWindowResolved: me != nil, siblingWindows: siblings,
             condition: condition, hasSheetOrPanel: seen.panel || !seen.readable, focusedWindow: focus.window, focusedElementWindow: focus.elementWindow,
-            targetIsFront: frontPid() == w.pid, transports: BackgroundPoster.support,
+            targetIsFront: front == w.pid, transports: BackgroundPoster.support,
             block: BackgroundBreaker.shared.block(bundle: w.bundle, pid: w.pid, kind: kind), verifier: verifier,
             pointInsideWindow: path.allSatisfy { PointerPath.inside($0, size: size) },
             pointInTitleBar: path.contains { $0.y < titleBar }, focusedElementUnplaced: focus.unplaced,
-            onAgentWorkspace: agent != nil && live.workspace == agent)
+            onAgentWorkspace: agent != nil && live.workspace == agent, frontAppKnown: front != nil)
         return (facts, server.frame)
     }
 }
