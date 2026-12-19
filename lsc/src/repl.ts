@@ -145,8 +145,25 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 	process.once("SIGTERM", onSigInt);
 	if (opts.timeoutMs) timer = setTimeout(() => abort.abort(new Error("REPL timed out")), opts.timeoutMs);
 	const timers = new Set<NodeJS.Timeout>();
+	const deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : undefined;
+	const evaluate = (code: string) => {
+		const remaining = deadline === undefined ? undefined : deadline - Date.now();
+		if (remaining !== undefined && remaining < 1) throw new Error("REPL timed out");
+		return runInContext(code, ctx, { timeout: remaining });
+	};
+	const invoke = (fn: (...args: unknown[]) => void, args: unknown[]) => {
+		if (!deadline) return fn(...args);
+		try {
+			ctx.__timerCallback = () => fn(...args);
+			evaluate("__timerCallback()");
+		} catch (error) {
+			abort.abort(error);
+		} finally {
+			delete ctx.__timerCallback;
+		}
+	};
 	const later = (fn: (...args:unknown[]) => void, ms:number, ...args:unknown[]) => {
-		const id = setTimeout(() => {timers.delete(id); fn(...args);}, ms);
+		const id = setTimeout(() => {timers.delete(id); invoke(fn, args);}, ms);
 		timers.add(id);
 		return id;
 	};
@@ -208,7 +225,7 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		console,
 		setTimeout: later,
 		clearTimeout,
-		setInterval: (fn: () => void, ms:number) => {const id=setInterval(fn, ms); timers.add(id); return id;},
+		setInterval: (fn: () => void, ms:number) => {const id=setInterval(() => invoke(fn, []), ms); timers.add(id); return id;},
 		clearInterval,
 		URL,
 		URLSearchParams,
@@ -217,10 +234,15 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		AbortController,
 		AbortSignal,
 		process,
-	});
+	}, deadline ? { microtaskMode: "afterEvaluate" } : {});
+	// Promise continuations in the private VM queue must also run under the remaining
+	// deadline. Host IO settles between evaluations, including native and browser calls.
+	if (deadline) timers.add(setInterval(() => {
+		try { evaluate(""); } catch (error) { abort.abort(error); }
+	}, 10));
 
 	try {
-		const result = await Promise.race([cancelled, runInContext(`(async () => {\n${source}\n})()`, ctx, {timeout:opts.timeoutMs}) as Promise<unknown>]);
+		const result = await Promise.race([cancelled, evaluate(`(async () => {\n${source}\n})()`) as Promise<unknown>]);
 		if (opts.json) {
 			process.stdout.write(`${JSON.stringify({ ok: true, result: result ?? null, logs }, null, 2)}\n`);
 		} else if (result !== undefined) {

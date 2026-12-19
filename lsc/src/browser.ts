@@ -99,6 +99,10 @@ class CdpConnection {
 		});
 	}
 
+	onDisconnect(fn: () => void): void {
+		this.ws.once("close", fn);
+	}
+
 	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
 		return new Promise((resolve, reject) => {
 			const ws = new WebSocket(wsUrl);
@@ -229,14 +233,14 @@ export class ZeroExtPage {
 
 	/** Readable page text folding nav/footer chrome cleanly. */
 	async read(opts: { selector?: string; maxChars?: number } = {}): Promise<string> {
-		const sel = opts.selector ? JSON.stringify(opts.selector) : "null";
+		const sel = opts.selector !== undefined ? JSON.stringify(opts.selector) : "null";
 		const max = opts.maxChars ?? 30_000;
 		const text = await this.eval<string>(`(() => {
-			const root = (${sel} ? document.querySelector(${sel}) : null) || document.querySelector('main, article, [role="main"]') || document.body;
-			if (!root) return '';
-			const clone = root.cloneNode(true);
-			for (const el of clone.querySelectorAll('script, style, noscript, svg, template')) el.remove();
-			return (clone.innerText || clone.textContent || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${max});
+			const root = ${sel} !== null ? document.querySelector(${sel}) :
+				document.querySelector('main, article, [role="main"]') || document.body;
+			if (!root) throw new Error("No matching page content");
+			if (!root.getClientRects().length || getComputedStyle(root).visibility === "hidden") return "";
+			return (root.innerText ?? '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${max});
 		})()`);
 		return text;
 	}
@@ -526,6 +530,7 @@ function navigationUrl(input: string): string {
 export class ZeroExtBrowser {
 	private starting?: Promise<CdpConnection>;
 	private connected?: CdpConnection;
+	private cleaning?: Promise<void>;
 	private spawned?: ChildProcess;
 	private profileDir?: string;
 	private openedPages = new Map<string, ZeroExtPage>();
@@ -560,6 +565,14 @@ export class ZeroExtBrowser {
 		});
 		if (this.closed) throw new Error("Browser session closed");
 		this.connected = await CdpConnection.connect(address);
+		if (this.closed || child.exitCode !== null || child.signalCode !== null) {
+			this.connected.close();
+			throw new Error("Browser exited during startup");
+		}
+		const connection = this.connected;
+		connection.onDisconnect(() => {
+			if (connection === this.connected) void this.reset().catch(() => {});
+		});
 		return this.connected;
 	}
 
@@ -569,10 +582,14 @@ export class ZeroExtBrowser {
 		})));
 	}
 
-	async openTab(url = "about:blank"): Promise<ZeroExtPage> {
+	async openTab(url = "about:blank", temporary = false): Promise<ZeroExtPage> {
 		const targetUrl = navigationUrl(url);
+		await this.cleaning;
 		if (this.closed) throw new Error("Browser session closed");
-		const cdp = await (this.starting ??= this.launch());
+		const cdp = await (this.starting ??= this.launch().catch(async error => {
+			await this.reset();
+			throw error;
+		}));
 		const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", background: true });
 		const close = async () => {
 			this.openedPages.delete(targetId);
@@ -584,7 +601,7 @@ export class ZeroExtBrowser {
 			await page.init();
 			if (targetUrl !== "about:blank") await page.goto(targetUrl);
 			if (this.closed) throw new Error("Browser session closed");
-			this.openedPages.set(targetId, page);
+			if (!temporary) this.openedPages.set(targetId, page);
 			return page;
 		} catch (error) {
 			await close();
@@ -605,9 +622,9 @@ export class ZeroExtBrowser {
 		return true;
 	}
 
-	async openTabs(urls: string[]): Promise<ZeroExtPage[]> {
+	async openTabs(urls: string[], temporary = false): Promise<ZeroExtPage[]> {
 		if (urls.length > 16) throw new Error("Open at most 16 tabs per batch");
-		const results = await Promise.allSettled(urls.map(url => this.openTab(url)));
+		const results = await Promise.allSettled(urls.map(url => this.openTab(url, temporary)));
 		const pages = results.flatMap(r => r.status === "fulfilled" ? [r.value] : []);
 		const failed = results.find(r => r.status === "rejected");
 		if (failed) {
@@ -618,7 +635,7 @@ export class ZeroExtBrowser {
 	}
 
 	async withTab<T>(url: string, fn: (page: ZeroExtPage) => Promise<T>): Promise<T> {
-		const page = await this.openTab(url);
+		const page = await this.openTab(url, true);
 		try {
 			return await fn(page);
 		} finally {
@@ -627,7 +644,7 @@ export class ZeroExtBrowser {
 	}
 
 	async withTabs<T>(urls: string[], fn: (pages: ZeroExtPage[]) => Promise<T>): Promise<T> {
-		const pages = await this.openTabs(urls);
+		const pages = await this.openTabs(urls, true);
 		try {
 			return await fn(pages);
 		} finally {
@@ -653,6 +670,20 @@ export class ZeroExtBrowser {
 
 	async shutdown(): Promise<void> {
 		this.closed = true;
+		await this.reset();
+	}
+
+	private reset(): Promise<void> {
+		return this.cleaning ??= this.release().finally(() => {
+			this.starting = undefined;
+			this.connected = undefined;
+			this.spawned = undefined;
+			this.profileDir = undefined;
+			this.cleaning = undefined;
+		});
+	}
+
+	private async release(): Promise<void> {
 		const child = this.spawned;
 		if (child?.pid && child.exitCode === null && child.signalCode === null) {
 			await new Promise<void>(resolve => {
@@ -666,7 +697,7 @@ export class ZeroExtBrowser {
 				} else child.kill();
 			});
 		}
-		(await this.starting?.catch(() => undefined))?.close();
+		this.connected?.close();
 		this.openedPages.clear();
 		if (this.profileDir) {
 			// A late utility process can recreate a subdirectory just after exit.

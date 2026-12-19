@@ -151,6 +151,26 @@ const BROWSE_TOOLS = [
 	},
 ] as const;
 
+// Enforce the advertised flat schemas before choosing a default tab or mutating anything.
+function validateBrowse(name: string, args: Record<string, unknown>): void {
+	const schema = BROWSE_TOOLS.find(t => t.name === name)?.inputSchema;
+	if (!schema) throw new Error("Unknown browser tool");
+	if ("required" in schema) {
+		for (const key of schema.required) {
+			if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+		}
+	}
+	for (const [key, value] of Object.entries(args)) {
+		if (!Object.hasOwn(schema.properties, key)) throw new Error("Unknown argument " + key);
+		const {type} = (schema.properties as Record<string, {type: string}>)[key];
+		const valid = type === "array" ? Array.isArray(value) && value.every(v => typeof v === "string")
+			: type === "number" ? typeof value === "number" && Number.isSafeInteger(value) && value > 0
+			: typeof value === type;
+		if (!valid || (key === "tab" && !(value as string).trim())) throw new Error("Invalid " + key);
+	}
+	if ("url" in args && "tab" in args) throw new Error("Choose a URL or a tab");
+}
+
 function capCallResult(result: CallResult): CallResult {
 	return {
 		...result,
@@ -247,6 +267,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 
 		if (browser && name.startsWith("browse_")) {
 			try {
+				validateBrowse(name, args);
 				switch (name) {
 					case "browse_open": {
 						const page = await browser.openTab(String(args.url ?? "about:blank"));

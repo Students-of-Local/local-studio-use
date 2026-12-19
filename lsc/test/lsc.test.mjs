@@ -112,6 +112,15 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 		assert.ok(names.includes("browse_open"), "includes browse_open");
 		assert.ok(names.includes("browse_snapshot"), "includes browse_snapshot");
 		assert.ok(names.includes("browse_shot"), "includes browse_shot");
+		for (const [name, args] of [
+			["browse_close", {tab: null}], ["browse_close", {tab: 123}], ["browse_close", {tabs:"typo"}],
+			["browse_fill", {target:"name"}], ["browse_click", {tab: false, target:"Go"}],
+		]) {
+			send({jsonrpc:"2.0", id: 5, method:"tools/call", params:{name, arguments:args}});
+			const result = (await nextMsg(5)).result;
+			assert.equal(result.isError, true);
+			assert.match(result.content[0].text, /Invalid|Missing|Unknown argument/);
+		}
 
 		send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "computer_stop", arguments: {} } });
 		const stopped = await nextMsg(3);
@@ -146,7 +155,7 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
     <label for="q">Query</label>
     <input id="q" type="text" placeholder="Type here" />
     <button id="go" onclick="document.getElementById('out').textContent = 'Result: ' + document.getElementById('q').value">Run</button>
-    <p id="out">Idle</p>
+    <p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
   </main>
 </body>
 </html>`);
@@ -171,6 +180,12 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 			await page.fill("Query", "Skydive");
 			await page.click("Run");
 			const text = await page.read();
+			if (text.includes("Internal") || !/First\\s+Second/.test(text)) throw Error("Hidden or merged text");
+			if (await page.read({selector:"#absent"}).then(()=>true,()=>false)) throw Error("Selector ignored");
+			await withTab("about:blank",async () => {
+				if ((await listTabs()).length !== 3 || (await connectTab()).targetId !== tabs.at(-1).id)
+					throw Error("Temporary tab changed the default");
+			});
 			const shot = await page.screenshot({ annotate: true });
 			const ref = s1.refs.find(r=>r.name==="Run").ref;
 			await page.eval("document.querySelector('#go').replaceWith(document.querySelector('#go').cloneNode(true))");
@@ -211,7 +226,7 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 
 
 test("REPL timeout stops pending sleeps and tight scripts",async()=>{
-	for(const code of ["await sleep(15000)", "while(true){}"]) {
+	for(const code of ["await sleep(15000)", "while(true){}", "await sleep(1); while(true){}", "await Promise.resolve(); while(true){}", "setTimeout(()=>{while(true){}}, 1); await sleep(5000)"]) {
 		await assert.rejects(runCli(["repl","--json","--timeout","100","-e",code]), e=> e.code === 1 && /timed out/.test(e.stdout));
 	}
 });
@@ -227,4 +242,41 @@ test("setup preserves existing entries and refusals",async(t)=>{
 	const before=[toml,json].map(file=>readFileSync(file,"utf8"));
 	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
 	assert.deepEqual([toml,json].map(file=>readFileSync(file,"utf8")),before);
+});
+
+test("mcp rejects incomplete, duplicate and unknown scopes", async () => {
+	for (const args of [["--tools"], ["--tools=browse"], ["--tools","browse","--tools","both"], ["--tool","browse"]]) {
+		await assert.rejects(runCli(["mcp", ...args]), error => error.code === 2);
+	}
+});
+
+test("timed REPL resumes host promises", async () => {
+	const {stdout} = await runCli(["repl","--timeout","5000","-e","await sleep(10); return (await windows()).data.access"], {LOCAL_STUDIO_COMPUTER_BIN:fakeHands});
+	assert.equal(stdout.trim(), "full");
+});
+
+test("an interrupted browse and a failed launch both release the profile", {skip: process.platform === "win32"}, async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-lifecycle-"));
+	t.after(() => rmSync(dir, {recursive:true,force:true}));
+	const bin = join(dir, "fake");
+	const started = join(dir, "started");
+	writeFileSync(bin, '#!/bin/sh\necho ready >> "$STARTED"\nif [ "$WAIT" = 1 ]; then exec sleep 30; fi\nexit 1\n', {mode:0o700});
+	const env = {TMPDIR:dir, LSC_BROWSER_BIN:bin, STARTED:started};
+	const {stdout} = await runCli(["repl","--json","-e",`
+		for(let n=0;n<2;n++) await openTab("about:blank").catch(()=>{});
+		return true;
+	`], env);
+	assert.equal(JSON.parse(stdout).result,true);
+	assert.equal(readFileSync(started,"utf8"),"ready\nready\n");
+	const child=spawn(process.execPath,[cliBin,"browse","read","about:blank"],{env:{...process.env,...env,WAIT:"1"}});
+	const done = new Promise(resolve=>child.once("exit",(code,signal)=>resolve([code,signal])));
+	t.after(()=>{ if(child.exitCode===null && !child.signalCode) child.kill(); });
+	const deadline=Date.now()+5000;
+	while(readFileSync(started,"utf8").split("\n").length < 4) {
+		assert.ok(Date.now()<deadline, "browser did not start");
+		await new Promise(r=>setTimeout(r,20));
+	}
+	child.kill("SIGTERM");
+	assert.deepEqual(await done,[1,null]);
+	assert.deepEqual(readdirSync(dir).filter(n=>n.startsWith("lsc-browser-")),[]);
 });

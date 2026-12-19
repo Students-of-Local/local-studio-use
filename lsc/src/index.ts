@@ -108,6 +108,9 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 		return 0;
 	}
 	const browser = new ZeroExtBrowser();
+	const interrupt = () => { void browser.shutdown().catch(() => {}); };
+	process.once("SIGINT", interrupt);
+	process.once("SIGTERM", interrupt);
 	try {
 		switch (sub) {
 			case "read": {
@@ -168,7 +171,9 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 		process.stderr.write(`lsc browse error: ${err instanceof Error ? err.message : String(err)}\n`);
 		return 1;
 	} finally {
-		await browser.shutdown().catch(() => {});
+		process.off("SIGINT", interrupt);
+		process.off("SIGTERM", interrupt);
+		await browser.shutdown();
 	}
 }
 
@@ -200,8 +205,19 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 			});
 		}
 		case "mcp": {
-			const tools = (flagValue(rest, "--tools") as ToolScope | undefined) ?? "both";
-			if (!["computer", "browse", "both"].includes(tools) || (hasFlag(rest, "--connector") && tools === "browse")) {
+			let tools: ToolScope = "both";
+			let scoped = false;
+			for (let i = 0; i < rest.length; ++i) {
+				if (rest[i] === "--connector") continue;
+				const value = rest[i] === "--tools" ? rest[++i] : undefined;
+				if (scoped || (value !== "computer" && value !== "browse" && value !== "both")) {
+					process.stderr.write("Usage: lsc mcp [--tools computer|browse|both] [--connector]\n");
+					return 2;
+				}
+				tools = value;
+				scoped = true;
+			}
+			if (hasFlag(rest, "--connector") && tools === "browse") {
 				process.stderr.write("Choose computer, browse or both. Connector mode supports only computer tools.\n");
 				return 2;
 			}
