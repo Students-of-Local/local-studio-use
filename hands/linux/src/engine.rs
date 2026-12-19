@@ -710,9 +710,15 @@ impl Engine {
                 ));
             }
             waited = true;
-            std::thread::sleep(Duration::from_millis(step_ms));
+            cancel::pause(
+                Duration::from_millis(step_ms)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+            if cancel::is_current_cancelled() {
+                continue;
+            }
             step_ms = (step_ms * 2).min(200);
-            busy = self.all_windows().map(|all| is_busy(&all)).unwrap_or(false);
+            busy = is_busy(&self.all_windows()?);
         }
     }
 
@@ -1392,7 +1398,10 @@ impl Engine {
                         if let Some((bx, by, bw, bh)) =
                             block_on(at.extents(&r.obj, atspi::COORD_WINDOW))
                         {
-                            if bw >= 4 && bh >= 4 {
+                            if bw >= 4
+                                && bh >= 4
+                                && shot::in_crop(&view, (bx, by, bw, bh), ox, oy, px_per_pt)
+                            {
                                 let label = if r.name.is_empty() {
                                     r.value.clone()
                                 } else {
@@ -1446,7 +1455,7 @@ impl Engine {
         );
         let mut info = json!({"path": file.to_string_lossy(), "width": img.w, "height": img.h, "points": {"width": points_w, "height": points_h}});
         if let Some(mj) = marks_json {
-            info["annotated"] = json!(true);
+            info["annotated"] = json!(drawn_marks > 0);
             info["marks"] = json!(mj);
         }
         Ok((
@@ -1500,8 +1509,22 @@ impl Engine {
                     .retry(Retry::Safe)
                     .suggest("Stopped by caller."));
             }
-            match self.window(win_id, mode) {
-                Err(e) if gone && (e.code == Code::WindowNotFound || e.code == Code::AppNotFound) => {
+            let window = self.window(win_id, mode);
+            let check = || {
+                if cancel::is_current_cancelled() || Instant::now() >= deadline {
+                    Err(
+                        HandsError::new(Code::Timeout, "wait_for cancelled or deadline passed")
+                            .retry(Retry::Safe),
+                    )
+                } else {
+                    Ok(())
+                }
+            };
+            check()?;
+            match window {
+                Err(e)
+                    if gone && (e.code == Code::WindowNotFound || e.code == Code::AppNotFound) =>
+                {
                     return Ok(json!({
                         "gone": true,
                         "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -1511,11 +1534,10 @@ impl Engine {
                 Err(e) => return Err(e),
                 Ok(w) => {
                     if let Ok(all) = self.read_rows(&w, 30) {
-                        let sid = self.store_with_baseline(w.wm.id, all.clone(), None, false);
+                        check()?;
                         let matched = all.iter().find(|r| {
-                            let role_ok = role
-                                .as_ref()
-                                .is_none_or(|want| rows::role_matches(want, r));
+                            let role_ok =
+                                role.as_ref().is_none_or(|want| rows::role_matches(want, r));
                             if !role_ok {
                                 return false;
                             }
@@ -1525,7 +1547,8 @@ impl Engine {
                                 return hay.contains(&needle);
                             }
                             if let Some(q) = &query {
-                                let hay = format!("{} {} {}", r.role, r.name, r.value).to_lowercase();
+                                let hay =
+                                    format!("{} {} {}", r.role, r.name, r.value).to_lowercase();
                                 return q
                                     .split('|')
                                     .map(|p| p.trim().to_lowercase())
@@ -1534,6 +1557,7 @@ impl Engine {
                             }
                             true
                         });
+                        check()?;
                         let elapsed = started.elapsed().as_millis() as u64;
                         if gone {
                             if matched.is_none() {
@@ -1545,6 +1569,8 @@ impl Engine {
                                 }));
                             }
                         } else if let Some(r) = matched {
+                            let sid = self.store_with_baseline(w.wm.id, all.clone(), None, false);
+                            check()?;
                             let lbl = if r.name.is_empty() { &r.value } else { &r.name };
                             return Ok(json!({
                                 "found": true,
@@ -1578,7 +1604,7 @@ impl Engine {
                     .next("snapshot", json!({"window": win_id})));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(Duration::from_millis(step_ms).min(left));
+            cancel::pause(Duration::from_millis(step_ms).min(left));
             step_ms = (step_ms * 2).min(100);
         }
     }

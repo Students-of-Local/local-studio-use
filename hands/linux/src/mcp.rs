@@ -76,7 +76,7 @@ fn reply_locked(out: &Arc<Mutex<std::io::Stdout>>, id: &Value, body: Value) {
 
 pub fn serve(connector: bool) -> i32 {
     let out = Arc::new(Mutex::new(std::io::stdout()));
-    let (tx, rx) = mpsc::channel::<(Value, u64)>();
+    let (tx, rx) = mpsc::channel::<(Value, Option<cancel::Ticket>)>();
     let worker_out = Arc::clone(&out);
     let worker = std::thread::spawn(move || {
         let mut engine = Engine::new(connector);
@@ -126,7 +126,8 @@ pub fn serve(connector: bool) -> i32 {
                         .get("arguments")
                         .and_then(Value::as_object)
                         .unwrap_or(&empty);
-                    let tok = cancel::begin(cancel::id_key(Some(id)), arrived);
+                    let Some(tok) = arrived else { continue };
+                    tok.begin();
                     let (content, is_error) = if cancel::is_current_cancelled() {
                         let error =
                             HandsError::new(Code::Timeout, "request cancelled before execution");
@@ -137,7 +138,7 @@ pub fn serve(connector: bool) -> i32 {
                     } else {
                         call(&mut engine, name, args)
                     };
-                    cancel::end(&tok);
+                    drop(tok);
                     reply_locked(
                         &worker_out,
                         id,
@@ -172,9 +173,7 @@ pub fn serve(connector: bool) -> i32 {
         };
         match msg.get("method").and_then(Value::as_str) {
             Some("notifications/cancelled") => {
-                if let Some(key) = cancel::id_key(msg.pointer("/params/requestId")) {
-                    cancel::cancel_id(key);
-                }
+                cancel::cancel(msg.pointer("/params/requestId"));
             }
             Some("hands/stop") => {
                 let epoch = cancel::stop_all();
@@ -187,7 +186,12 @@ pub fn serve(connector: bool) -> i32 {
                 }
             }
             _ => {
-                if tx.send((msg, cancel::current_epoch())).is_err() {
+                let ticket = if msg["method"] == "tools/call" {
+                    msg.get("id").map(cancel::register)
+                } else {
+                    None
+                };
+                if tx.send((msg, ticket)).is_err() {
                     break;
                 }
             }

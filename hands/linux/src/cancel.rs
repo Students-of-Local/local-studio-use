@@ -1,119 +1,150 @@
-//! Thread-safe cancellation gate shared between the stdio reader thread and the worker executing
-//! a hands request. `notifications/cancelled` (for one JSON-RPC request id) marks the request.
-//! `hands/stop` advances the epoch before the next action can be queued.
-
+//! Track a request from arrival through completion. A cancel can only affect
+//! work already registered by the reader, even when the client reuses an ID.
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
-    pub epoch: u64,
-    pub request_id: Option<String>,
-}
-
+#[derive(Default)]
 struct State {
-    active: Option<Token>,
-    cancelled_ids: HashSet<String>,
+    epoch: u64,
+    next: u64,
+    active: Option<u64>,
+    pending: HashMap<u64, (Option<String>, bool)>,
 }
 
-static EPOCH: AtomicU64 = AtomicU64::new(0);
-static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-
-fn state() -> &'static Mutex<State> {
-    STATE.get_or_init(|| {
-        Mutex::new(State {
-            active: None,
-            cancelled_ids: HashSet::new(),
-        })
-    })
+impl State {
+    fn cancelled(&self) -> bool {
+        self.active
+            .and_then(|id| self.pending.get(&id))
+            .is_some_and(|(_, stopped)| *stopped)
+    }
 }
 
-pub fn id_key(id: Option<&Value>) -> Option<String> {
-    match id? {
-        Value::String(s) => Some(format!("s:{s}")),
-        Value::Number(n) => Some(format!("n:{n}")),
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
+static WAKE: Condvar = Condvar::new();
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(_) | Value::Number(_) => Some(id.to_string()),
         _ => None,
     }
 }
 
-pub fn current_epoch() -> u64 {
-    EPOCH.load(Ordering::SeqCst)
+pub struct Ticket(u64);
+
+pub fn register(id: &Value) -> Ticket {
+    let mut g = state();
+    g.next += 1;
+    let n = g.next;
+    g.pending.insert(n, (id_key(id), false));
+    Ticket(n)
 }
 
-pub fn begin(request_id: Option<String>, epoch: u64) -> Token {
-    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-    let tok = Token { epoch, request_id };
-    g.active = Some(tok.clone());
-    tok
-}
-
-pub fn end(token: &Token) {
-    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-    if g.active.as_ref() == Some(token) {
-        g.active = None;
-    }
-    if let Some(id) = &token.request_id {
-        g.cancelled_ids.remove(id);
+impl Ticket {
+    pub fn begin(&self) {
+        state().active = Some(self.0);
     }
 }
 
-pub fn cancel_id(request_id: String) {
-    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-    if g.cancelled_ids.len() >= 256 {
-        g.cancelled_ids.clear();
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut g = state();
+        if g.active == Some(self.0) {
+            g.active = None;
+        }
+        g.pending.remove(&self.0);
     }
-    g.cancelled_ids.insert(request_id);
+}
+
+pub fn cancel(id: Option<&Value>) {
+    let mut g = state();
+    if let Some(id) = id {
+        let Some(key) = id_key(id) else { return };
+        for (name, stopped) in g.pending.values_mut() {
+            if name.as_ref() == Some(&key) {
+                *stopped = true;
+            }
+        }
+    } else if let Some(active) = g.active {
+        if let Some((_, stopped)) = g.pending.get_mut(&active) {
+            *stopped = true;
+        }
+    }
+    WAKE.notify_all();
 }
 
 pub fn stop_all() -> u64 {
-    EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+    let mut g = state();
+    for (_, stopped) in g.pending.values_mut() {
+        *stopped = true;
+    }
+    g.epoch += 1;
+    WAKE.notify_all();
+    g.epoch
 }
 
 pub fn is_current_cancelled() -> bool {
-    let g = state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(tok) = &g.active else {
-        return false;
-    };
-    if tok.epoch != EPOCH.load(Ordering::SeqCst) {
-        return true;
-    }
-    tok.request_id
-        .as_ref()
-        .is_some_and(|id| g.cancelled_ids.contains(id))
+    state().cancelled()
+}
+
+pub fn pause(duration: Duration) {
+    drop(WAKE.wait_timeout_while(state(), duration, |g| !g.cancelled()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn cancel_and_stop_bump_immediately() {
-        let tok = begin(Some("n:77".into()), current_epoch());
+    fn cancellation_is_scoped_to_registered_work_and_wakes_sleepers() {
+        // Isolate the process-wide worker from concurrent engine tests.
+        if std::env::var_os("LSC_TICKET_TEST_CHILD").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cancel::tests::cancellation_is_scoped_to_registered_work_and_wakes_sleepers",
+                ])
+                .env("LSC_TICKET_TEST_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(child.success());
+            return;
+        }
+        cancel(Some(&json!(0)));
+        let current = register(&json!(0));
+        let queued: Vec<_> = (1..=300).map(|n| register(&json!(n))).collect();
+        current.begin();
+        for n in 1..=300 {
+            cancel(Some(&json!(n)));
+        }
         assert!(!is_current_cancelled());
-        cancel_id("n:99".into());
-        assert!(!is_current_cancelled());
-        cancel_id("n:77".into());
+        let start = std::time::Instant::now();
+        let reader = std::thread::spawn(|| cancel(None));
+        pause(Duration::from_secs(2));
+        reader.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
         assert!(is_current_cancelled());
-        end(&tok);
-
-        let tok2 = begin(Some("n:78".into()), current_epoch());
+        drop(current);
+        for ticket in queued {
+            ticket.begin();
+            assert!(is_current_cancelled());
+        }
+        let reused = register(&json!(1));
+        reused.begin();
         assert!(!is_current_cancelled());
-        let queued = current_epoch();
-        let e = stop_all();
-        assert!(e >= 1);
+        let next = register(&json!("1"));
+        assert!(stop_all() > 0);
         assert!(is_current_cancelled());
-        end(&tok2);
-
-        let pending = begin(Some("n:79".into()), queued);
-        assert!(
-            is_current_cancelled(),
-            "stop must also revoke queued actions"
-        );
-        end(&pending);
-        let fresh = begin(Some("n:80".into()), current_epoch());
-        assert!(!is_current_cancelled());
-        end(&fresh);
+        drop(reused);
+        next.begin();
+        assert!(is_current_cancelled());
+        drop(next);
+        assert!(state().pending.is_empty());
     }
 }

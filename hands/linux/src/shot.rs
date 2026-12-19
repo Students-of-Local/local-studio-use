@@ -367,6 +367,21 @@ fn stroke_rect(img: &mut Image, x: i32, y: i32, w: i32, h: i32, thick: i32, c: [
     fill_rect(img, x + w - thick, y, thick, h, c);
 }
 
+/// Test the fitted pixel rectangle before reserving a badge number.
+pub fn in_crop(
+    img: &Image,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ox: f64,
+    oy: f64,
+    scale: f64,
+) -> bool {
+    let x = ((x as f64 - ox) * scale).round();
+    let y = ((y as f64 - oy) * scale).round();
+    let w = (w as f64 * scale).round();
+    let h = (h as f64 * scale).round();
+    w > 0.0 && h > 0.0 && x + w > 0.0 && y + h > 0.0 && x < img.w as f64 && y < img.h as f64
+}
+
 /// Overlays crisp Local Studio cobalt (`#346BF1`) Set-of-Marks bounding boxes and numbered pill badges onto `img`.
 pub fn annotate_image(
     img: &mut Image,
@@ -388,7 +403,7 @@ pub fn annotate_image(
         let ry = ((m.y as f64 - origin_y) * px_per_pt).round() as i32;
         let rw = (m.w as f64 * px_per_pt).round() as i32;
         let rh = (m.h as f64 * px_per_pt).round() as i32;
-        if rx + rw <= 0 || ry + rh <= 0 || rx >= img.w as i32 || ry >= img.h as i32 {
+        if !in_crop(img, (m.x, m.y, m.w, m.h), origin_x, origin_y, px_per_pt) {
             continue;
         }
         stroke_rect(img, rx, ry, rw, rh, 2, cobalt_stroke);
@@ -445,6 +460,23 @@ pub fn annotate_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offscreen_controls_do_not_use_the_visible_badge_budget() {
+        let img = Image {
+            w: 100,
+            h: 100,
+            rgba: vec![0; 40000],
+        };
+        let visible: Vec<_> = (0..=60)
+            .map(|x| (x * 10, 0, 10, 10))
+            .filter(|r| in_crop(&img, *r, 600.0, 0.0, 1.0))
+            .take(60)
+            .collect();
+        assert_eq!(visible, [(600, 0, 10, 10)]);
+        assert!(in_crop(&img, (595, 0, 10, 10), 600.0, 0.0, 1.0));
+        assert!(!in_crop(&img, (650, 0, 10, 10), 600.0, 0.0, 2.0));
+    }
 
     #[test]
     fn base64_matches_known_vectors() {
