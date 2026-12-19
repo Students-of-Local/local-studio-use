@@ -203,12 +203,40 @@ public enum AXTreeRead {
     /// How many of a window's own children are looked at for a sheet or dialog. A window with more is unreadable.
     public static let windowScan = 400
 
+    /// Batched attributes read per node in a single IPC call (`AXUIElementCopyMultipleAttributeValues`).
+    public struct BatchedNode<E> {
+        public var role: String?
+        public var subrole: String?
+        public var identifier: String?
+        public var title: String?
+        public var value: String?
+        public var children: [E]
+        public var childrenReadable: Bool
+
+        public init(role: String? = nil, subrole: String? = nil, identifier: String? = nil, title: String? = nil,
+                    value: String? = nil, children: [E] = [], childrenReadable: Bool = true) {
+            self.role = role; self.subrole = subrole; self.identifier = identifier; self.title = title
+            self.value = value; self.children = children; self.childrenReadable = childrenReadable
+        }
+    }
+
     /// Of a window's own children, those to read: the first `perLevel`, and every sheet or dialog after them, so a window
     /// with a long flat list of controls doesn't hide the sheet at its end. `whole` is false when there were too many to look at.
     public static func windowChildren<E>(_ kids: [E], perLevel: Int = perLevel, string: (E, String) -> String?) -> (kids: [E], whole: Bool) {
+        windowChildrenBatched(kids, perLevel: perLevel) { el in
+            let role = string(el, "AXRole")
+            if role == "AXSheet" { return (role, nil) }
+            return (role, string(el, "AXSubrole"))
+        }
+    }
+
+    /// Batched variant of `windowChildren`: fetches `(role, subrole)` in one IPC round trip per scanned child.
+    public static func windowChildrenBatched<E>(_ kids: [E], perLevel: Int = perLevel,
+                                                roleSubrole: (E) -> (role: String?, subrole: String?)) -> (kids: [E], whole: Bool) {
         let rest = kids.dropFirst(perLevel).prefix(max(0, windowScan - perLevel)).filter { el in
-            if string(el, "AXRole") == "AXSheet" { return true }
-            return ["AXSheet", "AXDialog", "AXSystemDialog"].contains(string(el, "AXSubrole") ?? "")
+            let rs = roleSubrole(el)
+            if rs.role == "AXSheet" { return true }
+            return ["AXSheet", "AXDialog", "AXSystemDialog"].contains(rs.subrole ?? "")
         }
         return (Array(kids.prefix(perLevel)) + rest, kids.count <= max(perLevel, windowScan))
     }
@@ -217,29 +245,71 @@ public enum AXTreeRead {
     /// element's children and whether they could be read. `deep` forces the sheet or dialog read on the root.
     public static func node<E>(_ root: E, depth: Int, deep rootDeep: Bool? = nil, perLevel: Int = perLevel, budget: Int = budget,
                                childDepth: Int = childDepth, string: (E, String) -> String?, children: (E) -> (list: [E], readable: Bool)) -> AXNodeInfo {
+        nodeBatched(root, depth: depth, deep: rootDeep, perLevel: perLevel, budget: budget, childDepth: childDepth,
+                    roleSubrole: { el in
+                        let role = string(el, "AXRole")
+                        if role == "AXSheet" { return (role, nil) }
+                        return (role, string(el, "AXSubrole"))
+                    },
+                    readNode: { el, needChildren in
+                        let role = string(el, "AXRole")
+                        let subrole = string(el, "AXSubrole")
+                        let identifier = string(el, "AXIdentifier")
+                        let title = string(el, "AXTitle")
+                        let value = role == "AXStaticText" ? string(el, "AXValue") : nil
+                        let (kids, readable) = needChildren ? children(el) : ([], true)
+                        return BatchedNode(role: role, subrole: subrole, identifier: identifier, title: title, value: value,
+                                           children: kids, childrenReadable: readable)
+                    })
+    }
+
+    /// Batched tree read: fetches each node's attributes (and children when `needChildren` is true) in ONE IPC call per
+    /// element instead of 5-6 sequential calls, preserving identical budget, depth, and fail-closed sheet/dialog rules.
+    public static func nodeBatched<E>(_ root: E, depth: Int, deep rootDeep: Bool? = nil, perLevel: Int = perLevel, budget: Int = budget,
+                                      childDepth: Int = childDepth,
+                                      roleSubrole: (E) -> (role: String?, subrole: String?),
+                                      readNode: (E, _ needChildren: Bool) -> BatchedNode<E>) -> AXNodeInfo {
         var left = budget
-        func read(_ el: E, depth: Int, strict: Bool, top: Bool = false) -> AXNodeInfo {
+        func read(_ el: E, depth: Int, strict: Bool, top: Bool = false, preloaded: BatchedNode<E>? = nil) -> AXNodeInfo {
             left -= 1
-            let role = string(el, "AXRole")
-            let subrole = string(el, "AXSubrole")
-            let deep = strict || role == "AXSheet" || subrole == "AXSheet"
-            var n = AXNodeInfo(role: role, subrole: subrole, identifier: string(el, "AXIdentifier"), title: string(el, "AXTitle"),
-                               value: role == "AXStaticText" ? string(el, "AXValue") : nil)
+            let wantChildren = depth > 0 || strict
+            let raw: BatchedNode<E>
+            if let preloaded {
+                raw = preloaded
+            } else {
+                // When depth == 0 and !strict, a child might still be an AXSheet (which upgrades to deep=true and needs
+                // children). Fetch children lazily only when a leaf turns out to be a sheet.
+                let first = readNode(el, wantChildren)
+                if !wantChildren && (first.role == "AXSheet" || first.subrole == "AXSheet") {
+                    raw = readNode(el, true)
+                } else {
+                    raw = first
+                }
+            }
+            let deep = strict || raw.role == "AXSheet" || raw.subrole == "AXSheet"
+            var n = AXNodeInfo(role: raw.role, subrole: raw.subrole, identifier: raw.identifier, title: raw.title,
+                               value: raw.role == "AXStaticText" ? raw.value : nil)
             let reach = deep && !strict ? childDepth : depth
             guard reach > 0 || deep else { return n }
-            let (kids, readable) = children(el)
+            let kids = raw.children
+            let readable = raw.childrenReadable
             if deep && (!readable || left <= 0 || kids.count > perLevel || (reach <= 0 && !kids.isEmpty)) { n.readable = false; return n }
             // Unknown, not "no children": a sheet may be among the ones this read didn't get.
             if !readable { n.readable = false }
             guard reach > 0 else { return n }
-            let wanted = top && !deep ? windowChildren(kids, perLevel: perLevel, string: string) : (kids: Array(kids.prefix(perLevel)), whole: true)
+            let wanted = top && !deep ? windowChildrenBatched(kids, perLevel: perLevel, roleSubrole: roleSubrole) : (kids: Array(kids.prefix(perLevel)), whole: true)
             if !wanted.whole { n.readable = false }
             n.children = wanted.kids.map { read($0, depth: reach - 1, strict: deep) }
             if deep && (left <= 0 || n.children.contains { !$0.readable }) { n.readable = false }
             return n
         }
-        let subrole = string(root, "AXSubrole")
-        let dialog = rootDeep ?? (subrole == "AXDialog" || subrole == "AXSystemDialog" || string(root, "AXRole") == "AXSheet")
-        return read(root, depth: dialog ? childDepth : depth, strict: dialog, top: true)
+        // Single batched read for the root: avoids re-reading root's role/subrole before walking.
+        let rootNeedChildren = depth > 0 || rootDeep != false
+        var rootRaw = readNode(root, rootNeedChildren)
+        let dialog = rootDeep ?? (rootRaw.subrole == "AXDialog" || rootRaw.subrole == "AXSystemDialog" || rootRaw.role == "AXSheet")
+        if !rootNeedChildren && dialog {
+            rootRaw = readNode(root, true)
+        }
+        return read(root, depth: dialog ? childDepth : depth, strict: dialog, top: true, preloaded: rootRaw)
     }
 }

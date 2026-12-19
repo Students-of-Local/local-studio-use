@@ -61,7 +61,7 @@ extension HandsRouter {
                 var why: RunSteps.Stop?, raised: JSONValue = .null
                 for i in g {
                     let left = until.timeIntervalSinceNow
-                    if cancelled() || left <= 0 { why = .time; break }
+                    if cancelled() || CancelGate.shared.isCurrentCancelled() || left <= 0 { why = .time; break }
                     progress.begin(i)
                     let env = HandsNextCall.fill(handle(RunSteps.inTransaction(steps[i])), window: id)
                     why = RunSteps.stop(after: env)

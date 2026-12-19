@@ -15,6 +15,9 @@ final class ComputerHost {
     private var askedToMove = Set<UInt32>()
     private var bundles: [Int32: (startedAt: Double?, bundle: String)] = [:]
     private var last: [HandsWindow] = []
+    /// Short-lived scan cache (50 ms): eliminates 5-8 redundant full AX+WindowServer scans inside a single request while
+    /// keeping post-wait and mutation checks fresh. `freshWindows` and `rescan` always bypass it.
+    private let scanCache = ShortCache<[HandsWindow]>(ttl: 0.05)
     private var known = KnownWindows()
     private let launcher: AgentAppLauncher = SystemAppLauncher()
 
@@ -23,23 +26,36 @@ final class ComputerHost {
     var hands: HandsHost {
         var h = HandsHost()
         h.agentWorkspace = { [self] in workspace.windows()?.workspace ?? Self.ownWorkspace }
-        h.windows = { [self] in scan() }
-        h.freshWindows = { [self] in scan() }
-        h.live = { [self] id in scan().first { $0.id == id } }
+        h.windows = { [self] in cachedScan() }
+        h.freshWindows = { [self] in scan(fresh: true) }
+        h.live = { [self] id in
+            if let hit = cachedScan().first(where: { $0.id == id }) { return hit }
+            return scan(fresh: true).first(where: { $0.id == id })
+        }
         h.titles = { [self] ids in titles(ids) }
         h.inspect = { [self] id in inspect(id) }
         h.agentOwned = { AgentOwned.shared.pids }
         h.open = { [self] args in open(args) }
         h.agentShown = { false }
         h.close = { [self] id in pressClose(id) }
+        h.rescan = { [self] in _ = scan(fresh: true) }
         return h
     }
 
     // MARK: windows
 
+    private func cachedScan() -> [HandsWindow] {
+        scanCache.get(fresh: false) { performScan() }
+    }
+
     /// Every top-level window: those of processes this helper started, and those the agent workspace lists, on the
     /// agent workspace; the rest elsewhere. A window of ours it hasn't placed yet is asked over once.
-    private func scan() -> [HandsWindow] {
+    private func scan(fresh: Bool = false) -> [HandsWindow] {
+        if fresh { BackgroundAX.invalidateServerWindowCache() }
+        return scanCache.get(fresh: fresh) { performScan() }
+    }
+
+    private func performScan() -> [HandsWindow] {
         let managed = workspace.windows()
         let agent = managed?.workspace ?? Self.ownWorkspace
         let owned = AgentOwned.shared.pids
@@ -120,9 +136,7 @@ final class ComputerHost {
     /// doesn't show to Accessibility now (a hung app) isn't readable; it is read again on the next use.
     private func inspect(_ id: UInt32) -> (document: String?, panel: Bool, readable: Bool) {
         guard let (e, pid) = element(id) else { return (nil, false, false) }
-        let document = HandsAXTree.document(e)
-        guard document.readable, HandsAXTree.children(e).readable else { return (nil, false, false) }
-        return (document.path, HandsAXTree.offLimits(e, bundle: bundle(pid)), true)
+        return HandsAXTree.inspectWindow(e, bundle: bundle(pid))
     }
 
     /// `close`: presses the window's close button from behind (no raise, no activation). False when it has none. An app that
@@ -131,6 +145,8 @@ final class ComputerHost {
         guard let (e, _) = element(id), let button: AXUIElement = e.value(kAXCloseButtonAttribute) else { return false }
         AXUIElementSetMessagingTimeout(button, 1)
         let result = AXUIElementPerformAction(button, kAXPressAction as CFString)
+        scanCache.invalidate()
+        BackgroundAX.invalidateServerWindowCache()
         return result == .success || result == .cannotComplete
     }
 
@@ -166,6 +182,9 @@ final class ComputerHost {
                 AgentLaunches.shared.launched(token, pid: pid)
                 AgentActivity.shared.markLaunch(pid: pid, for: 8)
                 AgentLaunchFocus.shared.watch(pid: pid, for: 8)
+                _ = AgentLaunchFocus.shared.restoreIfStoleFocus(pid: pid)
+                self.scanCache.invalidate()
+                BackgroundAX.invalidateServerWindowCache()
                 Trace.log("open: \(appName) started as pid \(pid)")
             }
         }

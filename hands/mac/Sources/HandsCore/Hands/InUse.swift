@@ -7,6 +7,8 @@ public enum InUseState: Equatable, Sendable {
     case front
     /// The app left the front `leftAgo` seconds ago and is free in `freeIn` seconds.
     case recent(leftAgo: TimeInterval, freeIn: TimeInterval)
+    /// The frontmost app could not be read from macOS: fail closed so background actions never interrupt an unknown app.
+    case unknown
 
     public var busy: Bool { self != .free }
 
@@ -17,6 +19,8 @@ public enum InUseState: Equatable, Sendable {
         case .front: return "\(app) is in front"
         case .recent(let ago, let left):
             return "\(app) left the front \(Int(ago.rounded(.down))) s ago; free in \(max(1, Int(left.rounded(.up)))) s"
+        case .unknown:
+            return "the front app could not be read, so \(app) may be in use"
         }
     }
 
@@ -66,9 +70,11 @@ public enum InUseRule {
 
     /// The one decision, from facts read at the moment it is made. `isFocusedWindow` and `isMainWindow` come from the app's
     /// accessibility (`AXFocusedWindow`, `AXMainWindow`); nil when they could not be read, which never lets an action through.
+    /// An `.unknown` frontmost app always waits (fail closed).
     public static func decide(verb: String, state: InUseState, onAgentWorkspace: Bool,
                               isFocusedWindow: Bool?, isMainWindow: Bool?, delivery: InUseDelivery) -> Verdict {
         if reads.contains(verb) || !state.busy { return .proceed }
+        if state == .unknown { return .wait }
         guard semantic.contains(verb), delivery == .headlessAX, onAgentWorkspace,
               isFocusedWindow == false, isMainWindow == false else { return .wait }
         return .otherWindow
@@ -97,11 +103,12 @@ public enum InUseWait {
         return verdict == .wait ? .busy(state) : .ready
     }
 
-    /// Looks, then pauses `poll` seconds between looks, until `check` is ready or refuses, or `bound` seconds have passed.
-    /// A bound of 0 looks once.
+    /// Looks, then pauses with adaptive backoff up to `poll` seconds between looks, until `check` is ready or refuses,
+    /// or `bound` seconds have passed. A bound of 0 looks once.
     public static func run(bound: TimeInterval, poll: TimeInterval = InUseRule.poll, now: () -> Date,
                            sleep: (TimeInterval) -> Void, check: () -> Step) -> Outcome {
         let start = now()
+        var backoff = AdaptivePoll(initial: min(0.05, poll), max: poll)
         while true {
             switch check() {
             case .ready: return .ready(waited: now().timeIntervalSince(start))
@@ -109,7 +116,8 @@ public enum InUseWait {
             case .busy(let s):
                 let waited = now().timeIntervalSince(start)
                 guard waited < bound else { return .timedOut(s, waited: waited) }
-                sleep(poll)
+                let delay = backoff.nextDelay(remaining: bound - waited)
+                if delay > 0 { sleep(delay) }
             }
         }
     }
