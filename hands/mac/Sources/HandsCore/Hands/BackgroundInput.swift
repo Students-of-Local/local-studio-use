@@ -280,7 +280,7 @@ public struct BackgroundFacts: Equatable, Sendable {
                 windowOwnerPid: Int32?, axWindowResolved: Bool, siblingWindows: Int, condition: WindowCondition,
                 hasSheetOrPanel: Bool, focusedWindow: UInt32?, focusedElementWindow: UInt32?, targetIsFront: Bool,
                 transports: TransportSupport, block: RouteBlock?, verifier: VerifierPlan, pointInsideWindow: Bool = true, pointInTitleBar: Bool = false, focusedElementUnplaced: Bool = false,
-                onAgentWorkspace: Bool = false, frontAppKnown: Bool = true) {
+                onAgentWorkspace: Bool = false, frontAppKnown: Bool = false) {
         self.onAgentWorkspace = onAgentWorkspace
         self.kind = kind; self.app = app; self.pid = pid; self.window = window; self.scope = scope
         self.pidIsAgentOwned = pidIsAgentOwned; self.windowOwnerPid = windowOwnerPid; self.axWindowResolved = axWindowResolved

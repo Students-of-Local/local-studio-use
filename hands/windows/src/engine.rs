@@ -1633,9 +1633,23 @@ impl<B: Backend> Engine<B> {
                 .cloned()
                 .unwrap_or_default();
             if let (Some(wv), false) = (wait, args.contains_key("wait")) {
-                args.insert("wait".into(), json!(wv));
+                if tools::supports_wait(&verb) {
+                    args.insert("wait".into(), json!(wv));
+                }
             }
-            let args = tools::check(&verb, &args)?;
+            let args = match tools::check(&verb, &args) {
+                Ok(checked) => checked,
+                Err(e) => {
+                    results.push(json!({
+                        "step": i + 1,
+                        "tool": verb,
+                        "ok": false,
+                        "error": e.to_value()["error"].clone(),
+                    }));
+                    stopped = Some(format!("step {} failed", i + 1));
+                    break;
+                }
+            };
             match self.act(&verb, &args) {
                 Ok(v) => {
                     last_window = v["target"]["window"].as_i64().or(last_window);

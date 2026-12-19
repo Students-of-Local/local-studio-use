@@ -50,6 +50,8 @@ jobs:
         working-directory: hands/windows
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
@@ -65,6 +67,8 @@ jobs:
         working-directory: cli
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
           npm ci --ignore-scripts --no-audit --no-fund
           node node_modules/esbuild/install.js
           npm run build

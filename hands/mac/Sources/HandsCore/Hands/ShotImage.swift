@@ -149,11 +149,17 @@ public enum ShotImage {
             self.x = x; self.y = y; self.width = width; self.height = height
         }
 
+        private static func safeInt(_ value: Double) -> Int {
+            guard value.isFinite else { return 0 }
+            let clamped = max(Double(Int32.min), min(Double(Int32.max), value.rounded()))
+            return Int(clamped)
+        }
+
         public var json: JSONValue {
             .object([
                 "id": .int(id), "ref": .string(ref), "role": .string(role), "label": .string(label),
-                "x": .int(Int(x.rounded())), "y": .int(Int(y.rounded())),
-                "width": .int(Int(width.rounded())), "height": .int(Int(height.rounded())),
+                "x": .int(Self.safeInt(x)), "y": .int(Self.safeInt(y)),
+                "width": .int(Self.safeInt(width)), "height": .int(Self.safeInt(height)),
             ])
         }
 
@@ -161,6 +167,7 @@ public enum ShotImage {
             guard let id = v["id"]?.int, let ref = v["ref"]?.string,
                   let x = v["x"]?.double, let y = v["y"]?.double,
                   let width = v["width"]?.double, let height = v["height"]?.double,
+                  x.isFinite, y.isFinite, width.isFinite, height.isFinite,
                   width > 0, height > 0 else { return nil }
             return MarkBox(id: id, ref: ref, role: v["role"]?.string ?? "", label: v["label"]?.string ?? "", x: x, y: y, width: width, height: height)
         }
@@ -172,10 +179,11 @@ public enum ShotImage {
         "incrementor", "disclosuretriangle", "row", "cell", "outline", "list", "segmentedcontrol",
     ]
 
-    /// Extracts interactive elements with non-zero bounding boxes from a snapshot tree, normalized to window-local points.
+    /// Extracts interactive elements with non-zero bounding boxes from a snapshot tree, normalized and clipped to window-local points.
     public static func extractMarks(from tree: JSONValue, windowOrigin: CGPoint = .zero, windowSize: CGSize = .zero, maxMarks: Int = 60) -> [MarkBox] {
         var out: [MarkBox] = []
         var nextId = 1
+        let maxCoord = 1_000_000.0
         func walk(_ node: JSONValue) {
             guard out.count < maxMarks, case .object(let o) = node else { return }
             let role = (o["role"]?.string ?? "").lowercased().replacingOccurrences(of: " ", with: "")
@@ -184,15 +192,20 @@ public enum ShotImage {
             if let ref, interactiveRoles.contains(role), let b,
                let bx = b["x"]?.double, let by = b["y"]?.double,
                let bw = b["width"]?.double, let bh = b["height"]?.double,
-               bw >= 4, bh >= 4 {
+               bx.isFinite, by.isFinite, bw.isFinite, bh.isFinite,
+               abs(bx) < maxCoord, abs(by) < maxCoord, bw >= 4, bh >= 4, bw < maxCoord, bh < maxCoord {
                 let lx = bx - Double(windowOrigin.x)
                 let ly = by - Double(windowOrigin.y)
-                let inBounds = windowSize.width <= 0 || windowSize.height <= 0
-                    || (lx + bw > 0 && ly + bh > 0 && lx < Double(windowSize.width) && ly < Double(windowSize.height))
-                if inBounds {
+                let x0 = max(0.0, lx)
+                let y0 = max(0.0, ly)
+                let x1 = windowSize.width > 0 ? min(Double(windowSize.width), lx + bw) : (lx + bw)
+                let y1 = windowSize.height > 0 ? min(Double(windowSize.height), ly + bh) : (ly + bh)
+                let cw = x1 - x0
+                let ch = y1 - y0
+                if cw >= 4, ch >= 4 {
                     let label = ["name", "title", "value", "description"].compactMap { o[$0]?.string }.first { !$0.isEmpty } ?? ""
                     out.append(MarkBox(id: nextId, ref: ref, role: role, label: label,
-                                       x: max(0, lx), y: max(0, ly), width: bw, height: bh))
+                                       x: x0, y: y0, width: cw, height: ch))
                     nextId += 1
                 }
             }

@@ -8,6 +8,7 @@ use crate::model::Backend;
 use crate::tools;
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
+use std::sync::{mpsc, Arc, Mutex};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -79,51 +80,26 @@ fn reply(out: &mut impl Write, id: &Value, body: Value) {
     let _ = out.flush();
 }
 
-pub fn serve_io<B: Backend, R: BufRead, W: Write>(
-    mut engine: Engine<B>,
-    input: R,
-    mut out: W,
-) -> i32 {
-    for line in input.lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(v @ Value::Object(_)) => v,
-            _ => {
+fn handle_message<B: Backend, W: Write>(engine: &mut Engine<B>, out: &Mutex<W>, msg: Value) {
+    let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
+    else {
+        return;
+    };
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    match method {
+        "initialize" => {
+            let version = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-06-18");
+            let name = if engine.connector {
+                "local-studio-connector"
+            } else {
+                "local-studio-computer"
+            };
+            if let Ok(mut w) = out.lock() {
                 reply(
-                    &mut out,
-                    &Value::Null,
-                    json!({"error": {"code": -32700, "message": "parse error"}}),
-                );
-                continue;
-            }
-        };
-        if let Some("notifications/cancelled") = msg.get("method").and_then(Value::as_str) {
-            if let Some(key) = cancel::id_key(msg.pointer("/params/requestId")) {
-                cancel::cancel_id(key);
-            }
-            continue;
-        }
-        let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
-        else {
-            continue;
-        };
-        let params = msg.get("params").cloned().unwrap_or(json!({}));
-        match method {
-            "initialize" => {
-                let version = params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or("2025-06-18");
-                let name = if engine.connector {
-                    "local-studio-connector"
-                } else {
-                    "local-studio-computer"
-                };
-                reply(
-                    &mut out,
+                    &mut *w,
                     id,
                     json!({"result": {
                         "protocolVersion": version,
@@ -133,54 +109,169 @@ pub fn serve_io<B: Backend, R: BufRead, W: Write>(
                     }}),
                 );
             }
-            "hands/grants" => reply(&mut out, id, json!({"result": engine.grants()})),
-            "hands/stop" => {
-                let epoch = cancel::stop_all();
+        }
+        "hands/grants" => {
+            let g = engine.grants();
+            if let Ok(mut w) = out.lock() {
+                reply(&mut *w, id, json!({"result": g}));
+            }
+        }
+        "hands/stop" => {
+            let epoch = cancel::stop_all();
+            if let Ok(mut w) = out.lock() {
                 reply(
-                    &mut out,
+                    &mut *w,
                     id,
                     json!({"result": {"stopped": true, "epoch": epoch}}),
                 );
             }
-            "ping" => reply(&mut out, id, json!({"result": {}})),
-            "tools/list" => reply(&mut out, id, json!({"result": tools::list()})),
-            "tools/call" => {
-                let Some(name) = params.get("name").and_then(Value::as_str) else {
+        }
+        "ping" => {
+            if let Ok(mut w) = out.lock() {
+                reply(&mut *w, id, json!({"result": {}}));
+            }
+        }
+        "tools/list" => {
+            if let Ok(mut w) = out.lock() {
+                reply(&mut *w, id, json!({"result": tools::list()}));
+            }
+        }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                if let Ok(mut w) = out.lock() {
                     reply(
-                        &mut out,
+                        &mut *w,
                         id,
                         json!({"error": {"code": -32602, "message": "tools/call needs a name"}}),
                     );
-                    continue;
-                };
-                let empty = Map::new();
-                let args = params
-                    .get("arguments")
-                    .and_then(Value::as_object)
-                    .unwrap_or(&empty);
-                let tok = cancel::begin(cancel::id_key(Some(id)));
-                let (content, is_error) = call(&mut engine, name, args);
-                cancel::end(&tok);
+                }
+                return;
+            };
+            let empty = Map::new();
+            let args = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let tok = cancel::begin(cancel::id_key(Some(id)));
+            let (content, is_error) = if cancel::is_current_cancelled() {
+                let err = HandsError::new(Code::Timeout, "request cancelled")
+                    .retry(Retry::Safe)
+                    .suggest("The request was cancelled before execution.");
+                (
+                    vec![json!({"type": "text", "text": err.to_value().to_string()})],
+                    true,
+                )
+            } else {
+                call(engine, name, args)
+            };
+            cancel::end(&tok);
+            if let Ok(mut w) = out.lock() {
                 reply(
-                    &mut out,
+                    &mut *w,
                     id,
                     json!({"result": {"content": content, "isError": is_error}}),
                 );
             }
-            other => reply(
-                &mut out,
-                id,
-                json!({"error": {"code": -32601, "message": format!("method not found: {other}")}}),
-            ),
         }
+        other => {
+            if let Ok(mut w) = out.lock() {
+                reply(
+                    &mut *w,
+                    id,
+                    json!({"error": {"code": -32601, "message": format!("method not found: {other}")}}),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn serve_io<B: Backend, R: BufRead, W: Write>(mut engine: Engine<B>, input: R, out: W) -> i32 {
+    let out = Mutex::new(out);
+    for line in input.lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => {
+                if let Ok(mut w) = out.lock() {
+                    reply(
+                        &mut *w,
+                        &Value::Null,
+                        json!({"error": {"code": -32700, "message": "parse error"}}),
+                    );
+                }
+                continue;
+            }
+        };
+        if let Some("notifications/cancelled") = msg.get("method").and_then(Value::as_str) {
+            if let Some(key) = cancel::id_key(msg.pointer("/params/requestId")) {
+                cancel::cancel_id(key);
+            }
+            continue;
+        }
+        handle_message(&mut engine, &out, msg);
     }
     0
 }
 
-pub fn serve<B: Backend>(engine: Engine<B>) -> i32 {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    serve_io(engine, stdin.lock(), stdout.lock())
+pub fn serve<B: Backend>(mut engine: Engine<B>) -> i32 {
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let reader_out = Arc::clone(&out);
+    let (tx, rx) = mpsc::channel::<Value>();
+    let reader = std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let msg: Value = match serde_json::from_str(&line) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => {
+                    if let Ok(mut w) = reader_out.lock() {
+                        reply(
+                            &mut *w,
+                            &Value::Null,
+                            json!({"error": {"code": -32700, "message": "parse error"}}),
+                        );
+                    }
+                    continue;
+                }
+            };
+            match msg.get("method").and_then(Value::as_str) {
+                Some("notifications/cancelled") => {
+                    if let Some(key) = cancel::id_key(msg.pointer("/params/requestId")) {
+                        cancel::cancel_id(key);
+                    }
+                }
+                Some("hands/stop") => {
+                    let epoch = cancel::stop_all();
+                    if let Some(id) = msg.get("id") {
+                        if let Ok(mut w) = reader_out.lock() {
+                            reply(
+                                &mut *w,
+                                id,
+                                json!({"result": {"stopped": true, "epoch": epoch}}),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    for msg in rx {
+        handle_message(&mut engine, &out, msg);
+    }
+    let _ = reader.join();
+    0
 }
 
 #[cfg(test)]
