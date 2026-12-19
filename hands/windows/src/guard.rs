@@ -126,7 +126,7 @@ pub fn normalize_app_stem(raw: &str) -> String {
         .trim_matches('"')
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     let base = trimmed
-        .rsplit(['\\', '/'])
+        .rsplit(['\\', '/', ':'])
         .next()
         .unwrap_or(trimmed)
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
@@ -167,8 +167,12 @@ pub fn is_startable_default(app: &str, resolved: &str, listed: &[String]) -> boo
     {
         return true;
     }
-    // A caller-supplied path must be explicitly allowlisted in hands.json.
-    if trimmed.contains('\\') || trimmed.contains('/') || Path::new(trimmed).is_absolute() {
+    // A caller-supplied path or drive-relative prefix (e.g. C:notepad.exe) must be explicitly allowlisted in hands.json.
+    if trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || Path::new(trimmed).is_absolute()
+    {
         return false;
     }
     let stem = normalize_app_stem(trimmed);
@@ -270,6 +274,7 @@ mod tests {
         for shell in [
             "cmd.exe",
             "cmd.exe.",
+            "C:cmd.exe",
             "C:\\Windows\\System32\\cmd.exe.",
             "powershell",
             "powershell.exe.",

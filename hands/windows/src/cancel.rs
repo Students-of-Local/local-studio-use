@@ -37,10 +37,14 @@ pub fn id_key(id: Option<&Value>) -> Option<String> {
     }
 }
 
-pub fn begin(request_id: Option<String>) -> Token {
+pub fn current_epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+pub fn begin(request_id: Option<String>, arrived_epoch: Option<u64>) -> Token {
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     let tok = Token {
-        epoch: EPOCH.load(Ordering::SeqCst),
+        epoch: arrived_epoch.unwrap_or_else(|| EPOCH.load(Ordering::SeqCst)),
         request_id,
     };
     g.active = Some(tok.clone());

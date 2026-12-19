@@ -228,6 +228,7 @@ impl AgentProcesses {
     }
 
     /// The PIDs an agent under `mode` may use: an app started under Full Access isn't handed to a Default session.
+    #[cfg(test)]
     pub fn ids(list: &[AgentProcess], mode: Mode) -> Vec<u32> {
         list.iter()
             .filter(|p| p.scoped || mode == Mode::Full)
@@ -235,25 +236,46 @@ impl AgentProcesses {
             .collect()
     }
 
-    /// Whether `pid` is in `list` or descends from a PID in `list`.
-    pub fn owns_with<F>(list: &[u32], pid: u32, parent_of: F) -> bool
+    /// Whether `pid` is in `list` or descends from a PID in `list` with monotonic creation times
+    /// (preventing Windows PID reuse from misclassifying an older personal app as a child of a newer agent process).
+    pub fn owns_with<F, S>(list: &[AgentProcess], pid: u32, parent_of: F, start_time: S) -> bool
     where
         F: Fn(u32) -> Option<u32>,
+        S: Fn(u32) -> Option<u64>,
     {
         if pid == 0 {
             return false;
         }
         let mut cur = pid;
+        let mut cur_start = start_time(cur);
         for _ in 0..32 {
-            if list.contains(&cur) {
-                return true;
+            if let Some(owner) = list.iter().find(|p| p.pid == cur) {
+                return cur_start.is_none_or(|st| st == owner.start);
             }
             match parent_of(cur) {
-                Some(up) if up > 0 && up != cur => cur = up,
+                Some(up) if up > 0 && up != cur => {
+                    let up_start = start_time(up);
+                    // On Windows, a genuine child cannot have started strictly before its parent.
+                    if let (Some(cs), Some(ps)) = (cur_start, up_start) {
+                        if cs < ps {
+                            return false;
+                        }
+                    }
+                    cur = up;
+                    cur_start = up_start;
+                }
                 _ => return false,
             }
         }
         false
+    }
+
+    /// Eligible `AgentProcess` records for `mode`.
+    pub fn eligible(list: &[AgentProcess], mode: Mode) -> Vec<AgentProcess> {
+        list.iter()
+            .copied()
+            .filter(|p| p.scoped || mode == Mode::Full)
+            .collect()
     }
 }
 
@@ -329,15 +351,25 @@ mod tests {
         assert_eq!(AgentProcesses::ids(&all, Mode::Full), vec![10, 11, 12]);
         assert_eq!(AgentProcesses::ids(&all, Mode::Default), vec![11, 12]);
 
+        let eligible = AgentProcesses::eligible(&all, Mode::Default);
         let parent = |pid: u32| match pid {
             300 => Some(200),
             200 => Some(11),
             11 => Some(4),
+            400 => Some(11), // older personal process whose exited parent PID 11 was recycled
             _ => None,
         };
-        assert!(AgentProcesses::owns_with(&[11], 300, parent));
-        assert!(AgentProcesses::owns_with(&[11], 11, parent));
-        assert!(!AgentProcesses::owns_with(&[11], 999, parent));
-        assert!(!AgentProcesses::owns_with(&[11], 0, parent));
+        let start = |pid: u32| match pid {
+            11 => Some(6),
+            200 => Some(8),
+            300 => Some(9),
+            400 => Some(2), // started BEFORE recycled parent PID 11 (start=6)
+            _ => None,
+        };
+        assert!(AgentProcesses::owns_with(&eligible, 300, parent, start));
+        assert!(AgentProcesses::owns_with(&eligible, 11, parent, start));
+        assert!(!AgentProcesses::owns_with(&eligible, 400, parent, start));
+        assert!(!AgentProcesses::owns_with(&eligible, 999, parent, start));
+        assert!(!AgentProcesses::owns_with(&eligible, 0, parent, start));
     }
 }

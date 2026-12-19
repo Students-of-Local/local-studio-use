@@ -49,6 +49,15 @@ struct ScopedWin {
     kind: &'static str,
 }
 
+#[derive(Clone, Debug)]
+struct OpenedWin {
+    hwnd: i64,
+    app: String,
+    pid: u32,
+    start_time: Option<u64>,
+    scoped: bool,
+}
+
 pub struct Engine<B: Backend> {
     pub connector: bool,
     pub backend: B,
@@ -56,8 +65,8 @@ pub struct Engine<B: Backend> {
     latest: Option<String>,
     last_rows: HashMap<i64, Vec<Row>>,
     clipboard: Option<String>,
-    /// Windows this session opened, with the app it was asked for.
-    opened: Vec<(i64, String)>,
+    /// Windows this session opened, pinned to (pid, start_time, scoped) so HWND recycling or Full->Default narrowing never leaks ownership.
+    opened: Vec<OpenedWin>,
     /// Optional mode override for deterministic unit tests.
     mode_override: Option<Mode>,
     seq: u64,
@@ -151,10 +160,24 @@ impl<B: Backend> Engine<B> {
         self.backend.grants().to_json()
     }
 
+    fn is_opened_match(&self, entry: &OpenedWin, w: &WinInfo, mode: Mode) -> bool {
+        if entry.hwnd != w.hwnd || entry.pid != w.pid {
+            return false;
+        }
+        if mode != Mode::Full && !entry.scoped {
+            return false;
+        }
+        match (entry.start_time, self.backend.process_start_time(w.pid)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn all_windows(&self) -> HResult<Vec<ScopedWin>> {
         let mode = self.mode();
         let started = AgentProcesses::load_with(|pid| self.backend.process_start_time(pid));
-        let mine = AgentProcesses::ids(&started, mode);
+        let mine = AgentProcesses::eligible(&started, mode);
         let raw = self.backend.list_windows()?;
         let fg = self.backend.foreground_state();
         let mut out = Vec::with_capacity(raw.len());
@@ -162,9 +185,17 @@ impl<B: Backend> Engine<B> {
             if guard::is_window_in_use(w.hwnd, w.pid, fg) {
                 w.focused = true;
             }
-            let session_opened = self.opened.iter().any(|(id, _)| *id == w.hwnd);
+            let session_opened = self
+                .opened
+                .iter()
+                .any(|e| self.is_opened_match(e, &w, mode));
             let proc_owned = session_opened
-                || AgentProcesses::owns_with(&mine, w.pid, |p| self.backend.parent_pid(p));
+                || AgentProcesses::owns_with(
+                    &mine,
+                    w.pid,
+                    |p| self.backend.parent_pid(p),
+                    |p| self.backend.process_start_time(p),
+                );
             let scope = if proc_owned {
                 "agent_started"
             } else {
@@ -257,6 +288,13 @@ impl<B: Backend> Engine<B> {
         let deadline = Instant::now() + Duration::from_secs(wait as u64);
         let mut waited = false;
         loop {
+            if cancel::is_current_cancelled() {
+                return Err(HandsError::new(Code::Timeout, "request cancelled")
+                    .retry(Retry::Safe)
+                    .suggest(
+                        "The request was cancelled while waiting for the window to become free.",
+                    ));
+            }
             let fg = self.backend.foreground_state();
             if !guard::is_window_in_use(w.win.hwnd, w.win.pid, fg) {
                 return Ok(waited);
@@ -1115,6 +1153,12 @@ impl<B: Backend> Engine<B> {
     }
 
     fn click_row(&self, row: &Row, w: &ScopedWin, a: &Map<String, Value>) -> HResult<Value> {
+        if let Some(item) = arg_str(a, "item") {
+            return Err(not_supported(format!(
+                "context-menu item {item:?} selection is not supported on Windows background click yet"
+            ))
+            .suggest("Right-click without item, snapshot the popup menu, and click the menu item directly."));
+        }
         let button = arg_str(a, "button").unwrap_or_else(|| "left".into());
         let before_info = self.backend.probe_element(&row.elem).ok();
         let before_wins = self.pid_windows(w.win.pid);
@@ -1331,6 +1375,12 @@ impl<B: Backend> Engine<B> {
     }
 
     fn click_at(&self, a: &Map<String, Value>, wait: Option<i64>) -> HResult<Value> {
+        if let Some(item) = arg_str(a, "item") {
+            return Err(not_supported(format!(
+                "context-menu item {item:?} selection is not supported on Windows background click_at yet"
+            ))
+            .suggest("Right-click without item, snapshot the popup menu, and click the menu item directly."));
+        }
         let window = arg_i(a, "window").unwrap_or(0);
         let w = self.acting_window(window, wait)?;
         let (x, y) = (
@@ -1554,47 +1604,102 @@ impl<B: Backend> Engine<B> {
             ));
         }
         let tree = self.backend.walk_tree(w.win.hwnd, None, 12, 3000)?;
-        let bar_idx = tree
+        // Windows UIA exposes the titlebar "System" menubar before the "Application" menubar.
+        // Collect all menubars, preferring non-"System" menubars first, and match path[0] across them.
+        let mut bar_indices: Vec<usize> = tree
             .nodes
             .iter()
-            .position(|n| n.info.role == "menubar")
-            .ok_or_else(|| {
-                not_supported(format!(
-                    "window {window} has no menu bar in its UI Automation tree"
-                ))
-                .suggest("Click the window's menu button with click instead.")
-            })?;
-        let mut cur_elem = tree.nodes[bar_idx].info.id.clone();
-        let mut last_info = tree.nodes[bar_idx].info.clone();
-        for (depth, title) in path.iter().enumerate() {
+            .enumerate()
+            .filter(|(_, n)| n.info.role == "menubar")
+            .map(|(i, _)| i)
+            .collect();
+        if bar_indices.is_empty() {
+            return Err(not_supported(format!(
+                "window {window} has no menu bar in its UI Automation tree"
+            ))
+            .suggest("Click the window's menu button with click instead."));
+        }
+        bar_indices.sort_by_key(|&i| {
+            let nm = tree.nodes[i].info.name.trim();
+            if nm.eq_ignore_ascii_case("system") {
+                1
+            } else {
+                0
+            }
+        });
+        let mut first_hit: Option<ElemInfo> = None;
+        for idx in bar_indices {
+            let sub = self
+                .backend
+                .walk_tree(w.win.hwnd, Some(&tree.nodes[idx].info.id), 4, 500)?;
+            if let Some(node) = sub.nodes.iter().skip(1).find(|n| {
+                (n.info.role == "menuitem" || n.info.role == "menu" || n.info.role == "button")
+                    && n.info.name.trim().eq_ignore_ascii_case(&path[0])
+            }) {
+                first_hit = Some(node.info.clone());
+                break;
+            }
+        }
+        let Some(first_node) = first_hit else {
+            return Err(not_supported(format!(
+                "no menu item {} in the menu bar",
+                rows::quoted(&path[0])
+            ))
+            .retry(Retry::Safe));
+        };
+        let mut cur_elem = first_node.id.clone();
+        let mut last_info = first_node;
+        let mut expanded_stack: Vec<ElemId> = Vec::new();
+        for (depth, title) in path.iter().enumerate().skip(1) {
+            // Only expand an intermediate menu if it is not already expanded so we never toggle it closed.
+            if !last_info.expanded.unwrap_or(false) {
+                let _ = self.backend.invoke_element(&cur_elem, 1);
+                expanded_stack.push(cur_elem.clone());
+            }
             let sub = self
                 .backend
                 .walk_tree(w.win.hwnd, Some(&cur_elem), 4, 500)?;
-            let found = sub.nodes.iter().skip(1).find(|n| {
-                (n.info.role == "menuitem" || n.info.role == "menu" || n.info.role == "button")
-                    && n.info.name.trim().eq_ignore_ascii_case(title)
-            });
+            let mut found = sub
+                .nodes
+                .iter()
+                .skip(1)
+                .find(|n| {
+                    (n.info.role == "menuitem" || n.info.role == "menu" || n.info.role == "button")
+                        && n.info.name.trim().eq_ignore_ascii_case(title)
+                })
+                .map(|n| n.info.clone());
+            // Some Win32/UIA popups detach from the MenuItem into a window-rooted Menu node.
+            if found.is_none() {
+                if let Ok(full) = self.backend.walk_tree(w.win.hwnd, None, 8, 1000) {
+                    found = full
+                        .nodes
+                        .iter()
+                        .find(|n| {
+                            n.info.role == "menuitem"
+                                && n.info.name.trim().eq_ignore_ascii_case(title)
+                        })
+                        .map(|n| n.info.clone());
+                }
+            }
             let Some(node) = found else {
+                // Collapse any menus we opened before returning the error.
+                for opened in expanded_stack.into_iter().rev() {
+                    let _ = self.backend.invoke_element(&opened, 1);
+                }
                 let so_far = path[..depth].join(" > ");
                 return Err(not_supported(format!(
-                    "no menu item {} {}",
+                    "no menu item {} under {so_far}",
                     rows::quoted(title),
-                    if so_far.is_empty() {
-                        "in the menu bar".to_string()
-                    } else {
-                        format!("under {so_far}")
-                    }
                 ))
                 .retry(Retry::Safe));
             };
-            cur_elem = node.info.id.clone();
-            last_info = node.info.clone();
-            // Expand intermediate submenus so the next segment becomes reachable in UIA.
-            if depth + 1 < path.len() {
-                let _ = self.backend.invoke_element(&cur_elem, 1);
-            }
+            cur_elem = node.id.clone();
+            last_info = node;
         }
         if !last_info.enabled {
+            for opened in expanded_stack.into_iter().rev() {
+                let _ = self.backend.invoke_element(&opened, 1);
+            }
             return Err(not_supported(format!(
                 "{} is disabled right now",
                 path.join(" > ")
@@ -1769,10 +1874,14 @@ impl<B: Backend> Engine<B> {
         }
         if !arg_b(a, "new_window") && a.contains_key("new_window") {
             let all = self.all_windows()?;
-            if let Some((id, _)) = self.opened.iter().rev().find(|(id, name)| {
-                name.eq_ignore_ascii_case(trimmed) && all.iter().any(|w| w.win.hwnd == *id)
+            if let Some(w) = self.opened.iter().rev().find_map(|entry| {
+                if !entry.app.eq_ignore_ascii_case(trimmed) {
+                    return None;
+                }
+                all.iter()
+                    .find(|w| self.is_opened_match(entry, &w.win, mode))
+                    .cloned()
             }) {
-                let w = all.iter().find(|w| w.win.hwnd == *id).cloned().unwrap();
                 return Ok(Out::data(json!({
                     "window": w.win.hwnd,
                     "app": w.win.app,
@@ -1793,7 +1902,9 @@ impl<B: Backend> Engine<B> {
             resolved_targets.push(handoff_target(t.as_str().unwrap_or(""))?);
         }
         let launch = self.backend.open_app(trimmed, &resolved_targets, mode)?;
-        AgentProcesses::add_with(launch.pid, mode != Mode::Full, |pid| {
+        let scoped = mode != Mode::Full;
+        let start_time = self.backend.process_start_time(launch.pid);
+        AgentProcesses::add_with(launch.pid, scoped, |pid| {
             self.backend.process_start_time(pid)
         });
         let hwnd = launch.hwnd.ok_or_else(|| {
@@ -1806,7 +1917,13 @@ impl<B: Backend> Engine<B> {
             )
             .suggest("List windows to check if it finished starting.")
         })?;
-        self.opened.push((hwnd, trimmed.to_string()));
+        self.opened.push(OpenedWin {
+            hwnd,
+            app: trimmed.to_string(),
+            pid: launch.pid,
+            start_time,
+            scoped,
+        });
         Ok(Out::data(json!({
             "window": hwnd,
             "app": launch.app,
@@ -1825,7 +1942,12 @@ impl<B: Backend> Engine<B> {
             return Err(read_only("close"));
         }
         let id = arg_i(a, "window").unwrap_or(0);
-        if !self.opened.iter().any(|(w, _)| *w == id) {
+        let w = self.window(id, mode)?;
+        let owned_by_session = self
+            .opened
+            .iter()
+            .any(|e| self.is_opened_match(e, &w.win, mode));
+        if !owned_by_session {
             return Err(HandsError::new(
                 Code::PermissionDenied,
                 format!("window {id} wasn't opened by this session, so close refuses it"),
@@ -1833,7 +1955,6 @@ impl<B: Backend> Engine<B> {
             .retry(Retry::Never)
             .suggest("close only closes windows returned by open in this session."));
         }
-        let w = self.window(id, mode)?;
         // Fail-closed: never close a window while the person is actively using it.
         let fg = self.backend.foreground_state();
         if guard::is_window_in_use(w.win.hwnd, w.win.pid, fg) {
@@ -1852,7 +1973,7 @@ impl<B: Backend> Engine<B> {
             let exists = self
                 .backend
                 .list_windows()
-                .map(|ws| ws.iter().any(|x| x.hwnd == id))
+                .map(|ws| ws.iter().any(|x| x.hwnd == id && x.pid == w.win.pid))
                 .unwrap_or(false);
             if !exists {
                 closed = true;
@@ -1861,7 +1982,8 @@ impl<B: Backend> Engine<B> {
             std::thread::sleep(Duration::from_millis(80));
         }
         if closed {
-            self.opened.retain(|(w, _)| *w != id);
+            self.opened
+                .retain(|e| !(e.hwnd == id && e.pid == w.win.pid));
         }
         Ok(Out::data(json!({
             "action": "close",
@@ -2421,9 +2543,46 @@ mod tests {
     #[test]
     fn open_refuses_personal_data_apps_and_opaque_launchers() {
         let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
-        for blocked in ["chrome", "msedge.exe", "powershell", "cmd.exe", "explorer"] {
+        for blocked in [
+            "chrome",
+            "msedge.exe",
+            "powershell",
+            "cmd.exe",
+            "C:cmd.exe",
+            "explorer",
+            "C:explorer.exe",
+        ] {
             let err = eng.run("open", &map(json!({"app": blocked}))).unwrap_err();
             assert_eq!(err.code, Code::NeedsSandbox, "{blocked}");
         }
+    }
+
+    #[test]
+    fn click_with_context_menu_item_refuses_not_supported_and_narrowing_drops_full_ownership() {
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        let opened = eng
+            .run("open", &map(json!({"app": "notepad"})))
+            .unwrap()
+            .data
+            .unwrap();
+        let wid = opened["window"].as_i64().unwrap();
+
+        // Context-menu item selection must fail honestly with NotSupported instead of silently succeeding.
+        let item_err = eng
+            .run(
+                "click_at",
+                &map(json!({"window": wid, "x": 10, "y": 10, "button": "right", "item": "Copy"})),
+            )
+            .unwrap_err();
+        assert_eq!(item_err.code, Code::NotSupported);
+
+        // Narrowing from Full to Default must not leak ownership of a Full-opened window.
+        eng.mode_override = Some(Mode::Default);
+        let wins = eng.run("windows", &map(json!({}))).unwrap().data.unwrap();
+        let list = wins["windows"].as_array().unwrap();
+        assert!(
+            !list.iter().any(|w| w["window"] == json!(wid)),
+            "Full-opened window must not remain owned after narrowing to Default"
+        );
     }
 }
