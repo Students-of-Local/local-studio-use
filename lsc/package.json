@@ -1,0 +1,36 @@
+{
+	"name": "local-studio-computer",
+	"version": "2.0.0",
+	"description": "Local Studio Computer (lsc): background OS computer use and zero-extension browser control for agents",
+	"license": "AGPL-3.0",
+	"type": "module",
+	"bin": {
+		"lsc": "./dist/index.js",
+		"local-studio-computer-cli": "./dist/index.js"
+	},
+	"files": [
+		"dist",
+		"README.md"
+	],
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"typecheck": "tsc --noEmit",
+		"check": "npm run typecheck && npm run build",
+		"test": "npm run build && node --test ../cli/test/hands-conformance.test.mjs test/lsc.test.mjs",
+		"prepublishOnly": "npm run build"
+	},
+	"engines": {
+		"node": ">=20"
+	},
+	"dependencies": {
+		"@modelcontextprotocol/sdk": "^1.32.2",
+		"ws": "^8.22.1",
+		"zod": "^3.25.0"
+	},
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"@types/ws": "^8.18.2",
+		"esbuild": "^0.25.10",
+		"typescript": "^5.8.0"
+	}
+}
