@@ -182,4 +182,19 @@ final class PermissionHelperTests: XCTestCase {
             CGRect(x: 150, y: 180, width: 715, height: 600)
         )
     }
+
+    func testDragURLRejectsBuildDirectoryAndParseGrantArgsSupportsTarget() {
+        XCTAssertNil(PermissionHelper.dragURL(bundleURL: URL(fileURLWithPath: "/tmp/hands/.build/debug")))
+        XCTAssertEqual(
+            PermissionHelper.dragURL(bundleURL: URL(fileURLWithPath: "/Applications/Local Studio.app"))?.path,
+            "/Applications/Local Studio.app"
+        )
+        XCTAssertEqual(
+            try? PermissionHelper.parseGrantArgs(["accessibility", "--target", "/Applications/T3 Code.app"]).get(),
+            PermissionHelper.GrantOptions(scope: .accessibility, noUI: false, targetPath: "/Applications/T3 Code.app")
+        )
+        if case .success = PermissionHelper.parseGrantArgs(["--target"]) {
+            XCTFail("expected error when --target has no path")
+        }
+    }
 }

@@ -75,9 +75,11 @@ public enum PermissionHelper {
     public struct GrantOptions: Equatable, Sendable {
         public var scope: GrantScope
         public var noUI: Bool
-        public init(scope: GrantScope = .all, noUI: Bool = false) {
+        public var targetPath: String?
+        public init(scope: GrantScope = .all, noUI: Bool = false, targetPath: String? = nil) {
             self.scope = scope
             self.noUI = noUI
+            self.targetPath = targetPath
         }
     }
 
@@ -86,14 +88,23 @@ public enum PermissionHelper {
         public init(_ message: String) { self.message = message }
     }
 
-    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui]`.
+    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui] [--target <path>]`.
     public static func parseGrantArgs(_ args: [String]) -> Result<GrantOptions, GrantArgError> {
         var scope: GrantScope?
         var noUI = false
-        for arg in args {
+        var targetPath: String?
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
             switch arg {
             case "--no-ui":
                 noUI = true
+            case "--target":
+                guard i + 1 < args.count, !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(GrantArgError("--target requires a file path"))
+                }
+                targetPath = args[i + 1]
+                i += 1
             case "accessibility":
                 if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
                 scope = .accessibility
@@ -106,8 +117,9 @@ public enum PermissionHelper {
             default:
                 return .failure(GrantArgError("unknown grant option \(arg)"))
             }
+            i += 1
         }
-        return .success(GrantOptions(scope: scope ?? .all, noUI: noUI))
+        return .success(GrantOptions(scope: scope ?? .all, noUI: noUI, targetPath: targetPath))
     }
 
     // MARK: Drag target
@@ -156,9 +168,11 @@ public enum PermissionHelper {
         return name.isEmpty ? "Local Studio" : name
     }
 
-    /// The file URL the tile carries: supports both `.app` bundles and standalone executables.
+    /// The `.app` bundle URL the legacy host helper carries, or nil for non-`.app` paths (e.g. `.build/debug`).
     public static func dragURL(bundleURL: URL) -> URL? {
-        dragTarget(for: bundleURL)?.url
+        let std = bundleURL.standardizedFileURL
+        guard std.isFileURL, std.pathExtension.lowercased() == "app" else { return nil }
+        return std
     }
 
     // MARK: Window geometry

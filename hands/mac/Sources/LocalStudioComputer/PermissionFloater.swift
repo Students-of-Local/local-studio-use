@@ -14,40 +14,45 @@ enum PermissionGrantCLI {
         let options: PermissionHelper.GrantOptions
         switch PermissionHelper.parseGrantArgs(args) {
         case .failure(let error):
-            let text = "local-studio-computer: \(error.message)\nusage: local-studio-computer grant [accessibility|screen-recording|all] [--no-ui]\n"
+            let text = "local-studio-computer: \(error.message)\nusage: local-studio-computer grant [accessibility|screen-recording|all] [--no-ui] [--target <path>]\n"
             FileHandle.standardError.write(Data(text.utf8))
             return 2
         case .success(let parsed):
             options = parsed
         }
 
-        let program = AccessibilityGrant.responsibleProgram()
+        let responsible = AccessibilityGrant.responsibleProgram()
+        let explicitTarget = options.targetPath.map { AccessibilityGrant.program(at: $0) }
+        let program = explicitTarget ?? responsible
+        let externalTarget = explicitTarget != nil && program.path != responsible.path
         let target = PermissionHelper.dragTarget(for: URL(fileURLWithPath: program.path), displayName: program.name)
             ?? PermissionHelper.DragTarget(url: URL(fileURLWithPath: program.path), displayName: program.name, isAppBundle: !program.plain)
         let kinds = options.scope.kinds
 
         if options.noUI {
-            return printStatus(kinds: kinds, target: target)
+            return printStatus(kinds: kinds, target: target, externalTarget: externalTarget)
         }
 
-        let missing = kinds.filter { !isGranted($0) }
-        if missing.isEmpty {
-            let names = kinds.map(\.title).joined(separator: " and ")
-            print("\(target.displayName): \(names) already granted.")
-            return 0
+        if !externalTarget {
+            let missing = kinds.filter { !isGranted($0) }
+            if missing.isEmpty {
+                let names = kinds.map(\.title).joined(separator: " and ")
+                print("\(target.displayName): \(names) already granted.")
+                return 0
+            }
         }
 
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
 
-        let controller = PermissionFloaterController(kinds: kinds, target: target)
+        let controller = PermissionFloaterController(kinds: kinds, target: target, externalTarget: externalTarget)
         let allGranted = controller.run()
         if allGranted {
             let names = kinds.map(\.title).joined(separator: " and ")
             print("\(target.displayName): \(names) granted.")
             return 0
         }
-        return 1
+        return externalTarget ? 0 : 1
     }
 
     static func isGranted(_ kind: PermissionHelper.PermissionKind) -> Bool {
@@ -82,14 +87,14 @@ enum PermissionGrantCLI {
         }
     }
 
-    private static func printStatus(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget) -> Int32 {
+    private static func printStatus(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget, externalTarget: Bool) -> Int32 {
         var allOK = true
         for kind in kinds {
-            if isGranted(kind) {
+            if !externalTarget && isGranted(kind) {
                 print("\(kind.title): granted (\(target.displayName))")
             } else {
                 allOK = false
-                print("\(kind.title): missing")
+                print("\(kind.title): \(externalTarget ? "check in System Settings" : "missing")")
                 print("  Open \(kind.settingsPath)")
                 print("  Add and enable \(target.displayName) (\(target.url.path))")
             }
@@ -364,6 +369,10 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
         let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
     }
 
     override func resetCursorRects() {
@@ -724,15 +733,71 @@ private final class PermissionFloaterPanel: NSPanel {
 
 private final class PermissionFloaterController {
     private let target: PermissionHelper.DragTarget
+    private let externalTarget: Bool
     private var flow: PermissionHelper.Flow
     private var panel: PermissionFloaterPanel?
     private var timer: Timer?
     private var lastFrame: CGRect?
     private var allGranted = false
+    private var dismissed = false
+    private var screenRecordingLiveGranted = false
+    private var lastScreenProbeTime: TimeInterval = 0
+    private var screenProbeInFlight = false
+    private let probeQueue = DispatchQueue(label: "local-studio-computer.grant-probe")
 
-    init(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget) {
+    init(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget, externalTarget: Bool = false) {
         self.target = target
-        self.flow = PermissionHelper.Flow(kinds: kinds, isGranted: PermissionGrantCLI.isGranted, now: ProcessInfo.processInfo.systemUptime)
+        self.externalTarget = externalTarget
+        self.screenRecordingLiveGranted = !externalTarget && PermissionGrantCLI.isGranted(.screenRecording)
+        let initialCheck: (PermissionHelper.PermissionKind) -> Bool = { kind in
+            externalTarget ? false : PermissionGrantCLI.isGranted(kind)
+        }
+        self.flow = PermissionHelper.Flow(kinds: kinds, isGranted: initialCheck, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func liveIsGranted(_ kind: PermissionHelper.PermissionKind) -> Bool {
+        if externalTarget { return false }
+        switch kind {
+        case .accessibility:
+            return AXIsProcessTrusted()
+        case .screenRecording:
+            if screenRecordingLiveGranted { return true }
+            if CGPreflightScreenCaptureAccess() {
+                screenRecordingLiveGranted = true
+                return true
+            }
+            return false
+        }
+    }
+
+    private func maybeProbeScreenRecording(now: TimeInterval) {
+        guard !externalTarget, !screenRecordingLiveGranted, !screenProbeInFlight else { return }
+        guard flow.current == .screenRecording else { return }
+        guard now - lastScreenProbeTime >= 0.75 else { return }
+        lastScreenProbeTime = now
+        screenProbeInFlight = true
+        // Spawn a fresh child probe so macOS SkyLight does not serve a stale per-process negative cache.
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0])
+        probeQueue.async { [weak self] in
+            let proc = Process()
+            proc.executableURL = exe
+            proc.arguments = ["grant", "screen-recording", "--no-ui"]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let ok: Bool
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                ok = proc.terminationStatus == 0
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.screenProbeInFlight = false
+                if ok { self.screenRecordingLiveGranted = true }
+            }
+        }
     }
 
     func run() -> Bool {
@@ -750,7 +815,9 @@ private final class PermissionFloaterController {
             RunLoop.main.add(timer, forMode: .common)
         }
         tick()
-        NSApp.run()
+        if !dismissed {
+            NSApp.run()
+        }
         return allGranted
     }
 
@@ -760,8 +827,9 @@ private final class PermissionFloaterController {
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
+        maybeProbeScreenRecording(now: now)
         let settingsRect = currentSettingsRect()
-        let transition = flow.step(now: now, settings: settingsRect, isGranted: PermissionGrantCLI.isGranted)
+        let transition = flow.step(now: now, settings: settingsRect, isGranted: liveIsGranted)
 
         switch transition {
         case .openPane(let next):
@@ -824,6 +892,8 @@ private final class PermissionFloaterController {
     }
 
     private func dismiss(allGranted: Bool) {
+        guard !dismissed else { return }
+        dismissed = true
         self.allGranted = allGranted
         flow.dismiss()
         timer?.invalidate()
