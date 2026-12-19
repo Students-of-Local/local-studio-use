@@ -453,3 +453,17 @@ test("--kind stub lists the stub tasks, and --kind all leaves out computer tasks
 	const kinds = new Set(all.stdout.trim().split("\n").map((l) => l.split("\t")[0]));
 	assert.deepEqual([...kinds].sort(), ["browser", "stub"]);
 });
+
+test("wait_for distinguishes a visible control, an absent control and a malformed batch", async () => {
+	const s = startStub("wait-for");
+	try {
+		await s.call("open", { app: "Tally" });
+		const window = (await s.call("windows")).json.data.windows[0].id;
+		assert.equal((await s.call("wait_for", { window, text: "7", role: "button" })).json.data.found, true);
+		assert.equal((await s.call("wait_for", { window, text: "Nonexistent", gone: true })).json.data.gone, true);
+		assert.equal((await s.call("wait_for", { window, text: "7", gone: true })).json.error.code, "timeout");
+		assert.equal((await s.call("run_steps", { steps: [{ tool: "wait_for", args: { window } }] })).json.error.code, "bad_arguments");
+	} finally {
+		s.stop();
+	}
+});
