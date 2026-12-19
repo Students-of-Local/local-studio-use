@@ -44,8 +44,9 @@ const LOCAL_NEVER = new Set(["lend", "return", "status"]);
  */
 export const CONNECTOR_SERVERS: readonly string[] = ["local-studio-connector"];
 
-const READ = ["windows", "snapshot", "find", "get", "shot"];
+const READ = ["windows", "snapshot", "find", "get", "wait_for", "shot"];
 const ACT = ["click", "type", "set_value", "press", "click_at", "drag", "scroll", "select", "toggle", "menu", "run_steps", "open"];
+const STEP_OK = new Set([...ACT.filter((v) => v !== "run_steps" && v !== "open"), "wait_for"]);
 
 /**
  * Why a connector session's `run_steps` can't go to the helper, or undefined: each step's tool must be a verb named in
@@ -59,7 +60,7 @@ export function stepRefusal(args: unknown, allowed: Set<string>): string | undef
 		const raw = (step as { tool?: unknown } | null)?.tool;
 		if (typeof raw !== "string") continue;
 		const verb = raw.replace(/^computer_/, "").replaceAll("-", "_");
-		if (verb === "run_steps" || !ACT.includes(verb) || !allowed.has(PREFIX + verb)) return `step ${i + 1}: ${raw} isn't a tool this session can use, so nothing ran.`;
+		if (!STEP_OK.has(verb) || !allowed.has(PREFIX + verb)) return `step ${i + 1}: ${raw} isn't a tool this session can use, so nothing ran.`;
 	}
 	return undefined;
 }

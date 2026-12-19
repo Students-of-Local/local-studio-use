@@ -1,22 +1,167 @@
 import Foundation
 
-/// The drag helper: a small panel beside System Settings with the host app's tile to drag into a Privacy list. It shows only
-/// after you press a list permission's button and System Settings comes up, follows that window, and goes away the moment
-/// the permission is on (after a short "done") or System Settings closes. Plain geometry and timing, tested without AppKit.
-/// System Settings is read from the window server's list (owner and bounds only), never scripted or clicked.
+/// The drag helper: a floating panel beside System Settings with the responsible app or binary tile to drag into a
+/// Privacy & Security list. It opens the requested pane, follows System Settings without covering the Privacy list,
+/// transitions to a done state the moment the permission flips on, and dismisses cleanly. Plain geometry, target
+/// resolution, argument parsing, and state machine in Foundation, tested without AppKit.
 public enum PermissionHelper {
     public static let settingsBundleID = "com.apple.systempreferences"
-    /// The helper's size: an app tile and one line.
-    public static let size = CGSize(width: 260, height: 92)
+    /// The helper's size: brand header, draggable target tile, instruction line, and quick actions.
+    public static let size = CGSize(width: 300, height: 156)
     public static let gap: CGFloat = 12
     /// System Settings' sidebar, the one part of its window the helper may cover when no screen has room beside it.
     public static let settingsSidebarWidth: CGFloat = 215
-    /// How long to wait for System Settings to come up after the button, before giving up quietly.
+    /// How long to wait for System Settings to come up before giving up quietly.
     public static let waitForSettings: TimeInterval = 8
     /// System Settings may vanish from the list for a moment while it switches panes: closed only after this long.
     public static let goneAfter: TimeInterval = 0.8
-    /// How long the "done" state stays.
+    /// How long the "done" state stays before auto-dismissing or advancing to the next permission.
     public static let successFor: TimeInterval = 1.2
+
+    // MARK: Permissions & Copy
+
+    public enum PermissionKind: String, CaseIterable, Equatable, Sendable {
+        case accessibility
+        case screenRecording = "screen-recording"
+
+        public var title: String {
+            switch self {
+            case .accessibility: "Accessibility"
+            case .screenRecording: "Screen Recording"
+            }
+        }
+
+        public var settingsPath: String {
+            switch self {
+            case .accessibility: "System Settings > Privacy & Security > Accessibility"
+            case .screenRecording: "System Settings > Privacy & Security > Screen & System Audio Recording"
+            }
+        }
+
+        public var paneURL: URL {
+            switch self {
+            case .accessibility:
+                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+            case .screenRecording:
+                URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+            }
+        }
+
+        public func instruction(for displayName: String) -> String {
+            let name = displayName.isEmpty ? "Local Studio" : displayName
+            return "Drag \(name) into \(title), then switch it on"
+        }
+
+        public func doneLine(for displayName: String) -> String {
+            let name = displayName.isEmpty ? "Local Studio" : displayName
+            return "\(name) is on"
+        }
+    }
+
+    public enum GrantScope: Equatable, Sendable {
+        case accessibility
+        case screenRecording
+        case all
+
+        public var kinds: [PermissionKind] {
+            switch self {
+            case .accessibility: [.accessibility]
+            case .screenRecording: [.screenRecording]
+            case .all: [.accessibility, .screenRecording]
+            }
+        }
+    }
+
+    public struct GrantOptions: Equatable, Sendable {
+        public var scope: GrantScope
+        public var noUI: Bool
+        public init(scope: GrantScope = .all, noUI: Bool = false) {
+            self.scope = scope
+            self.noUI = noUI
+        }
+    }
+
+    public struct GrantArgError: Error, Equatable, Sendable {
+        public let message: String
+        public init(_ message: String) { self.message = message }
+    }
+
+    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui]`.
+    public static func parseGrantArgs(_ args: [String]) -> Result<GrantOptions, GrantArgError> {
+        var scope: GrantScope?
+        var noUI = false
+        for arg in args {
+            switch arg {
+            case "--no-ui":
+                noUI = true
+            case "accessibility":
+                if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
+                scope = .accessibility
+            case "screen-recording", "screen_recording", "screenrecording":
+                if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
+                scope = .screenRecording
+            case "all":
+                if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
+                scope = .all
+            default:
+                return .failure(GrantArgError("unknown grant option \(arg)"))
+            }
+        }
+        return .success(GrantOptions(scope: scope ?? .all, noUI: noUI))
+    }
+
+    // MARK: Drag target
+
+    /// The file the helper tile drags into System Settings: either an `.app` bundle (Local Studio, Terminal, T3 Code)
+    /// or a standalone executable binary (`local-studio-computer`).
+    public struct DragTarget: Equatable, Sendable {
+        public let url: URL
+        public let displayName: String
+        public let isAppBundle: Bool
+
+        public init(url: URL, displayName: String, isAppBundle: Bool) {
+            self.url = url
+            self.displayName = displayName
+            self.isAppBundle = isAppBundle
+        }
+    }
+
+    /// Resolves any responsible file URL (an `.app` bundle, an executable inside an `.app` bundle, or a standalone CLI
+    /// binary) to the `DragTarget` macOS accepts in Privacy & Security lists.
+    public static func dragTarget(for url: URL, displayName: String? = nil) -> DragTarget? {
+        guard url.isFileURL else { return nil }
+        let path = url.standardizedFileURL.path
+        guard !path.isEmpty, path != "/" else { return nil }
+        if let range = path.range(of: ".app/") {
+            let bundlePath = String(path[..<range.lowerBound]) + ".app"
+            let bundleURL = URL(fileURLWithPath: bundlePath)
+            let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
+            return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
+        }
+        if url.pathExtension.lowercased() == "app" {
+            let bundleURL = URL(fileURLWithPath: path)
+            let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
+            return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
+        }
+        let binaryURL = URL(fileURLWithPath: path)
+        let name = cleanedDisplayName(displayName ?? binaryURL.lastPathComponent, stripApp: false)
+        return DragTarget(url: binaryURL, displayName: name, isAppBundle: false)
+    }
+
+    private static func cleanedDisplayName(_ raw: String, stripApp: Bool) -> String {
+        var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripApp, name.lowercased().hasSuffix(".app") {
+            name.removeLast(4)
+        }
+        return name.isEmpty ? "Local Studio" : name
+    }
+
+    /// The file URL the tile carries: supports both `.app` bundles and standalone executables.
+    public static func dragURL(bundleURL: URL) -> URL? {
+        dragTarget(for: bundleURL)?.url
+    }
+
+    // MARK: Window geometry
 
     /// One window from `CGWindowListCopyWindowInfo`: its owner, layer, alpha and bounds (window server coordinates, the
     /// top left of the main display at 0,0 and y growing down).
@@ -59,10 +204,12 @@ public enum PermissionHelper {
         if screen.contains(below) { return below }
         let above = CGRect(x: x, y: settings.maxY + gap, width: size.width, height: size.height)
         if screen.contains(above) { return above }
-        // No room outside: narrower and taller, at the bottom of the sidebar, so the list stays clear.
-        let narrow = CGSize(width: settingsSidebarWidth - 2 * gap, height: size.height + 28)
-        return CGRect(x: settings.minX + gap, y: clamp(settings.minY + gap, screen.minY, screen.maxY - narrow.height),
-                      width: narrow.width, height: narrow.height)
+        // No room outside: narrower, at the bottom of the sidebar, so the list stays clear.
+        let narrowWidth = max(120, min(size.width, settingsSidebarWidth - 2 * gap))
+        let narrowHeight = min(size.height + 28, max(size.height, screen.height - 2 * gap))
+        let narrowX = settings.minX + gap
+        let narrowY = clamp(settings.minY + gap, screen.minY, screen.maxY - narrowHeight)
+        return CGRect(x: narrowX, y: narrowY, width: narrowWidth, height: narrowHeight)
     }
 
     /// The part of System Settings' window that holds the list: everything right of its sidebar.
@@ -78,7 +225,7 @@ public enum PermissionHelper {
 
     static func clamp(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { max(lo, min(v, max(lo, hi))) }
 
-    // MARK: When it shows
+    // MARK: Single-pane phase state machine
 
     public enum Phase: Equatable, Sendable {
         /// The button was pressed; System Settings isn't up yet. Nothing on screen.
@@ -118,13 +265,74 @@ public enum PermissionHelper {
         }
     }
 
-    /// The one line on the helper.
-    public static let instruction = "Drag Local Studio into the list, then switch it on"
-    public static let doneLine = "Local Studio is on"
+    // MARK: Multi-permission flow state machine
 
-    /// The file the tile carries: the app that is running, so macOS adds this copy. Nil when this isn't an app bundle
-    /// (a `swift build` run), and then the helper never shows.
-    public static func dragURL(bundleURL: URL) -> URL? {
-        bundleURL.pathExtension == "app" ? bundleURL : nil
+    /// Walks one or more requested permissions in order (`all` -> Accessibility then Screen Recording), skipping any
+    /// already granted and advancing cleanly to the next pane after the `done` confirmation dwell.
+    public struct Flow: Equatable, Sendable {
+        public enum Transition: Equatable, Sendable {
+            case none
+            case openPane(PermissionKind)
+            case finished(allGranted: Bool)
+        }
+
+        public private(set) var queue: [PermissionKind]
+        public private(set) var index: Int
+        public private(set) var phase: Phase
+
+        public var current: PermissionKind? {
+            index < queue.count && phase != .closed ? queue[index] : nil
+        }
+
+        public var nextPending: PermissionKind? {
+            let nextIndex = index + 1
+            return nextIndex < queue.count ? queue[nextIndex] : nil
+        }
+
+        public var stepNumber: Int { min(index + 1, queue.count) }
+        public var totalSteps: Int { queue.count }
+        public var isFinished: Bool { current == nil }
+
+        public init(kinds: [PermissionKind], isGranted: (PermissionKind) -> Bool, now: TimeInterval) {
+            var pending: [PermissionKind] = []
+            for kind in kinds where !isGranted(kind) && !pending.contains(kind) {
+                pending.append(kind)
+            }
+            self.queue = pending
+            self.index = 0
+            self.phase = pending.isEmpty ? .closed : .waiting(since: now)
+        }
+
+        public mutating func step(now: TimeInterval, settings: CGRect?, isGranted: (PermissionKind) -> Bool) -> Transition {
+            guard let kind = current else { return .finished(allGranted: queue.allSatisfy(isGranted)) }
+            let grantedNow = isGranted(kind)
+            let nextPhase = PermissionHelper.step(phase, now: now, settings: settings, granted: grantedNow)
+            phase = nextPhase
+            guard nextPhase == .closed else { return .none }
+            if grantedNow {
+                var candidate = index + 1
+                while candidate < queue.count && isGranted(queue[candidate]) {
+                    candidate += 1
+                }
+                if candidate < queue.count {
+                    index = candidate
+                    phase = .waiting(since: now)
+                    return .openPane(queue[candidate])
+                }
+                index = queue.count
+                return .finished(allGranted: true)
+            }
+            index = queue.count
+            return .finished(allGranted: false)
+        }
+
+        public mutating func dismiss() {
+            index = queue.count
+            phase = .closed
+        }
     }
+
+    /// Default copy lines (retained for compatibility).
+    public static let instruction = PermissionKind.accessibility.instruction(for: "Local Studio")
+    public static let doneLine = PermissionKind.accessibility.doneLine(for: "Local Studio")
 }

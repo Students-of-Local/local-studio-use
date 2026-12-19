@@ -65,6 +65,7 @@ public enum HandsTools {
             HandsParam("depth", .integer, "How deep to read (default 10)."),
             HandsParam("screenshot", .boolean, "Also return a picture of the window (longest side 1280), with how its pixels map to window points."),
             HandsParam("zoom", .string, "With screenshot: only this region, x,y,width,height in window points, like \"0,0,400,300\". Crops the MCP image; the saved file stays whole. A zoom outside the window is refused before anything is captured."),
+            HandsParam("annotate", .boolean, "With screenshot: overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[]."),
         ], acts: false),
         HandsTool(verb: "find", summary: "Search one window's accessibility tree and return the matching elements with refs. To click an element by its label, skip find: click with window and text does both.", params: [
             HandsParam("app", .string, "App name or bundle id."),
@@ -123,28 +124,48 @@ public enum HandsTools {
             HandsParam("y2", .integer, "End, points from the window's top edge.", required: true),
             HandsParam("steps", .integer, "Intermediate moves (default 12, at most 200)."),
         ], acts: true),
-        HandsTool(verb: "scroll", summary: "Scroll an element by ref.", params: [
-            refParam,
+        HandsTool(verb: "scroll", summary: "Scroll an element by ref, or by its label in a window (no snapshot needed).", params: [
+            HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.", positional: true),
+            HandsParam("window", .integer, "With label: the window id from `windows`."),
+            HandsParam("label", .string, "With window: the label of the scrollable element."),
+            HandsParam("role", .string, "With label: narrow to a role when the label appears more than once."),
             HandsParam("direction", .string, "up, down, left or right.", required: true, positional: true),
             HandsParam("amount", .integer, "Notches (default 3)."),
         ], acts: true),
-        HandsTool(verb: "select", summary: "Choose an option in a list, menu or popup by ref.", params: [
-            refParam,
+        HandsTool(verb: "select", summary: "Choose an option in a list, menu or popup by ref, or by its label in a window (no snapshot needed).", params: [
+            HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.", positional: true),
+            HandsParam("window", .integer, "With label: the window id from `windows`."),
+            HandsParam("label", .string, "With window: the label of the list, combo box or popup."),
+            HandsParam("role", .string, "With label: narrow to a role when the label appears more than once."),
             HandsParam("option", .string, "The text of the option to choose.", required: true, positional: true, rest: true),
         ], acts: true),
         HandsTool(verb: "menu", summary: "Run a menu-bar command of the window's app by its titles, without opening the menu on screen. Only in a copy your own `open` started, with this its one window. Refused: the Apple, Window and Help menus, the app menu but About and Settings, full screen, Open and Open Recent, cut, copy and paste, and what leaves the app (Emoji, Dictation, Speech, Print, Share). A panel it raises within 1 s is cancelled and the call fails; so does a window it raises off the agent workspace, closed when Local Studio can. Example: {\"window\":4211,\"path\":\"Format > Font > Bold\"}", params: [
             HandsParam("window", .integer, "Window id from `windows`.", required: true),
             HandsParam("path", .string, "Menu titles from the menu bar down, separated by >.", required: true, positional: true, rest: true),
         ], acts: true),
-        HandsTool(verb: "run-steps", summary: "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu (at most \(RunSteps.maxSteps)). Row numbers use your latest snapshot. To skip waiting for busy apps, use {\"wait\":0,\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: [
+        HandsTool(verb: "run-steps", summary: "Several actions in one call, on one window or more, then one read of what changed in the last. Every step is checked before any runs; consecutive steps on one window run back to back with nothing else acting in between, and the run stops at the first step that fails, isn't verified or raises a dialog or sheet. Steps: click, type, set_value, press, click_at, drag, scroll, select, toggle, menu, wait_for (at most \(RunSteps.maxSteps)). Row numbers use your latest snapshot. To skip waiting for busy apps, use {\"wait\":0,\"steps\":[{\"tool\":\"click\",\"args\":{\"ref\":\"5\"}},{\"tool\":\"type\",\"args\":{\"ref\":\"7\",\"text\":\"hi\"}}]}", params: [
             HandsParam("steps", .objectList, "Actions in order, each {tool, args}. A step's wait overrides the batch wait.", required: true),
         ], acts: true),
-        HandsTool(verb: "toggle", summary: "Flip a checkbox, switch or disclosure by ref. Prints the state it read back.", params: [refParam], acts: true),
-        HandsTool(verb: "shot", summary: "Capture one window as a PNG, even while it is parked out of view. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Needs Screen Recording for Local Studio. Example: {\"window\":4211,\"zoom\":\"0,0,400,300\"}", params: [
+        HandsTool(verb: "toggle", summary: "Flip a checkbox, switch or disclosure by ref, or by its label in a window (no snapshot needed). Prints the state it read back.", params: [
+            HandsParam("ref", .string, "A ref like @s8f3k2p9:e5, or a row number from your latest snapshot, like 5. Or pass window and label instead.", positional: true),
+            HandsParam("window", .integer, "With label: the window id from `windows`."),
+            HandsParam("label", .string, "With window: the label of the checkbox, switch or disclosure."),
+            HandsParam("role", .string, "With label: narrow to a role when the label appears more than once."),
+        ], acts: true),
+        HandsTool(verb: "wait-for", summary: "Wait in the background until an element matching text, query or role appears (or disappears with gone: true) in a window, without polling round trips. Interruptible via notifications/cancelled or hands/stop. Example: {\"window\":4211,\"text\":\"Export\",\"timeout_ms\":5000}", params: [
+            HandsParam("window", .integer, "Window id from `windows`.", required: true),
+            HandsParam("text", .string, "Element label or value to wait for."),
+            HandsParam("query", .string, "Snapshot query (any case, several with |) to wait for."),
+            HandsParam("role", .string, "Optional role filter (button, textfield, sheet, ...)."),
+            HandsParam("gone", .boolean, "Wait until no matching element remains (default false)."),
+            HandsParam("timeout_ms", .integer, "Milliseconds to wait, 50 to 30000 (default 5000)."),
+        ], acts: false),
+        HandsTool(verb: "shot", summary: "Capture one window as a PNG, even while it is parked out of view. Over MCP the picture comes back fitted to 1280 pixels, labeled untrusted, with how its pixels map to window points. Needs Screen Recording for Local Studio. Example: {\"window\":4211,\"annotate\":true}", params: [
             HandsParam("window", .integer, "Window id.", required: true),
             HandsParam("out", .string, "A file name (no folder) for the PNG; it is written in Local Studio's own shots folder."),
             HandsParam("zoom", .string, "Only this region of the window, x,y,width,height in window points, like \"0,0,400,300\". Crops the MCP image; the saved file stays whole. A zoom outside the window is refused before anything is captured."),
             HandsParam("cursor", .boolean, "Draw the agent cursor where it last acted in this window, if it did in the last 30 seconds and was on screen. Off by default, so the picture is the app itself."),
+            HandsParam("annotate", .boolean, "Overlay numbered Local Studio cobalt Set-of-Marks badges on interactive elements in the MCP image and return matching marks[]."),
         ], acts: true),
         HandsTool(verb: "open", summary: "Start work in the background: open an app, or files from the agent handoff folder in it, on the agent workspace, without activating it or switching what the person sees. It answers with the new window's id once the window exists (it waits up to `wait` seconds, at most 7), and focus: {changed, returned} says whether macOS brought the app forward and Local Studio gave the keyboard back. Each call makes a fresh window by default (a separate copy, or New Window from behind in a running copy under Full Access; the person's windows never move); new_window: false reuses a window this session already opened in that app. Apps that hold the user's own data (Safari, Notes, Mail, Messages, Calendar, Photos) answer needs_sandbox; URLs wait for agent browser profiles.", params: [
             HandsParam("app", .string, "App name or bundle id.", required: true, positional: true),
@@ -340,10 +361,18 @@ public enum HandsParse {
                 return .failure(usage(tool, r.args["text"] != nil || r.args["window"] != nil ? "text and window go together" : "ref is missing (or pass window and text)"))
             }
         }
-        if tool.verb == "type" || tool.verb == "set-value" {
+        if ["type", "set-value", "scroll", "select", "toggle"].contains(tool.verb) {
             if r.args["ref"] != nil, r.args["label"] != nil || r.args["role"] != nil || r.args["window"] != nil { return .failure(usage(tool, "pass ref, or window and label, not both")) }
             if r.args["ref"] == nil, r.args["label"] == nil || r.args["window"] == nil {
                 return .failure(usage(tool, r.args["label"] != nil || r.args["window"] != nil ? "label and window go together" : "ref is missing (or pass window and label)"))
+            }
+        }
+        if tool.verb == "wait-for" {
+            if r.string("text") == nil, r.string("query") == nil, r.string("role") == nil {
+                return .failure(usage(tool, "pass text, query or role to wait for"))
+            }
+            if let ms = r.int("timeout_ms"), !(50...30_000).contains(ms) {
+                return .failure(usage(tool, "timeout_ms is milliseconds from 50 to 30000"))
             }
         }
         if tool.verb == "run-steps", case .failure(let e) = RunSteps.parse(r.args["steps"], session: r.session, wait: r.int("wait")) { return .failure(e) }

@@ -66,7 +66,8 @@ enum BackgroundPoster {
     /// release): when it answers, nothing new is posted and any key already down is released first.
     static func keys(_ chords: [KeyChord], permit: BackgroundPermit, stop: () -> HandsError?) -> RunReport {
         precondition(permit.route == .pidKeys, "a key post needs a key permit")
-        guard let source = CGEventSource(stateID: .hidSystemState) else { return refused("the event system gave no source for keys") }
+        // Private event source: never reads or disturbs the user's live physical HID keyboard/modifier state.
+        guard let source = CGEventSource(stateID: .privateState) else { return refused("the event system gave no source for keys") }
         return EventRunner.run(InputScript.chords(chords), stop: stop) { event in
             let chord: KeyChord, down: Bool
             switch event {
@@ -101,7 +102,8 @@ enum BackgroundPoster {
         guard let setField = setIntegerField, let setLocation = setWindowLocation else {
             return PointerPost(report: refused("the pointer recipe is incomplete on this Mac, so no pointer event is posted"), screenPoints: [])
         }
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
+        // Private event source: isolates background pointer events from the user's physical HID mouse/cursor state.
+        guard let source = CGEventSource(stateID: .privateState) else {
             return PointerPost(report: refused("the event system gave no source for the pointer"), screenPoints: [])
         }
         let window = Int64(permit.window)
