@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -120,6 +121,51 @@ final class SkydiveEngineTests: XCTestCase {
         XCTAssertEqual(annotated.drawn, 2)
         XCTAssertNotEqual(annotated.png, pic.png)
         XCTAssertTrue(ShotImage.label(window: 7, pic, annotatedMarks: annotated.drawn).contains("Annotated with 2 Set-of-Marks badges"))
+        let raw = rawData as Data
+        func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        let shot: JSONValue = .object(["path": "test.png", "sha256": .string(hash(raw)),
+            "points": ShotImage.pointsJSON(CGSize(width: 400, height: 300)), "marks": .array(marks.map(\.json))])
+        let server = HandsMCP(version: "test", session: "test", perform: { _ in .success(shot) }, readImage: { _ in raw })
+        for verb in ["shot", "snapshot"] {
+            let data: JSONValue = verb == "shot" ? shot : .object(["screenshot": shot, "marks": shot["marks"]!])
+            let parts = try XCTUnwrap(server.imageParts(verb: verb, arguments: ["annotate": .bool(true)], data: data))
+            let image = try XCTUnwrap(Data(base64Encoded: parts[1]["data"]?.string ?? ""))
+            XCTAssertNotEqual(image, raw)
+            XCTAssertTrue(parts[0]["text"]?.string?.contains(hash(image)) == true)
+            XCTAssertTrue(parts[0]["text"]?.string?.contains("Annotated with 2") == true)
+        }
+    }
+
+    func testMalformedFocusIsNotAbsent() {
+        XCTAssertFalse(AXBatchStatus.value.explicitlyAbsent)
+        XCTAssertFalse(AXBatchStatus.failed(-1).explicitlyAbsent)
+        XCTAssertTrue(AXBatchStatus.noValue.explicitlyAbsent)
+        XCTAssertTrue(AXBatchStatus.unsupported.explicitlyAbsent)
+    }
+
+    func testWaitChecksFreshnessAndCompleteness() {
+        var now = 0.0, cancelled = false, calls = 0
+        var request = HandsRequest(verb: "wait-for", args: ["text": "Export", "timeout_ms": .int(100)])
+        let node: JSONValue = .object(["name": "Export", "role": "button"])
+        let tree: JSONValue = .object(["tree": node])
+        let missing = HandsError(.windowNotFound, "not ready", suggestion: "Wait")
+        func run(_ observe: () -> Result<JSONValue, HandsError>) -> HandsEnvelope {
+            WindowWait.poll(request, now: { now }, pause: { now += $0 }, cancelled: { cancelled }, observe: observe)
+        }
+        XCTAssertTrue(run { calls += 1; return calls == 1 ? .failure(missing) : .success(tree) }.ok)
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(run { .failure(missing) }.error?.code, .timeout)
+        XCTAssertEqual(run { now += 0.2; return .success(tree) }.error?.code, .timeout)
+        XCTAssertEqual(run { cancelled = true; return .success(tree) }.error?.code, .timeout)
+        cancelled = false
+        request.args["gone"] = .bool(true)
+        var nested = node
+        for _ in 0..<12 { nested = .object(["children": .array([nested])]) }
+        let deep = nested
+        XCTAssertEqual(run { .success(.object(["tree": deep])) }.error?.code, .timeout)
+        XCTAssertEqual(run { .success(.object(["tree": .object(["subtree_truncated": .bool(true)])])) }.error?.code, .timeout)
+        XCTAssertEqual(run { .success(.object(["complete": .bool(false), "tree": .object([:])])) }.error?.code, .timeout)
+        XCTAssertTrue(run { .failure(missing) }.ok)
     }
 
     func testEnqueuedEpochRevokesQueuedCallAndInFlightWaitsAbortOnCustomGate() {

@@ -53,14 +53,53 @@ if connector {
     server.refuse = { WorkspaceVerbs.connectorRefusal(verb: $0) }
 }
 
-// Requests are read and answered one at a time off the main thread; the router hops to the main thread for the host,
-// which the run loop below serves (launch callbacks and app notifications arrive there too).
+// Requests are read on a dedicated reader thread so `notifications/cancelled` and `hands/stop` interrupt an in-flight
+// tool call immediately, while all other requests execute serially on `workerQueue` with their enqueue-time epoch.
+// Never wait for the client to drain stdout on the reader. If it exhausts the
+// response budget, revoke outstanding work and close the transport.
+let writer = DispatchQueue(label: "local-studio-computer.mcp-writer")
+let replies = DispatchSemaphore(value: 128)
+func writeLine(_ text: String) {
+    guard replies.wait(timeout: .now()) == .success else {
+        server.cancelGate.stopAll()
+        _exit(1)
+    }
+    writer.async {
+        defer { replies.signal() }
+        print(text)
+        fflush(stdout)
+    }
+}
+let workerQueue = DispatchQueue(label: "local-studio-computer.mcp-worker")
+let mcpServer = server
+let capacity = DispatchSemaphore(value: 64)
 let reader = Thread {
     setvbuf(stdout, nil, _IOLBF, 0)
     while let line = readLine(strippingNewline: true) {
         guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-        if let reply = server.handle(line) { print(reply); fflush(stdout) }
+        if let msg = JSONValue.parse(line), let method = msg["method"]?.string,
+           method == "notifications/cancelled" || method == "hands/stop" {
+            if let reply = mcpServer.handle(line) { writeLine(reply) }
+            continue
+        }
+        // Never block the reader on a full queue. Stop and cancellation bypass admission.
+        guard line.utf8.count <= 1_048_576, capacity.wait(timeout: .now()) == .success else {
+            if let id = JSONValue.parse(line)?["id"] {
+                writeLine(JSONValue.object(["jsonrpc": "2.0", "id": id,
+                    "error": .object(["code": .int(-32000), "message": "Request too large or queue full"])]).text)
+            }
+            continue
+        }
+        let enqueuedEpoch = mcpServer.cancelGate.currentEpoch
+        workerQueue.async {
+            defer { capacity.signal() }
+            if let reply = mcpServer.handle(line, enqueuedEpoch: enqueuedEpoch) {
+                writeLine(reply)
+            }
+        }
     }
+    workerQueue.sync {}
+    writer.sync {}
     exit(0)
 }
 reader.start()

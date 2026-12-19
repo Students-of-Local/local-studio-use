@@ -161,16 +161,28 @@ enum ContextMenuAX {
     }
 
     /// Its items with whether each is enabled, or nil when any item couldn't be read.
+    /// Batched: 1 IPC call per menu item (6 attributes at once) instead of 6 sequential calls.
     static func items(_ pid: Int32) -> (items: [MenuPath.MenuItem], enabled: [Bool?])? {
         guard let m = menu(pid) else { return nil }
         let kids = MenuAX.children(m)
-        let items = kids.compactMap(MenuAX.item)
-        guard !kids.isEmpty, items.count == kids.count else { return nil }
-        let enabled: [Bool?] = kids.map { e in
-            switch MenuAX.read(e, kAXEnabledAttribute, { ($0 as? NSNumber)?.boolValue }) {
-            case .value(let b): return b
-            case .absent: return false
-            case .failed: return nil
+        guard !kids.isEmpty else { return nil }
+        let attrs = [
+            kAXChildrenAttribute, kAXIdentifierAttribute, kAXMenuItemCmdCharAttribute,
+            kAXMenuItemCmdModifiersAttribute, kAXTitleAttribute, kAXEnabledAttribute,
+        ]
+        var items: [MenuPath.MenuItem] = []
+        var enabled: [Bool?] = []
+        items.reserveCapacity(kids.count)
+        enabled.reserveCapacity(kids.count)
+        for e in kids {
+            let batch = AXBatch.read(e, attributes: attrs, timeout: MenuAX.timeout)
+            guard let item = MenuAX.decodeItem(from: batch) else { return nil }
+            items.append(item)
+            let en = batch.entry(kAXEnabledAttribute)
+            switch MenuPath.read(code: en.code.rawValue, value: en.code == .success ? (en.value as? NSNumber)?.boolValue : nil) {
+            case .value(let b): enabled.append(b)
+            case .absent: enabled.append(false)
+            case .failed: enabled.append(nil)
             }
         }
         return (items, enabled)

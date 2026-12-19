@@ -94,9 +94,9 @@ final class HandsRouter {
             }
         }
         if let problem = HandsEngine.shared.permissionProblem() { return .failure(problem) }
-        // Click by text, or type/set-value by label: pick the element from a fresh read of the window, then act on its ref.
+        // Click by text, or type/set-value/scroll/select/toggle by label: pick the element from a fresh read of the window, then act on its ref.
         let targetLabel: String? = req.args["ref"] == nil
-            ? (req.verb == "click" ? req.string("text") : (req.verb == "type" || req.verb == "set-value") ? req.string("label") : nil)
+            ? (req.verb == "click" ? req.string("text") : ["type", "set-value", "scroll", "select", "toggle"].contains(req.verb) ? req.string("label") : nil)
             : nil
         if let label = targetLabel {
             switch clickTarget(req, text: label) {
@@ -134,6 +134,7 @@ final class HandsRouter {
         case "scroll": return scroll(req)
         case "select": return act(req, .select, "select", text: req.string("option"))
         case "toggle": return act(req, .toggle, "toggle")
+        case "wait-for": return waitFor(req)
         case "menu": return menu(req)
         case "run-steps": return runSteps(req)
         case "shot": return shot(req)
@@ -214,6 +215,9 @@ final class HandsRouter {
     func awaitUse(_ w: HandsWindow, verb: String, delivery: InUseDelivery, wait: Int?, session: String = "") -> HandsError? {
         let bound = Thread.isMainThread ? 0 : InUseRule.bound(wait)
         let outcome = InUseWait.run(bound: bound, now: Date.init, sleep: { Thread.sleep(forTimeInterval: $0) }) { [self] in
+            if CancelGate.shared.isCurrentCancelled() {
+                return .refused(HandsError(.timeout, "cancelled while waiting for \(w.app)", suggestion: "Nothing ran.", retry: .safe, nextCall: .null))
+            }
             let (placed, agent) = onMain { (host.live(w.id), host.agentWorkspace()) }
             guard let live = placed ?? (w.workspace == nil ? childWindow(w.id) : nil) else { return .refused(HandsError(.windowNotFound, "window \(w.id) is gone", suggestion: "Run `computer_windows` and take a new snapshot.", retry: .afterSnapshot)) }
             guard live.pid == w.pid else { return .refused(HandsError(.staleRef, "window \(w.id) belongs to a different process now", suggestion: "Take a new snapshot.", retry: .afterSnapshot)) }
@@ -443,11 +447,19 @@ final class HandsRouter {
         case .failure(let e): return .failure(e)
         case .success(let z): zoom = z
         }
-        let env = readSnapshot(req)
+        var observed: (HandsWindow, JSONValue, CGRect)?
+        let env = readSnapshot(req) { window, tree in
+            if req.bool("annotate"), let frame = BackgroundAX.serverWindow(window.id)?.frame {
+                observed = (window, tree, frame)
+            }
+        }
         guard env.ok, let o = env.data?.object, let id = o["window"]?.int ?? o["target"]?["window"]?.int else { return env }
         let session = req.session ?? ""
-        return .success(.object(ShotImage.attach(to: o, zoom: zoom,
-            target: { target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)).map { $0.0 } },
+        var out = ShotImage.attach(to: o, zoom: zoom,
+            target: { target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)).map {
+                if observed?.0.pid != $0.0.pid || observed?.0.id != $0.0.id { observed = nil }
+                return $0.0
+            } },
             gate: { gate($0, session: session) },
             points: { Self.windowPoints($0.id) },
             capture: { w in
@@ -455,10 +467,16 @@ final class HandsRouter {
                 defer { AgentActivity.shared.end(token) }
                 return WindowShot.capture(window: w.id, named: nil, check: check(w, session: session))
                     .map { ShotImage.Captured(path: $0.path, width: $0.width, height: $0.height, points: $0.points, sha256: $0.sha256) }
-            })))
+            })
+        if let (window, tree, frame) = observed, out["screenshot"] != nil,
+           BackgroundAX.serverWindow(window.id)?.frame == frame {
+            let marks = ShotImage.extractMarks(from: tree, windowOrigin: frame.origin, windowSize: frame.size)
+            out["marks"] = .array(marks.map(\.json))
+        }
+        return .success(.object(out))
     }
 
-    private func readSnapshot(_ req: HandsRequest) -> HandsEnvelope {
+    private func readSnapshot(_ req: HandsRequest, observed: (HandsWindow, JSONValue) -> Void = { _, _ in }) -> HandsEnvelope {
         switch target(req) {
         case .failure(let e): return .failure(e)
         case .success(let (w, scope, note)):
@@ -471,6 +489,7 @@ final class HandsRouter {
                 var notes = note.map { [$0] } ?? []
                 // A sheet on this window: its elements are part of the tree, marked, so the agent can answer it.
                 if let tree = o["tree"] {
+                    observed(w, tree)
                     let (marked, sheets) = SheetMark.mark(tree)
                     if sheets > 0 {
                         o["tree"] = marked
@@ -800,7 +819,7 @@ final class HandsRouter {
             }) {
             case .failure(let e): return .failure(e)
             case .success(let r):
-                return .success(.object([
+                var payload: [String: JSONValue] = [
                     "path": .string(r.path), "width": .int(r.width), "height": .int(r.height), "cursor": .bool(r.cursorDrawn),
                     "points": ShotImage.pointsJSON(r.points),
                     // A capture with the cursor drawn in is an edited picture: it says so and keeps the hash of the raw capture.
@@ -808,7 +827,33 @@ final class HandsRouter {
                         ? .object(["kind": "capture_hash_composited", "sha256": .string(r.sha256), "raw_sha256": r.rawSha256.map(JSONValue.string) ?? .null])
                         : .object(["kind": "capture_hash", "sha256": .string(r.sha256)]),
                     "target": targetJSON(w, scope),
-                ]))
+                ]
+                if req.bool("annotate"), let marks = extractMarksForWindow(w, session: req.session ?? "", windowSize: r.points) {
+                    payload["marks"] = .array(marks.map(\.json))
+                }
+                return .success(.object(payload))
+            }
+        }
+    }
+
+    private func extractMarksForWindow(_ w: HandsWindow, session: String, windowSize: CGSize = .zero) -> [ShotImage.MarkBox]? {
+        guard case .success(let data) = read(w, interactive: false, compact: true, depth: 10, register: true, session: session),
+              let tree = data["tree"] else { return nil }
+        let frame = BackgroundAX.serverWindow(w.id)?.frame
+        let origin = frame?.origin ?? .zero
+        let size = windowSize.width > 0 ? windowSize : (frame?.size ?? .zero)
+        return ShotImage.extractMarks(from: tree, windowOrigin: origin, windowSize: size)
+    }
+
+    private func waitFor(_ req: HandsRequest) -> HandsEnvelope {
+        WindowWait.poll(req) {
+            target(req).flatMap { w, scope, _ in
+                guard !CancelGate.isThreadCancelled() else { return .failure(.uncertainAction("wait_for stopped")) }
+                return read(w, interactive: false, compact: false, depth: 64, session: req.session ?? "").map { data in
+                    var result = data.object ?? [:]
+                    result["target"] = targetJSON(w, scope)
+                    return .object(result)
+                }
             }
         }
     }
@@ -887,6 +932,7 @@ final class HandsRouter {
         // This request's own launch: the session's `open` hands the token to the launch's completion, which reports its pid.
         let token = AgentLaunches.shared.newToken()
         let requestStart = Date()
+        guard !CancelGate.isThreadCancelled() else { return .failure(.uncertainAction("open cancelled before launch")) }
         let reply = onMain { () -> Wire.Reply in
             AgentLaunches.shared.current = token
             defer { AgentLaunches.shared.current = nil }
@@ -933,12 +979,23 @@ final class HandsRouter {
                 return sessionWindows.claim(token, windows: candidates, now: Date())
             }
         }
+        func cancelledOpen() -> HandsEnvelope {
+            childLocked { sessionWindows.cancelOpen(token) }
+            return .failure(.uncertainAction("Open stopped after launch. The app may still be running."))
+        }
         var looked = false
+        var openPoll = AdaptivePoll(initial: 0.03, max: 0.15)
         while start != .overlap, window == nil, !looked || Date() < deadline() {
+            if CancelGate.isThreadCancelled() { return cancelledOpen() }
             looked = true
             window = lookOnce()
-            if window == nil { Thread.sleep(forTimeInterval: 0.15) }
+            if CancelGate.isThreadCancelled() { return cancelledOpen() }
+            if window == nil {
+                let delay = openPoll.nextDelay(remaining: deadline().timeIntervalSinceNow)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            }
         }
+        if CancelGate.isThreadCancelled() { return cancelledOpen() }
         // The launch's own process, when it started one: the only one a miss below may quit.
         let launched = runningPid == nil ? AgentLaunches.shared.pid(token) : nil
         var missLater = false
@@ -946,7 +1003,7 @@ final class HandsRouter {
             let since = max(requestStart, AgentLaunches.shared.launchedAt(token) ?? requestStart)
             switch OpenMiss.check(wait: wait, mainThread: Thread.isMainThread, elapsed: Date().timeIntervalSince(since)) {
             case .now:
-                let miss = missCheck(pid: pid, display: display, token: token, requestStart: requestStart, look: lookOnce)
+                let miss = missCheck(pid: pid, display: display, token: token, requestStart: requestStart, cancelled: CancelGate.isThreadCancelled, look: lookOnce)
                 if let e = miss.error { return .failure(e) }
                 window = miss.window
             case .after(let delay):
@@ -957,6 +1014,7 @@ final class HandsRouter {
                 }
             }
         }
+        if CancelGate.isThreadCancelled() { return cancelledOpen() }
         let waited = String(format: "%.1f", Date().timeIntervalSince(requestStart))
         if let window { Trace.log("agent open \(display): window \(window.id) of pid \(window.pid) in \(waited)s") }
         else { Trace.log("agent open \(display): no window identified in \(waited)s (launched pid \(launched.map(String.init) ?? runningPid.map(String.init) ?? "unknown"))") }
@@ -993,7 +1051,15 @@ final class HandsRouter {
             }
         }
         var data: [String: JSONValue] = (reply.info ?? [:]).mapValues(JSONValue.string)
-        let (frontAfter, returnsAfter) = onMain { (NSWorkspace.shared.frontmostApplication?.processIdentifier, AgentLaunchFocus.shared.returns) }
+        // If the newly launched app still holds foreground focus right after open, restore the user's previous app now.
+        let openedPid = launched ?? window?.pid
+        let (frontAfter, returnsAfter) = onMain { () -> (pid_t?, Int) in
+            let frontNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let openedPid, let back = RunningOpen.giveBack(front: frontNow, opened: openedPid, before: frontBefore) {
+                _ = AgentLaunchFocus.shared.giveBack(to: back)
+            }
+            return (NSWorkspace.shared.frontmostApplication?.processIdentifier, AgentLaunchFocus.shared.returns)
+        }
         data["focus"] = .object(["changed": .bool(frontAfter != frontBefore), "returned": .bool(returnsAfter > returnsBefore)])
         if frontAfter != frontBefore { data["focus_note"] = "the app in front changed while it opened; Local Studio did not switch workspaces, and gives the keyboard back when an agent's launch takes it" }
         if let window {
@@ -1022,16 +1088,21 @@ final class HandsRouter {
     /// The miss check (`OpenMiss`): the launch's own copy with no window on the agent workspace once the claim has passed
     /// gets one more full look, and is quit when that finds none, so no window of it is left on the user's screen, drawn
     /// now or later. Answers the window that look found, or the error `open` returns for a quit copy.
-    private func missCheck(pid: pid_t, display: String, token: Int, requestStart: Date, look: () -> HandsWindow?) -> (window: HandsWindow?, error: HandsError?) {
+    private func missCheck(pid: pid_t, display: String, token: Int, requestStart: Date, cancelled: () -> Bool = { false }, look: () -> HandsWindow?) -> (window: HandsWindow?, error: HandsError?) {
         // One more full look: an app still starting answers Accessibility late, and its window then joins the agent
         // workspace (`Spaces.adoptBackgroundWindows` takes an agent-started process's windows a moment after). Its bench is
         // cleared first, or the rescan would skip the very app it is for (review 157 F1).
+        guard !cancelled() else { return (nil, nil) }
         Windows.markResponsive(pid)
         onMain { host.rescan() }
         var window: HandsWindow?
         let until = Date().addingTimeInterval(1)
+        var missPoll = AdaptivePoll(initial: 0.03, max: 0.12)
         repeat {
-            Thread.sleep(forTimeInterval: 0.15)
+            if cancelled() { return (nil, nil) }
+            let delay = missPoll.nextDelay(remaining: until.timeIntervalSinceNow)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            if cancelled() { return (nil, nil) }
             window = look()
         } while window == nil && Date() < until
         if let window { return (window, nil) }
@@ -1043,12 +1114,15 @@ final class HandsRouter {
         // An app that shows only a dialog (a file it can't open) says why there.
         let dialog = ChildWindowsAX.dialog(of: pid)
         let shown = MenuAX.windows(pid).map { Set($0.compactMap(\.id)) }
+        guard !cancelled() else { return (nil, nil) }
         switch OpenMiss.decide(launched: pid, agentStarted: owned, startedAt: AgentOwned.startTime(pid),
                                requestStart: requestStart.timeIntervalSince1970, held: held.count,
                                unread: OpenMiss.unread(shown: shown, listed: elsewhere, dialog: dialog != nil)) {
         case .quit(let p):
             childLocked { sessionWindows.cancelOpen(token) }
-            Self.quit(p)
+            guard Self.quit(p, cancelled: cancelled) else {
+                return (nil, .uncertainAction("Stopped while quitting the launched copy. Check whether it is still running."))
+            }
             Trace.log("agent open \(display): quit its copy (pid \(p)), no window on the agent workspace in \(waited)s; window(s) elsewhere: \(elsewhere.isEmpty ? "none" : elsewhere.sorted().map(String.init).joined(separator: ","))")
             if let dialog {
                 return (nil, HandsError(.actionFailed, "\(display) showed only a dialog (\(dialog)), so that copy was quit",
@@ -1066,7 +1140,7 @@ final class HandsRouter {
     /// The ordinary windows of `pid` the window server lists that a person could see (layer 0, not clear, over 50 x 50:
     /// `OpenMiss.visible`), drawn or not: a hidden app's and parked ones included. For the miss check's trace line.
     static func listedWindows(of pid: pid_t) -> Set<UInt32> {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = BackgroundAX.allServerWindows()
         return Set(info.compactMap { w -> UInt32? in
             guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid, (w[kCGWindowLayer as String] as? Int) == 0,
                   let b = (w[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
@@ -1077,17 +1151,25 @@ final class HandsRouter {
 
     /// Whether the window server still lists window `id` at all (parked and hidden ones included): `close`'s read-back.
     static func serverLists(_ id: UInt32) -> Bool {
-        let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = BackgroundAX.allServerWindows(fresh: true)
         return info.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }
     }
 
     /// Quits a copy an agent's own launch started (`OpenMiss.quit`): asked first, forced if it hasn't gone in 2 s.
-    static func quit(_ pid: pid_t) {
-        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+    static func quit(_ pid: pid_t, cancelled: () -> Bool) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return true }
+        guard !cancelled() else { return false }
         app.terminate()
         let end = Date().addingTimeInterval(2)
-        while !app.isTerminated, Date() < end { Thread.sleep(forTimeInterval: 0.1) }
+        var poll = AdaptivePoll(initial: 0.02, max: 0.1)
+        while !app.isTerminated, Date() < end {
+            guard !cancelled() else { return false }
+            let delay = poll.nextDelay(remaining: end.timeIntervalSinceNow)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        }
+        guard !cancelled() else { return false }
         if !app.isTerminated { app.forceTerminate() }
+        return true
     }
 
     /// The running copies of the app now.

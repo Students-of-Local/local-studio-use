@@ -146,11 +146,16 @@ extension HandsRouter {
     /// raised, looked for up to 200 ms. Nil when none did.
     func openedChildren(pid: Int32, before: Set<UInt32>, session: String) -> JSONValue? {
         let deadline = Date().addingTimeInterval(0.2)
+        var poll = AdaptivePoll(initial: 0.02, max: 0.05)
         var first: Set<OpenedPoll.Mark>?
         repeat {
-            let server = Set(MenuAX.serverWindows(pid: pid).map { OpenedPoll.Mark(id: $0.id, onScreen: $0.onScreen) })
+            let server = Set(MenuAX.serverWindows(pid: pid, fresh: first != nil).map { OpenedPoll.Mark(id: $0.id, onScreen: $0.onScreen) })
             defer { if first == nil { first = server } }
-            guard OpenedPoll.reads(now: server, first: first) else { Thread.sleep(forTimeInterval: 0.05); continue }
+            guard OpenedPoll.reads(now: server, first: first) else {
+                let delay = poll.nextDelay(remaining: deadline.timeIntervalSinceNow)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                continue
+            }
             let all = listWindows().windows
             let r = readChildren(pid: pid, all: all)
             let new = r.children.filter { !before.contains($0.id) }
@@ -161,7 +166,8 @@ extension HandsRouter {
                     + sheets.sorted().map(ChildWindowList.openedSheet(on:))
                 return usable.isEmpty ? nil : (usable.count == 1 ? usable[0] : .array(usable))
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            let delay = poll.nextDelay(remaining: deadline.timeIntervalSinceNow)
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         } while Date() < deadline
         return nil
     }
