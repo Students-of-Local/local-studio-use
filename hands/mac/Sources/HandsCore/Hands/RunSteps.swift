@@ -7,7 +7,7 @@ public enum RunSteps {
     public static let maxSteps = 32
     /// What a step may be: the verbs that act on one window. Not open, close, move or arrange (they manage windows and run
     /// their own serial work), not reads (the run reads once at the end), and never run-steps itself.
-    public static let verbs: Set<String> = ["click", "type", "set-value", "press", "click-at", "drag", "scroll", "select", "toggle", "menu"]
+    public static let verbs: Set<String> = ["click", "type", "set-value", "press", "click-at", "drag", "scroll", "select", "toggle", "menu", "wait-for"]
     /// No new step starts after this many seconds, well inside the transaction's budget.
     public static let deadline: TimeInterval = 40
 
@@ -41,7 +41,7 @@ public enum RunSteps {
                     args[k] = v
                 }
             }
-            if args["wait"] == nil, let wait { args["wait"] = .int(wait) }
+            if name != "wait-for", args["wait"] == nil, let wait { args["wait"] = .int(wait) }
             switch HandsParse.call(name: name, arguments: args, session: session) {
             case .failure(let e): return .failure(HandsError(.badArguments, "step \(n) (\(name)): \(e.message)", suggestion: nothingRan(e.suggestion), retry: .safe, nextCall: .null))
             case .success(let r): out.append(r)
