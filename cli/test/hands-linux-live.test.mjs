@@ -153,7 +153,7 @@ test("open starts the fixture as an agent window and gives focus back", { skip }
 		assert.equal(views.length, 1);
 		winPid = data.pid;
 		if (swayHolds) assert.match(holderOf(winPid), /local-studio-computer\0hold\0/, "the app's parent holds its pid");
-		else assert.match(views[0].sandbox_instance_id ?? "", /^local-studio-browser-[0-9a-f]{32}$/, JSON.stringify(views[0]).slice(0, 400));
+		else assert.match(views[0].sandbox_instance_id ?? "", /^local-studio-[0-9a-f]{32}$/, JSON.stringify(views[0]).slice(0, 400));
 	}
 	const list = (await ok("windows", {})).data;
 	assert.equal(list.access, "default");

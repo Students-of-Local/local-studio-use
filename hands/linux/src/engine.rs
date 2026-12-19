@@ -56,8 +56,44 @@ pub struct Win {
     pub kind: &'static str,
 }
 
+// Keep at most one read running and one queued. A stalled desktop service must
+// not hold up cancellation, start a new thread per poll or commit stale rows.
+type Probe = Box<dyn FnOnce(&mut Engine) + Send>;
+type Probes = std::sync::mpsc::SyncSender<Probe>;
+
+fn read_until<T: Send + 'static>(
+    probes: &Probes,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    read: impl FnOnce(&mut Engine) -> T + Send + 'static,
+) -> Option<T> {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+    if cancelled() || Instant::now() >= deadline { return None; }
+    let (send, recv) = mpsc::sync_channel(1);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let skip = abandoned.clone();
+    probes.try_send(Box::new(move |engine| {
+        if !skip.load(Ordering::Acquire) && Instant::now() < deadline {
+            let _ = send.send(read(engine));
+        }
+    })).ok()?;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if cancelled() || left.is_zero() {
+            abandoned.store(true, Ordering::Release);
+            return None;
+        }
+        match recv.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => (),
+        }
+    }
+}
+
 pub struct Engine {
     pub connector: bool,
+    probes: std::sync::OnceLock<Probes>,
     backend: Backend,
     atspi: Option<Rc<Atspi>>,
     snaps: HashMap<String, Snap>,
@@ -432,6 +468,7 @@ impl Engine {
     pub fn new(connector: bool) -> Engine {
         Engine {
             connector,
+            probes: std::sync::OnceLock::new(),
             backend: Backend::detect(),
             atspi: None,
             snaps: HashMap::new(),
@@ -441,6 +478,18 @@ impl Engine {
             opened: vec![],
             seq: 0,
         }
+    }
+
+    fn probes(&self) -> &Probes {
+        self.probes.get_or_init(|| {
+            let (send, recv) = std::sync::mpsc::sync_channel::<Probe>(1);
+            let connector = self.connector;
+            std::thread::spawn(move || {
+                let mut reader = Engine::new(connector);
+                for probe in recv { probe(&mut reader); }
+            });
+            send
+        })
     }
 
     pub fn mode(&self) -> Mode {
@@ -718,7 +767,9 @@ impl Engine {
                 continue;
             }
             step_ms = (step_ms * 2).min(200);
-            busy = is_busy(&self.all_windows()?);
+            if let Some(all) = read_until(self.probes(), deadline, cancel::is_current_cancelled, Engine::all_windows) {
+                busy = is_busy(&all?);
+            }
         }
     }
 
@@ -1502,25 +1553,33 @@ impl Engine {
         let role = arg_str(a, "role");
         let started = Instant::now();
         let deadline = started + Duration::from_millis(timeout_ms);
-        let mut step_ms = 25u64;
-        loop {
+        let check = || {
             if cancel::is_current_cancelled() {
                 return Err(HandsError::new(Code::Timeout, "wait_for cancelled")
-                    .retry(Retry::Safe)
-                    .suggest("Stopped by caller."));
+                    .retry(Retry::Safe).suggest("Stopped by caller."));
             }
-            let window = self.window(win_id, mode);
-            let check = || {
-                if cancel::is_current_cancelled() || Instant::now() >= deadline {
-                    Err(
-                        HandsError::new(Code::Timeout, "wait_for cancelled or deadline passed")
-                            .retry(Retry::Safe),
-                    )
-                } else {
-                    Ok(())
-                }
-            };
+            if Instant::now() >= deadline {
+                let what = text.as_deref().or(query.as_deref()).or(role.as_deref()).unwrap_or("condition");
+                let change = if gone { "disappear" } else { "appear" };
+                return Err(HandsError::new(Code::Timeout, format!("{what} did not {change} within {timeout_ms} ms"))
+                    .retry(Retry::Safe).suggest("Take a snapshot to inspect the window's current state.")
+                    .next("snapshot", json!({"window": win_id})));
+            }
+            Ok(())
+        };
+        let mut step_ms = 25u64;
+        loop {
             check()?;
+            let read = read_until(self.probes(), deadline, cancel::is_current_cancelled, move |reader| {
+                let w = reader.window(win_id, reader.mode())?;
+                let rows = reader.read_rows(&w, 30);
+                Ok::<_, HandsError>((w, rows))
+            });
+            check()?;
+            let window = read.ok_or_else(|| engine_err("accessibility reader busy"))?;
+            if self.mode() != mode {
+                return Err(HandsError::new(Code::PermissionDenied, "access changed while waiting"));
+            }
             match window {
                 Err(e)
                     if gone && (e.code == Code::WindowNotFound || e.code == Code::AppNotFound) =>
@@ -1532,8 +1591,8 @@ impl Engine {
                     }));
                 }
                 Err(e) => return Err(e),
-                Ok(w) => {
-                    if let Ok(all) = self.read_rows(&w, 30) {
+                Ok((w, rows)) => {
+                    if let Ok(all) = rows {
                         check()?;
                         let matched = all.iter().find(|r| {
                             let role_ok =
@@ -1587,22 +1646,7 @@ impl Engine {
                     }
                 }
             }
-            if Instant::now() >= deadline {
-                let what = text
-                    .as_deref()
-                    .or(query.as_deref())
-                    .or(role.as_deref())
-                    .unwrap_or("condition");
-                let msg = if gone {
-                    format!("{what} did not disappear within {timeout_ms} ms")
-                } else {
-                    format!("{what} did not appear within {timeout_ms} ms")
-                };
-                return Err(HandsError::new(Code::Timeout, msg)
-                    .retry(Retry::Safe)
-                    .suggest("Take a snapshot to inspect the window's current state.")
-                    .next("snapshot", json!({"window": win_id})));
-            }
+            check()?;
             let left = deadline.saturating_duration_since(Instant::now());
             cancel::pause(Duration::from_millis(step_ms).min(left));
             step_ms = (step_ms * 2).min(100);
@@ -3265,6 +3309,26 @@ fn spawn(argv: &[String], x11: bool, env: &[(&str, Option<&str>)]) -> HResult<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_probe_can_be_cancelled_and_expired_probe_never_starts() {
+        let engine = Engine::new(false);
+        let (started, active) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let probes = engine.probes();
+        let result = read_until(probes, Instant::now() + Duration::from_secs(2),
+            || active.try_recv().is_ok(),
+            move |_| {
+                started.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(1)).is_ok()
+            });
+        assert_eq!(result, None);
+        release.send(()).unwrap();
+        let (called, check) = std::sync::mpsc::channel();
+        assert_eq!(read_until(probes, Instant::now(), || false, move |_| called.send(())), None);
+        assert!(check.recv().is_err());
+    }
+
 
     #[test]
     fn desktop_exec_lines_drop_field_codes() {
