@@ -112,7 +112,7 @@ enum HandsAXTree {
         let docReadable = AXBatchStatus.from(axErrorCode: docEntry.code.rawValue).isReadable
         let kidsEntry = batch.entry(kAXChildrenAttribute)
         let kidsReadable = AXBatchStatus.from(axErrorCode: kidsEntry.code.rawValue).isReadable
-        guard docReadable, kidsReadable else { return (nil, false, false) }
+        guard docReadable, kidsReadable, kidsEntry.code != .success || kidsEntry.value is [AXUIElement] else { return (nil, false, false) }
 
         let role = batch.string(kAXRoleAttribute)
         let rootNode = AXTreeRead.BatchedNode<AXUIElement>(

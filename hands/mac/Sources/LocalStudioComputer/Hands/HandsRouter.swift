@@ -447,11 +447,19 @@ final class HandsRouter {
         case .failure(let e): return .failure(e)
         case .success(let z): zoom = z
         }
-        let env = readSnapshot(req)
+        var observed: (HandsWindow, JSONValue, CGRect)?
+        let env = readSnapshot(req) { window, tree in
+            if req.bool("annotate"), let frame = BackgroundAX.serverWindow(window.id)?.frame {
+                observed = (window, tree, frame)
+            }
+        }
         guard env.ok, let o = env.data?.object, let id = o["window"]?.int ?? o["target"]?["window"]?.int else { return env }
         let session = req.session ?? ""
         var out = ShotImage.attach(to: o, zoom: zoom,
-            target: { target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)).map { $0.0 } },
+            target: { target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)).map {
+                if observed?.0.pid != $0.0.pid || observed?.0.id != $0.0.id { observed = nil }
+                return $0.0
+            } },
             gate: { gate($0, session: session) },
             points: { Self.windowPoints($0.id) },
             capture: { w in
@@ -460,15 +468,15 @@ final class HandsRouter {
                 return WindowShot.capture(window: w.id, named: nil, check: check(w, session: session))
                     .map { ShotImage.Captured(path: $0.path, width: $0.width, height: $0.height, points: $0.points, sha256: $0.sha256) }
             })
-        if req.bool("annotate"), out["screenshot"] != nil,
-           case .success(let (w, _, _)) = target(HandsRequest(verb: "shot", args: ["window": .int(id)], session: req.session)),
-           let marks = extractMarksForWindow(w, session: session) {
+        if let (window, tree, frame) = observed, out["screenshot"] != nil,
+           BackgroundAX.serverWindow(window.id)?.frame == frame {
+            let marks = ShotImage.extractMarks(from: tree, windowOrigin: frame.origin, windowSize: frame.size)
             out["marks"] = .array(marks.map(\.json))
         }
         return .success(.object(out))
     }
 
-    private func readSnapshot(_ req: HandsRequest) -> HandsEnvelope {
+    private func readSnapshot(_ req: HandsRequest, observed: (HandsWindow, JSONValue) -> Void = { _, _ in }) -> HandsEnvelope {
         switch target(req) {
         case .failure(let e): return .failure(e)
         case .success(let (w, scope, note)):
@@ -481,6 +489,7 @@ final class HandsRouter {
                 var notes = note.map { [$0] } ?? []
                 // A sheet on this window: its elements are part of the tree, marked, so the agent can answer it.
                 if let tree = o["tree"] {
+                    observed(w, tree)
                     let (marked, sheets) = SheetMark.mark(tree)
                     if sheets > 0 {
                         o["tree"] = marked
@@ -1111,7 +1120,9 @@ final class HandsRouter {
                                unread: OpenMiss.unread(shown: shown, listed: elsewhere, dialog: dialog != nil)) {
         case .quit(let p):
             childLocked { sessionWindows.cancelOpen(token) }
-            Self.quit(p)
+            guard Self.quit(p, cancelled: cancelled) else {
+                return (nil, .uncertainAction("Stopped while quitting the launched copy. Check whether it is still running."))
+            }
             Trace.log("agent open \(display): quit its copy (pid \(p)), no window on the agent workspace in \(waited)s; window(s) elsewhere: \(elsewhere.isEmpty ? "none" : elsewhere.sorted().map(String.init).joined(separator: ","))")
             if let dialog {
                 return (nil, HandsError(.actionFailed, "\(display) showed only a dialog (\(dialog)), so that copy was quit",
@@ -1145,16 +1156,20 @@ final class HandsRouter {
     }
 
     /// Quits a copy an agent's own launch started (`OpenMiss.quit`): asked first, forced if it hasn't gone in 2 s.
-    static func quit(_ pid: pid_t) {
-        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+    static func quit(_ pid: pid_t, cancelled: () -> Bool) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return true }
+        guard !cancelled() else { return false }
         app.terminate()
         let end = Date().addingTimeInterval(2)
         var poll = AdaptivePoll(initial: 0.02, max: 0.1)
         while !app.isTerminated, Date() < end {
+            guard !cancelled() else { return false }
             let delay = poll.nextDelay(remaining: end.timeIntervalSinceNow)
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         }
+        guard !cancelled() else { return false }
         if !app.isTerminated { app.forceTerminate() }
+        return true
     }
 
     /// The running copies of the app now.

@@ -136,6 +136,13 @@ final class SkydiveEngineTests: XCTestCase {
         }
     }
 
+    func testMalformedFocusIsNotAbsent() {
+        XCTAssertFalse(AXBatchStatus.value.explicitlyAbsent)
+        XCTAssertFalse(AXBatchStatus.failed(-1).explicitlyAbsent)
+        XCTAssertTrue(AXBatchStatus.noValue.explicitlyAbsent)
+        XCTAssertTrue(AXBatchStatus.unsupported.explicitlyAbsent)
+    }
+
     func testWaitChecksFreshnessAndCompleteness() {
         var now = 0.0, cancelled = false, calls = 0
         var request = HandsRequest(verb: "wait-for", args: ["text": "Export", "timeout_ms": .int(100)])
@@ -157,6 +164,7 @@ final class SkydiveEngineTests: XCTestCase {
         let deep = nested
         XCTAssertEqual(run { .success(.object(["tree": deep])) }.error?.code, .timeout)
         XCTAssertEqual(run { .success(.object(["tree": .object(["subtree_truncated": .bool(true)])])) }.error?.code, .timeout)
+        XCTAssertEqual(run { .success(.object(["complete": .bool(false), "tree": .object([:])])) }.error?.code, .timeout)
         XCTAssertTrue(run { .failure(missing) }.ok)
     }
 

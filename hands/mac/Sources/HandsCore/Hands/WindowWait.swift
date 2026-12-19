@@ -7,7 +7,7 @@ public enum WindowWait {
             .split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         func roleKey(_ s: String) -> String { s.lowercased().replacingOccurrences(of: " ", with: "") }
         let role = request.string("role").map(roleKey)
-        var complete = data["truncated"]?.bool != true
+        var complete = data["complete"]?.bool != false && data["truncated"]?.bool != true
         var match: JSONValue?
         func walk(_ node: JSONValue) {
             guard let o = node.object else { complete = false; return }

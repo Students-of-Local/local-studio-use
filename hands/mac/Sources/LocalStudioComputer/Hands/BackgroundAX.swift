@@ -201,7 +201,7 @@ enum BackgroundAX {
         }
         let focusedEntry = batch.entry(kAXFocusedUIElementAttribute)
         guard let raw = focusedEntry.value, focusedEntry.code == .success, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
-            let unplaced = focusedEntry.code != .success && focusedEntry.code != .noValue && focusedEntry.code != .attributeUnsupported
+            let unplaced = !batch.status(kAXFocusedUIElementAttribute).explicitlyAbsent
             return (window, nil, nil, unplaced)
         }
         let el = raw as! AXUIElement

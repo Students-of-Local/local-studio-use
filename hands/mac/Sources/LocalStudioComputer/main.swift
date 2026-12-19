@@ -55,12 +55,20 @@ if connector {
 
 // Requests are read on a dedicated reader thread so `notifications/cancelled` and `hands/stop` interrupt an in-flight
 // tool call immediately, while all other requests execute serially on `workerQueue` with their enqueue-time epoch.
-let stdoutLock = NSLock()
+// Never wait for the client to drain stdout on the reader. If it exhausts the
+// response budget, revoke outstanding work and close the transport.
+let writer = DispatchQueue(label: "local-studio-computer.mcp-writer")
+let replies = DispatchSemaphore(value: 128)
 func writeLine(_ text: String) {
-    stdoutLock.lock()
-    print(text)
-    fflush(stdout)
-    stdoutLock.unlock()
+    guard replies.wait(timeout: .now()) == .success else {
+        server.cancelGate.stopAll()
+        _exit(1)
+    }
+    writer.async {
+        defer { replies.signal() }
+        print(text)
+        fflush(stdout)
+    }
 }
 let workerQueue = DispatchQueue(label: "local-studio-computer.mcp-worker")
 let mcpServer = server
@@ -91,6 +99,7 @@ let reader = Thread {
         }
     }
     workerQueue.sync {}
+    writer.sync {}
     exit(0)
 }
 reader.start()

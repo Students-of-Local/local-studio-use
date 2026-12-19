@@ -118,6 +118,9 @@ public enum AXBatchStatus: Equatable, Sendable {
         }
     }
 
+    /// A malformed success cannot establish that the focused element is absent.
+    public var explicitlyAbsent: Bool { self == .noValue || self == .unsupported }
+
     /// True when the target element answered cleanly (value present, empty, or attribute not applicable).
     /// False on timeouts, invalid elements, or disabled APIs so callers fail closed.
     public var isReadable: Bool {
