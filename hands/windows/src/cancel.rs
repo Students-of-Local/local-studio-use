@@ -1,0 +1,86 @@
+//! Thread-safe cancellation gate shared between the stdio reader thread and the worker executing
+//! a hands request. `notifications/cancelled` or `hands/stop` bumps the epoch immediately.
+
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub epoch: u64,
+    pub request_id: Option<String>,
+}
+
+struct State {
+    active: Option<Token>,
+    cancelled_ids: HashSet<String>,
+}
+
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+fn state() -> &'static Mutex<State> {
+    STATE.get_or_init(|| {
+        Mutex::new(State {
+            active: None,
+            cancelled_ids: HashSet::new(),
+        })
+    })
+}
+
+pub fn id_key(id: Option<&Value>) -> Option<String> {
+    match id? {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
+pub fn begin(request_id: Option<String>) -> Token {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    let tok = Token {
+        epoch: EPOCH.load(Ordering::SeqCst),
+        request_id,
+    };
+    g.active = Some(tok.clone());
+    tok
+}
+
+pub fn end(token: &Token) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.active.as_ref() == Some(token) {
+        g.active = None;
+    }
+    if let Some(id) = &token.request_id {
+        g.cancelled_ids.remove(id);
+    }
+}
+
+pub fn cancel_id(request_id: String) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.cancelled_ids.len() >= 256 {
+        g.cancelled_ids.clear();
+    }
+    if g.active.as_ref().and_then(|t| t.request_id.as_deref()) == Some(request_id.as_str()) {
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+    g.cancelled_ids.insert(request_id);
+}
+
+pub fn stop_all() -> u64 {
+    EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+pub fn is_current_cancelled() -> bool {
+    let g = state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(tok) = &g.active else {
+        return false;
+    };
+    if tok.epoch != EPOCH.load(Ordering::SeqCst) {
+        return true;
+    }
+    tok.request_id
+        .as_ref()
+        .is_some_and(|id| g.cancelled_ids.contains(id))
+}
