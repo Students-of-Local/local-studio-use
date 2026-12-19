@@ -555,7 +555,7 @@ export class ZeroExtBrowser {
 		], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
 		this.spawned = child;
 		const address = await new Promise<string>((resolve, reject) => {
-			const timer = setTimeout(() => reject(new Error("Headless browser startup timed out")), 10000);
+			const timer = setTimeout(() => reject(new Error("Headless browser startup timed out: " + bin.name)), 20000);
 			let stderr = "";
 			const onChunk = (chunk: Buffer) => {
 				stderr = (stderr + chunk.toString()).slice(-8192);

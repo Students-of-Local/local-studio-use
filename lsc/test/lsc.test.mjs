@@ -142,6 +142,7 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch((e) => e);
 	const report = JSON.parse(doc.stdout || "{}");
 	if (!report.browsers?.length) {
+		assert.ok(!process.env.LSC_BROWSER_BIN, "Configured browser was not discovered");
 		t.skip("No Chromium binary installed on this host");
 		return;
 	}
