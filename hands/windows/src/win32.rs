@@ -20,9 +20,7 @@ use windows::core::{w, Interface, BSTR, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, FALSE, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
@@ -51,14 +49,14 @@ use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded, IUIAutomation,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState_Indeterminate,
-    ToggleState_On, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CalendarControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
+    ToggleState_Indeterminate, ToggleState_On, TreeScope_Element, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_GridColumnCountPropertyId, UIA_GridItemColumnPropertyId, UIA_GridItemRowPropertyId,
     UIA_GridRowCountPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
@@ -77,7 +75,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
     UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
     UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
     UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
     UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
@@ -90,12 +88,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, GWL_EXSTYLE, GW_OWNER, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WS_EX_TOOLWINDOW,
+    ChildWindowFromPointEx, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, SetProcessDPIAware,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GWL_EXSTYLE, GW_OWNER,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOOLWINDOW,
 };
 
 const PW_RENDERFULLCONTENT_FLAG: u32 = 0x0000_0002;
@@ -133,6 +132,8 @@ impl Win32Backend {
 
 fn init_uia() -> Result<UiaState, String> {
     unsafe {
+        // Opt into DPI awareness once so GetWindowRect, ScreenToClient, PrintWindow, and UIA bounds share physical pixels.
+        let _ = SetProcessDPIAware();
         // Ignore RPC_E_CHANGED_MODE if COM is already initialized on this thread.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
@@ -325,16 +326,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     unsafe {
         let mut r = RECT::default();
-        let ok = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut RECT as *mut core::ffi::c_void,
-            core::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-            && r.right > r.left
-            && r.bottom > r.top;
-        if !ok && GetWindowRect(hwnd, &mut r).is_err() {
+        if GetWindowRect(hwnd, &mut r).is_err() {
             return None;
         }
         let w = r.right - r.left;
@@ -735,18 +727,45 @@ fn make_lparam(x: i32, y: i32) -> LPARAM {
     LPARAM((lo | hi) as isize)
 }
 
-fn window_to_client(hwnd: HWND, wx: i32, wy: i32) -> (i32, i32) {
-    let origin = window_rect(hwnd).map(|r| (r.0, r.1)).unwrap_or((0, 0));
-    let mut pt = POINT {
+/// Walks child HWNDs recursively via `ChildWindowFromPointEx` to find the deepest visible enabled child
+/// at window-relative `(wx, wy)` and returns `(target_hwnd, client_x, client_y)`.
+fn resolve_child_target(top: HWND, wx: i32, wy: i32) -> (HWND, i32, i32) {
+    let origin = window_rect(top).map(|r| (r.0, r.1)).unwrap_or((0, 0));
+    let screen_pt = POINT {
         x: origin.0 + wx,
         y: origin.1 + wy,
     };
+    let mut cur = top;
+    let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
     unsafe {
-        if ScreenToClient(hwnd, &mut pt).as_bool() {
-            (pt.x, pt.y)
-        } else {
-            (wx, wy)
+        for _ in 0..16 {
+            let mut client_pt = screen_pt;
+            if !ScreenToClient(cur, &mut client_pt).as_bool() {
+                break;
+            }
+            let next = ChildWindowFromPointEx(cur, client_pt, flags);
+            if next.0.is_null() || next == cur {
+                return (cur, client_pt.x, client_pt.y);
+            }
+            cur = next;
         }
+        let mut client_pt = screen_pt;
+        if ScreenToClient(cur, &mut client_pt).as_bool() {
+            (cur, client_pt.x, client_pt.y)
+        } else {
+            (cur, wx, wy)
+        }
+    }
+}
+
+fn read_text_pattern(el: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let pat = el
+            .GetCurrentPattern(UIA_TextPatternId)
+            .and_then(|u| u.cast::<IUIAutomationTextPattern>())
+            .ok()?;
+        let range = pat.DocumentRange().ok()?;
+        range.GetText(-1).ok().map(|b| b.to_string())
     }
 }
 
@@ -792,23 +811,29 @@ fn key_to_vk(key: &str) -> Option<u16> {
     Some(vk)
 }
 
-fn resolve_exe_path(app: &str) -> Option<PathBuf> {
+fn resolve_exe_path(app: &str, system_only: bool) -> Option<PathBuf> {
     let p = PathBuf::from(app);
-    if p.is_file() {
+    if p.is_absolute() && p.is_file() {
         return Some(p);
+    }
+    if p.is_absolute() || app.contains('\\') || app.contains('/') || app.contains(':') {
+        return None;
     }
     let exts: Vec<String> = if p.extension().is_some() {
         vec![String::new()]
     } else {
         vec![".exe".into(), ".com".into(), String::new()]
     };
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(sys) = std::env::var_os("SYSTEMROOT").or_else(|| std::env::var_os("WINDIR")) {
         let root = PathBuf::from(sys);
         dirs.push(root.join("System32"));
         dirs.push(root);
+    }
+    if !system_only {
+        if let Some(path_env) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path_env));
+        }
     }
     for dir in dirs {
         for ext in &exts {
@@ -1404,17 +1429,17 @@ impl Backend for Win32Backend {
         button: &str,
         count: i64,
     ) -> HResult<String> {
-        let h = to_hwnd(hwnd);
-        let (cx, cy) = window_to_client(h, x, y);
-        let lp = make_lparam(cx, cy);
+        let top = to_hwnd(hwnd);
         let times = count.clamp(1, 3);
         unsafe {
-            if !IsWindow(h).as_bool() {
+            if !IsWindow(top).as_bool() {
                 return Err(HandsError::new(
                     Code::WindowNotFound,
                     format!("window {hwnd} no longer exists"),
                 ));
             }
+            let (h, cx, cy) = resolve_child_target(top, x, y);
+            let lp = make_lparam(cx, cy);
             let (down, up, mask) = if button == "right" {
                 (WM_RBUTTONDOWN, WM_RBUTTONUP, WPARAM(MK_RBUTTON_FLAG))
             } else {
@@ -1519,11 +1544,19 @@ impl Backend for Win32Backend {
                 }
             }
             // Fallback: background WM_CHAR targeting the control's own HWND when available.
+            // Verify readable value or TextPattern BEFORE mutating the control so we never blind-type.
             let before = self
                 .probe_element(elem)
                 .ok()
                 .and_then(|i| i.value)
-                .unwrap_or_default();
+                .or_else(|| read_text_pattern(&el))
+                .ok_or_else(|| {
+                    HandsError::new(
+                        Code::NotSupported,
+                        "control supports neither UIA ValuePattern nor TextPattern for readback; refusing blind WM_CHAR",
+                    )
+                    .retry(Retry::Never)
+                })?;
             let h = el
                 .CurrentNativeWindowHandle()
                 .ok()
@@ -1543,6 +1576,7 @@ impl Backend for Win32Backend {
                 .probe_element(elem)
                 .ok()
                 .and_then(|i| i.value)
+                .or_else(|| read_text_pattern(&el))
                 .ok_or_else(|| {
                     HandsError::new(
                         Code::ActionFailed,
@@ -1550,7 +1584,7 @@ impl Backend for Win32Backend {
                     )
                     .retry(Retry::Never)
                 })?;
-            return Ok((before, after));
+            Ok((before, after))
         }
     }
 
@@ -1912,8 +1946,14 @@ impl Backend for Win32Backend {
             return Ok((format!("{}%", format_number(after)), changed));
         }
 
-        // Fallback: background WM_MOUSEWHEEL / WM_MOUSEHWHEEL targeting HWND.
-        let h = to_hwnd(elem.hwnd);
+        // Fallback: background WM_MOUSEWHEEL / WM_MOUSEHWHEEL targeting the control's own HWND.
+        let top = to_hwnd(elem.hwnd);
+        let h = unsafe {
+            el.CurrentNativeWindowHandle()
+                .ok()
+                .filter(|nh| !nh.0.is_null())
+                .unwrap_or(top)
+        };
         let delta: i16 = match direction {
             "up" | "right" => (WHEEL_DELTA as i32 * amount.clamp(1, 20) as i32) as i16,
             _ => (-(WHEEL_DELTA as i32) * amount.clamp(1, 20) as i32) as i16,
@@ -1947,17 +1987,26 @@ impl Backend for Win32Backend {
         y2: i32,
         steps: i32,
     ) -> HResult<String> {
-        let h = to_hwnd(hwnd);
-        let (sx, sy) = window_to_client(h, x, y);
-        let (ex, ey) = window_to_client(h, x2, y2);
+        let top = to_hwnd(hwnd);
         let steps = steps.clamp(1, 100);
         unsafe {
-            if !IsWindow(h).as_bool() {
+            if !IsWindow(top).as_bool() {
                 return Err(HandsError::new(
                     Code::WindowNotFound,
                     format!("window {hwnd} no longer exists"),
                 ));
             }
+            let (h, sx, sy) = resolve_child_target(top, x, y);
+            let origin = window_rect(top).map(|r| (r.0, r.1)).unwrap_or((0, 0));
+            let mut end_pt = POINT {
+                x: origin.0 + x2,
+                y: origin.1 + y2,
+            };
+            let (ex, ey) = if ScreenToClient(h, &mut end_pt).as_bool() {
+                (end_pt.x, end_pt.y)
+            } else {
+                (sx + (x2 - x), sy + (y2 - y))
+            };
             PostMessageW(
                 h,
                 WM_LBUTTONDOWN,
@@ -2084,40 +2133,59 @@ impl Backend for Win32Backend {
             let byte_len = (w as usize) * (h_px as usize) * 4;
             let src = core::slice::from_raw_parts(bits as *const u8, byte_len);
             let mut rgba = vec![0u8; byte_len];
-            let mut any_alpha = false;
-            for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            // PrintWindow(PW_RENDERFULLCONTENT) into a 32-bit BI_RGB DIB writes alpha=255 for DWM
+            // titlebar pixels while GDI client controls leave alpha=0; always force opaque alpha=255.
+            for (dst_px, src_px) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0.iter())
+            {
                 dst_px[0] = src_px[2];
                 dst_px[1] = src_px[1];
                 dst_px[2] = src_px[0];
-                dst_px[3] = src_px[3];
-                if src_px[3] != 0 {
-                    any_alpha = true;
-                }
-            }
-            if !any_alpha {
-                for px in rgba.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
+                dst_px[3] = 255;
             }
             Ok(Image { w, h: h_px, rgba })
         }
     }
 
-    fn open_app(&self, app: &str, targets: &[String], _mode: Mode) -> HResult<LaunchResult> {
-        let exe = resolve_exe_path(app).ok_or_else(|| {
+    fn open_app(&self, app: &str, targets: &[String], mode: Mode) -> HResult<LaunchResult> {
+        let settings = crate::access::settings();
+        let explicitly_listed = settings
+            .apps
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(app.trim()));
+        let system_only = mode != Mode::Full && !explicitly_listed;
+        let raw_exe = resolve_exe_path(app, system_only).ok_or_else(|| {
             HandsError::new(
                 Code::AppNotFound,
-                format!("no executable found for {app} on PATH or System32"),
+                format!("no executable found for {app} in allowed locations"),
             )
             .suggest(
-                "Name an executable on PATH (like notepad or calc) or an allowlisted full path.",
+                "Name a built-in utility (like notepad or calc) or an allowlisted full path in hands.json.",
             )
         })?;
-        let exe_str = exe.to_string_lossy().into_owned();
+        // Canonicalize to expand 8.3 short names (e.g. POWERS~1.EXE), symlinks, and drive-relative paths before checks.
+        let canon = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+        let exe_lossy = canon.to_string_lossy();
+        let exe_str = exe_lossy
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&exe_lossy)
+            .to_string();
         if guard::is_sandbox_app(&exe_str) || guard::is_opaque_launcher(&exe_str) {
             return Err(HandsError::new(
                 Code::NeedsSandbox,
                 format!("{app} resolved to {exe_str}, which agents may not open"),
+            ));
+        }
+        if mode != Mode::Full && !guard::is_startable_default(app, &exe_str, &settings.apps) {
+            return Err(HandsError::new(
+                Code::NeedsLend,
+                format!(
+                    "{app} resolved to {exe_str}, which is not startable under {} access",
+                    mode.as_str()
+                ),
             ));
         }
 
@@ -2131,6 +2199,7 @@ impl Backend for Win32Backend {
             cmdline.push(' ');
             cmdline.push_str(&quote_win_arg(t));
         }
+        let app_wide = wide_null(&exe_str);
         let mut cmd_wide = wide_null(&cmdline);
         let si = STARTUPINFOW {
             cb: core::mem::size_of::<STARTUPINFOW>() as u32,
@@ -2141,7 +2210,7 @@ impl Backend for Win32Backend {
         let mut pi = PROCESS_INFORMATION::default();
         let pid = unsafe {
             CreateProcessW(
-                PCWSTR::null(),
+                PCWSTR(app_wide.as_ptr()),
                 PWSTR(cmd_wide.as_mut_ptr()),
                 None,
                 None,
@@ -2160,6 +2229,20 @@ impl Backend for Win32Backend {
             let _ = CloseHandle(pi.hProcess);
             pid
         };
+        let launched_start = self.process_start_time(pid);
+
+        let is_launched_pid = |p: u32| -> bool {
+            if p == pid {
+                return true;
+            }
+            if had_pids.contains(&p) || self.parent_pid(p) != Some(pid) {
+                return false;
+            }
+            match (self.process_start_time(p), launched_start) {
+                (Some(cs), Some(ps)) => cs >= ps,
+                _ => true,
+            }
+        };
 
         let deadline = Instant::now() + Duration::from_secs(7);
         let mut found: Option<WinInfo> = None;
@@ -2169,19 +2252,27 @@ impl Backend for Win32Backend {
         while Instant::now() < deadline {
             unsafe {
                 let cur_fg = GetForegroundWindow();
-                if !prev_fg.0.is_null() && cur_fg != prev_fg && IsWindow(prev_fg).as_bool() {
-                    focus_changed = true;
-                    if SetForegroundWindow(prev_fg).as_bool() {
-                        focus_returned = true;
+                let cur_fg_id = cur_fg.0 as i64;
+                if !prev_fg.0.is_null()
+                    && cur_fg != prev_fg
+                    && !had.contains(&cur_fg_id)
+                    && IsWindow(prev_fg).as_bool()
+                {
+                    let mut fg_pid: u32 = 0;
+                    GetWindowThreadProcessId(cur_fg, Some(&mut fg_pid));
+                    if is_launched_pid(fg_pid) {
+                        focus_changed = true;
+                        if SetForegroundWindow(prev_fg).as_bool() {
+                            focus_returned = true;
+                        }
                     }
                 }
             }
             if let Ok(wins) = self.list_windows() {
-                if let Some(w) = wins.into_iter().find(|w| {
-                    !had.contains(&w.hwnd)
-                        && (w.pid == pid
-                            || (!had_pids.contains(&w.pid) && self.parent_pid(w.pid) == Some(pid)))
-                }) {
+                if let Some(w) = wins
+                    .into_iter()
+                    .find(|w| !had.contains(&w.hwnd) && is_launched_pid(w.pid))
+                {
                     found = Some(w);
                     break;
                 }
@@ -2189,13 +2280,22 @@ impl Backend for Win32Backend {
             std::thread::sleep(Duration::from_millis(80));
         }
 
-        // One final focus restore check after window creation settles.
+        // One final focus restore check only if the newly launched app took foreground focus.
         unsafe {
             let cur_fg = GetForegroundWindow();
-            if !prev_fg.0.is_null() && cur_fg != prev_fg && IsWindow(prev_fg).as_bool() {
-                focus_changed = true;
-                if SetForegroundWindow(prev_fg).as_bool() {
-                    focus_returned = true;
+            let cur_fg_id = cur_fg.0 as i64;
+            if !prev_fg.0.is_null()
+                && cur_fg != prev_fg
+                && !had.contains(&cur_fg_id)
+                && IsWindow(prev_fg).as_bool()
+            {
+                let mut fg_pid: u32 = 0;
+                GetWindowThreadProcessId(cur_fg, Some(&mut fg_pid));
+                if is_launched_pid(fg_pid) {
+                    focus_changed = true;
+                    if SetForegroundWindow(prev_fg).as_bool() {
+                        focus_returned = true;
+                    }
                 }
             }
         }

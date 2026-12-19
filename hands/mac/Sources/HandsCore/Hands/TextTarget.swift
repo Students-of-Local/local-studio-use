@@ -76,14 +76,23 @@ extension TextTarget {
     public static func pickWhenShown(text: String, role: String?, window: Int, within: TimeInterval = shownWait,
                                      read: () -> Result<JSONValue, HandsError>,
                                      sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-                                     now: () -> Date = Date.init) -> Result<Match, HandsError> {
+                                     now: () -> Date = Date.init,
+                                     isCancelled: () -> Bool = CancelGate.isThreadCancelled) -> Result<Match, HandsError> {
         let deadline = now().addingTimeInterval(within)
         var poll = AdaptivePoll(initial: min(0.03, shownStep), max: shownStep)
         while true {
+            if isCancelled() {
+                return .failure(HandsError(.timeout, "request cancelled",
+                                           suggestion: "The request was cancelled while waiting for the element.", retry: .safe, nextCall: .null))
+            }
             let tree: JSONValue
             switch read() {
             case .failure(let e): return .failure(e)
             case .success(let t): tree = t
+            }
+            if isCancelled() {
+                return .failure(HandsError(.timeout, "request cancelled",
+                                           suggestion: "The request was cancelled while waiting for the element.", retry: .safe, nextCall: .null))
             }
             let remaining = deadline.timeIntervalSince(now())
             guard remaining > 0 else { return pick(tree: tree, text: text, role: role, window: window) }

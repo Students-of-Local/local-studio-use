@@ -307,7 +307,7 @@ public enum AXTreeRead {
         let rootNeedChildren = depth > 0 || rootDeep != false
         var rootRaw = readNode(root, rootNeedChildren)
         let dialog = rootDeep ?? (rootRaw.subrole == "AXDialog" || rootRaw.subrole == "AXSystemDialog" || rootRaw.role == "AXSheet")
-        if !rootNeedChildren && dialog {
+        if !rootNeedChildren && (dialog || rootRaw.role == "AXSheet" || rootRaw.subrole == "AXSheet") {
             rootRaw = readNode(root, true)
         }
         return read(root, depth: dialog ? childDepth : depth, strict: dialog, top: true, preloaded: rootRaw)

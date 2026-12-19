@@ -53,14 +53,34 @@ if connector {
     server.refuse = { WorkspaceVerbs.connectorRefusal(verb: $0) }
 }
 
-// Requests are read and answered one at a time off the main thread; the router hops to the main thread for the host,
-// which the run loop below serves (launch callbacks and app notifications arrive there too).
+// Requests are read on a dedicated reader thread so `notifications/cancelled` and `hands/stop` interrupt an in-flight
+// tool call immediately, while all other requests execute serially on `workerQueue` with their enqueue-time epoch.
+let stdoutLock = NSLock()
+func writeLine(_ text: String) {
+    stdoutLock.lock()
+    print(text)
+    fflush(stdout)
+    stdoutLock.unlock()
+}
+let workerQueue = DispatchQueue(label: "local-studio-computer.mcp-worker")
+let mcpServer = server
 let reader = Thread {
     setvbuf(stdout, nil, _IOLBF, 0)
     while let line = readLine(strippingNewline: true) {
         guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-        if let reply = server.handle(line) { print(reply); fflush(stdout) }
+        if let msg = JSONValue.parse(line), let method = msg["method"]?.string,
+           method == "notifications/cancelled" || method == "hands/stop" {
+            if let reply = mcpServer.handle(line) { writeLine(reply) }
+            continue
+        }
+        let enqueuedEpoch = mcpServer.cancelGate.currentEpoch
+        workerQueue.async {
+            if let reply = mcpServer.handle(line, enqueuedEpoch: enqueuedEpoch) {
+                writeLine(reply)
+            }
+        }
     }
+    workerQueue.sync {}
     exit(0)
 }
 reader.start()

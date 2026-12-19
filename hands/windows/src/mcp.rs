@@ -80,7 +80,12 @@ fn reply(out: &mut impl Write, id: &Value, body: Value) {
     let _ = out.flush();
 }
 
-fn handle_message<B: Backend, W: Write>(engine: &mut Engine<B>, out: &Mutex<W>, msg: Value) {
+fn handle_message<B: Backend, W: Write>(
+    engine: &mut Engine<B>,
+    out: &Mutex<W>,
+    msg: Value,
+    arrived_epoch: Option<u64>,
+) {
     let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
     else {
         return;
@@ -152,7 +157,7 @@ fn handle_message<B: Backend, W: Write>(engine: &mut Engine<B>, out: &Mutex<W>, 
                 .get("arguments")
                 .and_then(Value::as_object)
                 .unwrap_or(&empty);
-            let tok = cancel::begin(cancel::id_key(Some(id)));
+            let tok = cancel::begin(cancel::id_key(Some(id)), arrived_epoch);
             let (content, is_error) = if cancel::is_current_cancelled() {
                 let err = HandsError::new(Code::Timeout, "request cancelled")
                     .retry(Retry::Safe)
@@ -212,7 +217,7 @@ pub fn serve_io<B: Backend, R: BufRead, W: Write>(mut engine: Engine<B>, input: 
             }
             continue;
         }
-        handle_message(&mut engine, &out, msg);
+        handle_message(&mut engine, &out, msg, None);
     }
     0
 }
@@ -220,7 +225,7 @@ pub fn serve_io<B: Backend, R: BufRead, W: Write>(mut engine: Engine<B>, input: 
 pub fn serve<B: Backend>(mut engine: Engine<B>) -> i32 {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let reader_out = Arc::clone(&out);
-    let (tx, rx) = mpsc::channel::<Value>();
+    let (tx, rx) = mpsc::channel::<(Value, u64)>();
     let reader = std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
@@ -260,15 +265,16 @@ pub fn serve<B: Backend>(mut engine: Engine<B>) -> i32 {
                     }
                 }
                 _ => {
-                    if tx.send(msg).is_err() {
+                    let arrived = cancel::current_epoch();
+                    if tx.send((msg, arrived)).is_err() {
                         break;
                     }
                 }
             }
         }
     });
-    for msg in rx {
-        handle_message(&mut engine, &out, msg);
+    for (msg, arrived) in rx {
+        handle_message(&mut engine, &out, msg, Some(arrived));
     }
     let _ = reader.join();
     0

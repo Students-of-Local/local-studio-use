@@ -247,4 +247,52 @@ final class SpeedAndSafetyTests: XCTestCase {
         XCTAssertEqual(closeSleeps[0], 0.02, accuracy: 0.0001)
         XCTAssertEqual(closeSleeps[1], 0.03, accuracy: 0.0001)
     }
+
+    func testShortCacheRejectsStaleWriteAfterInvalidateAndSlowCompute() {
+        var now: TimeInterval = 10.0
+        let cache = ShortCache<String>(ttl: 0.05, clock: { now })
+
+        // Invalidate during an in-flight compute must not store the pre-invalidation value.
+        let v1 = cache.get {
+            cache.invalidate()
+            return "stale-pre-mutation"
+        }
+        XCTAssertEqual(v1, "stale-pre-mutation")
+        XCTAssertNil(cache.peek())
+
+        // Slow compute exceeding ttl must not populate the cache as fresh.
+        let v2 = cache.get {
+            now += 0.2
+            return "slow-stale"
+        }
+        XCTAssertEqual(v2, "slow-stale")
+        XCTAssertNil(cache.peek())
+    }
+
+    func testAXTreeReadRefetchesChildrenForAXSheetRootAtDepthZeroAndDeepFalse() {
+        let sheet = AXTreeRead.nodeBatched(
+            "sheetRoot",
+            depth: 0,
+            deep: false,
+            perLevel: 8,
+            childDepth: 2,
+            roleSubrole: { _ in (nil, nil) },
+            readNode: { id, needChildren in
+                if id == "sheetRoot" {
+                    return AXTreeRead.BatchedNode(
+                        role: "AXSheet",
+                        subrole: nil,
+                        identifier: nil,
+                        title: "Save",
+                        value: nil,
+                        children: needChildren ? ["unreadableChild"] : [],
+                        childrenReadable: needChildren ? false : true
+                    )
+                }
+                return AXTreeRead.BatchedNode(role: "AXGroup", subrole: nil, identifier: nil, title: nil, value: nil, children: [], childrenReadable: true)
+            }
+        )
+        XCTAssertEqual(sheet.role, "AXSheet")
+        XCTAssertFalse(sheet.readable, "AXSheet root with depth:0, deep:false must refetch children and fail closed when unreadable")
+    }
 }
