@@ -33,12 +33,22 @@ enum AccessibilityGrant {
 
     /// The steps, for the person, in System Settings' own words.
     static func suggestion(_ program: Program) -> String {
-        let helper = "Run 'local-studio-computer grant' to open System Settings with a drag-and-drop helper, or ask the person to open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
+        let escapedPath = shellEscape(program.path)
+        let helper = "Run `local-studio-computer grant accessibility --target \(escapedPath)` to open System Settings with a drag-and-drop helper, or ask the person to open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
         let why = program.path == ownPath ? "" : " macOS asks about \(program.name) because local-studio-computer runs under it."
         let add = program.plain
             ? " If it isn't listed, click +, press Cmd-Shift-G, paste that path and click Open." + (program.path == ownPath ? " It is signed ad hoc, so after each update macOS treats it as new: if it is listed and on already, select it, click - and add it again." : "")
             : " If it isn't listed, click + and choose it."
         return helper + why + add + " Then try again."
+    }
+
+    /// POSIX single-quote escaping for arbitrary filesystem paths in shell command suggestions.
+    private static func shellEscape(_ value: String) -> String {
+        let safe = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/@:+-")
+        if !value.isEmpty && value.unicodeScalars.allSatisfy({ safe.contains($0) }) {
+            return value
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// `hands/grants` and `grants --json`, live: every grant the helper looks at, and the ones it can't work without that are
@@ -66,7 +76,9 @@ enum AccessibilityGrant {
 
     // MARK: The responsible process
 
-    private static var ownPath: String { path(of: getpid()) ?? CommandLine.arguments[0] }
+    static var ownPath: String {
+        path(of: getpid()) ?? Bundle.main.executableURL?.resolvingSymlinksInPath().path ?? CommandLine.arguments[0]
+    }
 
     /// The program macOS asks about for this process.
     static func responsibleProgram() -> Program {

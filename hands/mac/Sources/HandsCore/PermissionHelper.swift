@@ -6,8 +6,10 @@ import Foundation
 /// resolution, argument parsing, and state machine in Foundation, tested without AppKit.
 public enum PermissionHelper {
     public static let settingsBundleID = "com.apple.systempreferences"
-    /// The helper's size: brand header, draggable target tile, instruction line, and quick actions.
-    public static let size = CGSize(width: 300, height: 156)
+    /// Legacy single-line drag helper size (kept for the Local Studio host app).
+    public static let size = CGSize(width: 260, height: 92)
+    /// Rich CLI drag floater size: brand header, draggable target tile, instruction line, and quick actions.
+    public static let floaterSize = CGSize(width: 300, height: 156)
     public static let gap: CGFloat = 12
     /// System Settings' sidebar, the one part of its window the helper may cover when no screen has room beside it.
     public static let settingsSidebarWidth: CGFloat = 215
@@ -75,9 +77,11 @@ public enum PermissionHelper {
     public struct GrantOptions: Equatable, Sendable {
         public var scope: GrantScope
         public var noUI: Bool
-        public init(scope: GrantScope = .all, noUI: Bool = false) {
+        public var targetPath: String?
+        public init(scope: GrantScope = .all, noUI: Bool = false, targetPath: String? = nil) {
             self.scope = scope
             self.noUI = noUI
+            self.targetPath = targetPath
         }
     }
 
@@ -86,14 +90,23 @@ public enum PermissionHelper {
         public init(_ message: String) { self.message = message }
     }
 
-    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui]`.
+    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui] [--target <path>]`.
     public static func parseGrantArgs(_ args: [String]) -> Result<GrantOptions, GrantArgError> {
         var scope: GrantScope?
         var noUI = false
-        for arg in args {
+        var targetPath: String?
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
             switch arg {
             case "--no-ui":
                 noUI = true
+            case "--target":
+                guard i + 1 < args.count, !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(GrantArgError("--target requires a file path"))
+                }
+                targetPath = args[i + 1]
+                i += 1
             case "accessibility":
                 if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
                 scope = .accessibility
@@ -106,8 +119,9 @@ public enum PermissionHelper {
             default:
                 return .failure(GrantArgError("unknown grant option \(arg)"))
             }
+            i += 1
         }
-        return .success(GrantOptions(scope: scope ?? .all, noUI: noUI))
+        return .success(GrantOptions(scope: scope ?? .all, noUI: noUI, targetPath: targetPath))
     }
 
     // MARK: Drag target
@@ -130,7 +144,8 @@ public enum PermissionHelper {
     /// binary) to the `DragTarget` macOS accepts in Privacy & Security lists.
     public static func dragTarget(for url: URL, displayName: String? = nil) -> DragTarget? {
         guard url.isFileURL else { return nil }
-        let path = url.standardizedFileURL.path
+        let std = url.standardizedFileURL
+        let path = std.path
         guard !path.isEmpty, path != "/" else { return nil }
         if let range = path.range(of: ".app/") {
             let bundlePath = String(path[..<range.lowerBound]) + ".app"
@@ -138,7 +153,7 @@ public enum PermissionHelper {
             let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
             return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
         }
-        if url.pathExtension.lowercased() == "app" {
+        if std.pathExtension.lowercased() == "app" {
             let bundleURL = URL(fileURLWithPath: path)
             let name = cleanedDisplayName(displayName ?? bundleURL.deletingPathExtension().lastPathComponent, stripApp: true)
             return DragTarget(url: bundleURL, displayName: name, isAppBundle: true)
@@ -156,9 +171,11 @@ public enum PermissionHelper {
         return name.isEmpty ? "Local Studio" : name
     }
 
-    /// The file URL the tile carries: supports both `.app` bundles and standalone executables.
+    /// The `.app` bundle URL the legacy host helper carries, or nil for non-`.app` paths (e.g. `.build/debug`).
     public static func dragURL(bundleURL: URL) -> URL? {
-        dragTarget(for: bundleURL)?.url
+        let std = bundleURL.standardizedFileURL
+        guard std.isFileURL, std.pathExtension.lowercased() == "app" else { return nil }
+        return std
     }
 
     // MARK: Window geometry
@@ -326,13 +343,27 @@ public enum PermissionHelper {
             return .finished(allGranted: false)
         }
 
+        /// Manually advances to the next pending pane (used when helping grant an external `--target` app whose TCC
+        /// state this process cannot poll directly).
+        public mutating func advance(now: TimeInterval) -> Transition {
+            let candidate = index + 1
+            if candidate < queue.count {
+                index = candidate
+                phase = .waiting(since: now)
+                return .openPane(queue[candidate])
+            }
+            index = queue.count
+            phase = .closed
+            return .finished(allGranted: false)
+        }
+
         public mutating func dismiss() {
             index = queue.count
             phase = .closed
         }
     }
 
-    /// Default copy lines (retained for compatibility).
-    public static let instruction = PermissionKind.accessibility.instruction(for: "Local Studio")
-    public static let doneLine = PermissionKind.accessibility.doneLine(for: "Local Studio")
+    /// Default copy lines (retained for the legacy host app across Privacy panes).
+    public static let instruction = "Drag Local Studio into the list, then switch it on"
+    public static let doneLine = "Local Studio is on"
 }

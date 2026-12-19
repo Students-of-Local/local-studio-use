@@ -5,7 +5,7 @@ import HandsCore
 // (docs/hands-protocol.md in the Local Studio repo). Its tools act on Mac apps in the background through Accessibility.
 // `--connector` is for an assistant on another machine: never more than Default access, and no managing verbs.
 
-let usage = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer grant [accessibility|screen-recording|all] [--no-ui]\n"
+let usage = "usage: local-studio-computer mcp [--connector]\n       local-studio-computer grants --json\n       local-studio-computer grant [accessibility|screen-recording|all] [--no-ui] [--target <path>]\n"
 let version = "0.1.0"
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -53,39 +53,14 @@ if connector {
     server.refuse = { WorkspaceVerbs.connectorRefusal(verb: $0) }
 }
 
-// Dedicated stdin reader intercepts notifications/cancelled and hands/stop immediately (<1ms)
-// without blocking behind an active worker call, while regular requests execute in strict FIFO order.
-let stdoutLock = NSLock()
-func writeLine(_ text: String) {
-    stdoutLock.lock()
-    print(text)
-    fflush(stdout)
-    stdoutLock.unlock()
-}
-let worker = DispatchQueue(label: "com.localstudio.computer.worker")
+// Requests are read and answered one at a time off the main thread; the router hops to the main thread for the host,
+// which the run loop below serves (launch callbacks and app notifications arrive there too).
 let reader = Thread {
     setvbuf(stdout, nil, _IOLBF, 0)
     while let line = readLine(strippingNewline: true) {
         guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-        if let msg = JSONValue.parse(line), case .object = msg, let method = msg["method"]?.string {
-            if method == "notifications/cancelled" {
-                if let key = CancelGate.idKey(msg["params"]?["requestId"]) {
-                    CancelGate.shared.cancel(requestId: key)
-                }
-                continue
-            }
-            if method == "hands/stop", let id = msg["id"] {
-                let epoch = CancelGate.shared.stopAll()
-                let out = JSONValue.object(["jsonrpc": "2.0", "id": id, "result": .object(["stopped": .bool(true), "epoch": .int(Int(epoch))])]).text
-                writeLine(out)
-                continue
-            }
-        }
-        worker.async {
-            if let reply = server.handle(line) { writeLine(reply) }
-        }
+        if let reply = server.handle(line) { print(reply); fflush(stdout) }
     }
-    worker.sync {}
     exit(0)
 }
 reader.start()

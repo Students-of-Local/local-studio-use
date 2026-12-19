@@ -646,54 +646,36 @@ impl Atspi {
     }
 
     /// Bulk AT-SPI2 cache read (`org.a11y.atspi.Cache.GetItems`): fetches an app's full structural tree in one D-Bus
-    /// round trip, then fills only dynamic `value`, `table_size`, and `cell_pos` fields for visible nodes that need them.
-    /// Returns `None` when the app doesn't expose the cache interface or doesn't include `root`.
+    /// round trip, supporting both the modern AT-SPI2 2.34+ wire format (`a((so)(so)(so)iiassusau)`) and the legacy
+    /// format (`a((so)(so)(so)a(so)assusau)`), then fills only dynamic `value`, `table_size`, and `cell_pos` fields.
+    /// Returns `None` when the app doesn't expose the cache interface, omits `root`, or has incomplete child counts.
     async fn walk_cached(&self, root: &Obj, max_depth: usize, cap: usize) -> Option<Tree> {
-        type RawObj = (String, OwnedObjectPath);
-        type CacheItem = (
-            RawObj,
-            RawObj,
-            RawObj,
-            Vec<RawObj>,
-            Vec<String>,
-            String,
-            u32,
-            String,
-            Vec<u32>,
-        );
         let cache_obj = Obj {
             bus: root.bus.clone(),
             path: "/org/a11y/atspi/cache".into(),
         };
-        let items: Vec<CacheItem> = self.call(&cache_obj, CACHE, "GetItems", &()).await.ok()?;
-        if items.is_empty() {
-            return None;
-        }
-        let mut by_obj: HashMap<Obj, Info> = HashMap::with_capacity(items.len());
-        for (obj_raw, _app, _parent, kids_raw, ifaces, name, role_id, description, states_raw) in
-            items
-        {
-            let obj = Obj {
-                bus: obj_raw.0,
-                path: obj_raw.1.as_str().to_string(),
+        let reply = self
+            .conn
+            .call_method(
+                Some(cache_obj.bus.as_str()),
+                cache_obj.path.as_str(),
+                Some(CACHE),
+                "GetItems",
+                &(),
+            )
+            .await
+            .ok()?;
+        let body = reply.body();
+        let (mut by_obj, expected_counts) =
+            if let Ok(modern) = body.deserialize::<Vec<ModernCacheItem>>() {
+                build_cache_map_modern(modern)
+            } else if let Ok(legacy) = body.deserialize::<Vec<LegacyCacheItem>>() {
+                (build_cache_map_legacy(legacy), HashMap::new())
+            } else {
+                return None;
             };
-            let states = states_raw.first().copied().unwrap_or(0) as u64
-                | ((states_raw.get(1).copied().unwrap_or(0) as u64) << 32);
-            let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
-            by_obj.insert(
-                obj,
-                Info {
-                    role,
-                    name,
-                    description,
-                    states,
-                    ifaces,
-                    children: Self::objs(kids_raw),
-                    value: None,
-                    table_size: None,
-                    cell_pos: None,
-                },
-            );
+        if by_obj.is_empty() {
+            return None;
         }
         let root_info = by_obj.remove(root)?;
         let mut tree = Tree { nodes: vec![] };
@@ -712,6 +694,11 @@ impl Atspi {
                     || tree.nodes[i].info.role == "menu bar";
                 if !showing {
                     continue;
+                }
+                if let Some(&want) = expected_counts.get(&tree.nodes[i].obj) {
+                    if want < 0 || tree.nodes[i].info.children.len() != want as usize {
+                        return None;
+                    }
                 }
                 // Virtualized trees/tables with MANAGES_DESCENDANTS may omit children from the static cache.
                 if tree.nodes[i].info.has(state::MANAGES_DESCENDANTS)
@@ -942,6 +929,118 @@ pub fn format_number(v: f64) -> String {
     t
 }
 
+type RawObj = (String, OwnedObjectPath);
+type LegacyCacheItem = (
+    RawObj,
+    RawObj,
+    RawObj,
+    Vec<RawObj>,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+type ModernCacheItem = (
+    RawObj,
+    RawObj,
+    RawObj,
+    i32,
+    i32,
+    Vec<String>,
+    String,
+    u32,
+    String,
+    Vec<u32>,
+);
+
+fn states_from_words(states_raw: &[u32]) -> u64 {
+    states_raw.first().copied().unwrap_or(0) as u64
+        | ((states_raw.get(1).copied().unwrap_or(0) as u64) << 32)
+}
+
+fn build_cache_map_legacy(items: Vec<LegacyCacheItem>) -> HashMap<Obj, Info> {
+    let mut by_obj: HashMap<Obj, Info> = HashMap::with_capacity(items.len());
+    for (obj_raw, _app, _parent, kids_raw, ifaces, name, role_id, description, states_raw) in items
+    {
+        let obj = Obj {
+            bus: obj_raw.0,
+            path: obj_raw.1.as_str().to_string(),
+        };
+        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        by_obj.insert(
+            obj,
+            Info {
+                role,
+                name,
+                description,
+                states: states_from_words(&states_raw),
+                ifaces,
+                children: Atspi::objs(kids_raw),
+                value: None,
+                table_size: None,
+                cell_pos: None,
+            },
+        );
+    }
+    by_obj
+}
+
+fn build_cache_map_modern(items: Vec<ModernCacheItem>) -> (HashMap<Obj, Info>, HashMap<Obj, i32>) {
+    let mut by_obj: HashMap<Obj, Info> = HashMap::with_capacity(items.len());
+    let mut expected_counts: HashMap<Obj, i32> = HashMap::with_capacity(items.len());
+    let mut by_parent: HashMap<Obj, Vec<(i32, Obj)>> = HashMap::new();
+    for (
+        obj_raw,
+        _app,
+        parent_raw,
+        index_in_parent,
+        child_count,
+        ifaces,
+        name,
+        role_id,
+        description,
+        states_raw,
+    ) in items
+    {
+        let obj = Obj {
+            bus: obj_raw.0,
+            path: obj_raw.1.as_str().to_string(),
+        };
+        let parent_path = parent_raw.1.as_str();
+        if !parent_raw.0.is_empty() && !parent_path.ends_with("/null") {
+            let parent = Obj {
+                bus: parent_raw.0,
+                path: parent_path.to_string(),
+            };
+            by_parent.entry(parent).or_default().push((index_in_parent, obj.clone()));
+        }
+        expected_counts.insert(obj.clone(), child_count);
+        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        by_obj.insert(
+            obj,
+            Info {
+                role,
+                name,
+                description,
+                states: states_from_words(&states_raw),
+                ifaces,
+                children: Vec::new(),
+                value: None,
+                table_size: None,
+                cell_pos: None,
+            },
+        );
+    }
+    for (parent, mut kids) in by_parent {
+        kids.sort_by_key(|(idx, _)| *idx);
+        if let Some(info) = by_obj.get_mut(&parent) {
+            info.children = kids.into_iter().map(|(_, o)| o).collect();
+        }
+    }
+    (by_obj, expected_counts)
+}
+
 /// InsertText's length. GTK, and the toolkits that speak AT-SPI through ATK, take it as bytes of UTF-8 and cut the text
 /// there; Qt cuts or pads its UTF-16 string to it.
 fn insert_length(toolkit: &str, text: &str) -> i32 {
@@ -955,6 +1054,41 @@ fn insert_length(toolkit: &str, text: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_obj(bus: &str, path: &str) -> RawObj {
+        (bus.to_string(), OwnedObjectPath::try_from(path).unwrap())
+    }
+
+    #[test]
+    fn cache_map_reconstructs_modern_and_legacy_atspi_wire_formats() {
+        let app = raw_obj(":1.9", "/org/a11y/atspi/accessible/root");
+        let null = raw_obj("", "/org/a11y/atspi/null");
+        let win = raw_obj(":1.9", "/org/a11y/atspi/accessible/1");
+        let btn_a = raw_obj(":1.9", "/org/a11y/atspi/accessible/2");
+        let btn_b = raw_obj(":1.9", "/org/a11y/atspi/accessible/3");
+
+        let modern = vec![
+            (win.clone(), app.clone(), null.clone(), 0, 2, vec![], "Win".into(), 23, "".into(), vec![0, 0]),
+            (btn_b.clone(), app.clone(), win.clone(), 1, 0, vec![], "Second".into(), 43, "".into(), vec![0, 0]),
+            (btn_a.clone(), app.clone(), win.clone(), 0, 0, vec![], "First".into(), 43, "".into(), vec![0, 0]),
+        ];
+        let (map, counts) = build_cache_map_modern(modern);
+        let win_obj = Obj { bus: ":1.9".into(), path: "/org/a11y/atspi/accessible/1".into() };
+        assert_eq!(counts.get(&win_obj), Some(&2));
+        let kids = &map[&win_obj].children;
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0].path, "/org/a11y/atspi/accessible/2");
+        assert_eq!(kids[1].path, "/org/a11y/atspi/accessible/3");
+
+        let legacy = vec![
+            (win.clone(), app.clone(), null, vec![btn_a.clone(), btn_b.clone()], vec![], "Win".into(), 23, "".into(), vec![0, 0]),
+            (btn_a, app.clone(), win.clone(), vec![], vec![], "First".into(), 43, "".into(), vec![0, 0]),
+            (btn_b, app, win, vec![], vec![], "Second".into(), 43, "".into(), vec![0, 0]),
+        ];
+        let legacy_map = build_cache_map_legacy(legacy);
+        assert_eq!(legacy_map[&win_obj].children.len(), 2);
+        assert_eq!(legacy_map[&win_obj].children[0].path, "/org/a11y/atspi/accessible/2");
+    }
 
     #[test]
     fn an_insert_is_as_long_as_the_toolkit_counts() {

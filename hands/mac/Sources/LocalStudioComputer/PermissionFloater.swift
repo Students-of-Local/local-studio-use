@@ -14,40 +14,50 @@ enum PermissionGrantCLI {
         let options: PermissionHelper.GrantOptions
         switch PermissionHelper.parseGrantArgs(args) {
         case .failure(let error):
-            let text = "local-studio-computer: \(error.message)\nusage: local-studio-computer grant [accessibility|screen-recording|all] [--no-ui]\n"
+            let text = "local-studio-computer: \(error.message)\nusage: local-studio-computer grant [accessibility|screen-recording|all] [--no-ui] [--target <path>]\n"
             FileHandle.standardError.write(Data(text.utf8))
             return 2
         case .success(let parsed):
             options = parsed
         }
 
-        let program = AccessibilityGrant.responsibleProgram()
+        let responsible = AccessibilityGrant.responsibleProgram()
+        let explicitTarget = options.targetPath.map { AccessibilityGrant.program(at: $0) }
+        let program = explicitTarget ?? responsible
+        let externalTarget = explicitTarget != nil && program.path != responsible.path
         let target = PermissionHelper.dragTarget(for: URL(fileURLWithPath: program.path), displayName: program.name)
             ?? PermissionHelper.DragTarget(url: URL(fileURLWithPath: program.path), displayName: program.name, isAppBundle: !program.plain)
+        if options.targetPath != nil, !FileManager.default.fileExists(atPath: target.url.path) {
+            let text = "local-studio-computer: target not found: \(target.url.path)\n"
+            FileHandle.standardError.write(Data(text.utf8))
+            return 2
+        }
         let kinds = options.scope.kinds
 
         if options.noUI {
-            return printStatus(kinds: kinds, target: target)
+            return printStatus(kinds: kinds, target: target, externalTarget: externalTarget)
         }
 
-        let missing = kinds.filter { !isGranted($0) }
-        if missing.isEmpty {
-            let names = kinds.map(\.title).joined(separator: " and ")
-            print("\(target.displayName): \(names) already granted.")
-            return 0
+        if !externalTarget {
+            let missing = kinds.filter { !isGranted($0) }
+            if missing.isEmpty {
+                let names = kinds.map(\.title).joined(separator: " and ")
+                print("\(target.displayName): \(names) already granted.")
+                return 0
+            }
         }
 
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
 
-        let controller = PermissionFloaterController(kinds: kinds, target: target)
+        let controller = PermissionFloaterController(kinds: kinds, target: target, externalTarget: externalTarget)
         let allGranted = controller.run()
         if allGranted {
             let names = kinds.map(\.title).joined(separator: " and ")
             print("\(target.displayName): \(names) granted.")
             return 0
         }
-        return 1
+        return externalTarget ? 0 : 1
     }
 
     static func isGranted(_ kind: PermissionHelper.PermissionKind) -> Bool {
@@ -65,8 +75,8 @@ enum PermissionGrantCLI {
             displayName: "local-studio-computer",
             isAppBundle: false
         )
-        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility) {}
-        panel.configure(kind: .accessibility, step: 1, total: 2, done: false, nextKind: .screenRecording)
+        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility, onClose: {}, onNext: {})
+        panel.configure(kind: .accessibility, step: 1, total: 2, done: false, nextKind: .screenRecording, manualAdvance: false)
         guard let view = panel.contentView else { return 1 }
         view.layoutSubtreeIfNeeded()
         let bounds = view.bounds
@@ -82,14 +92,14 @@ enum PermissionGrantCLI {
         }
     }
 
-    private static func printStatus(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget) -> Int32 {
+    private static func printStatus(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget, externalTarget: Bool) -> Int32 {
         var allOK = true
         for kind in kinds {
-            if isGranted(kind) {
+            if !externalTarget && isGranted(kind) {
                 print("\(kind.title): granted (\(target.displayName))")
             } else {
                 allOK = false
-                print("\(kind.title): missing")
+                print("\(kind.title): \(externalTarget ? "check in System Settings" : "missing")")
                 print("  Open \(kind.settingsPath)")
                 print("  Add and enable \(target.displayName) (\(target.url.path))")
             }
@@ -366,6 +376,10 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
         tracking = area
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        frame.contains(point) ? self : nil
+    }
+
     override func resetCursorRects() {
         addCursorRect(bounds, cursor: dragging ? .closedHand : .openHand)
     }
@@ -464,6 +478,7 @@ private final class PermissionFloaterPanel: NSPanel {
     private let instructionLabel = NSTextField(wrappingLabelWithString: "")
     private let revealButton = GhostButton()
     private let copyButton = GhostButton()
+    private let nextButton = GhostButton()
     private let statusDot = NSView()
     private let statusLabel = NSTextField(labelWithString: "Waiting")
 
@@ -473,14 +488,23 @@ private final class PermissionFloaterPanel: NSPanel {
 
     private let target: PermissionHelper.DragTarget
     private let onClose: () -> Void
+    private let onNext: () -> Void
     private var copyResetTimer: Timer?
+    private var manualAdvance = false
+    private var hasNextStep = false
 
-    init(target: PermissionHelper.DragTarget, initialKind: PermissionHelper.PermissionKind, onClose: @escaping () -> Void) {
+    init(
+        target: PermissionHelper.DragTarget,
+        initialKind: PermissionHelper.PermissionKind,
+        onClose: @escaping () -> Void,
+        onNext: @escaping () -> Void
+    ) {
         self.target = target
         self.onClose = onClose
+        self.onNext = onNext
         self.tileView = DraggableTargetTileView(target: target, kind: initialKind)
 
-        let rect = NSRect(origin: .zero, size: PermissionHelper.size)
+        let rect = NSRect(origin: .zero, size: PermissionHelper.floaterSize)
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
 
         isOpaque = false
@@ -494,7 +518,7 @@ private final class PermissionFloaterPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         buildUI()
-        configure(kind: initialKind, step: 1, total: 1, done: false, nextKind: nil)
+        configure(kind: initialKind, step: 1, total: 1, done: false, nextKind: nil, manualAdvance: false)
     }
 
     override var canBecomeKey: Bool { false }
@@ -532,6 +556,8 @@ private final class PermissionFloaterPanel: NSPanel {
         panePill.wantsLayer = true
         panePill.layer?.cornerRadius = 5
         panePill.alignment = .center
+        panePill.lineBreakMode = .byTruncatingTail
+        panePill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         panePill.translatesAutoresizingMaskIntoConstraints = false
 
         closeButton.target = self
@@ -555,6 +581,12 @@ private final class PermissionFloaterPanel: NSPanel {
         copyButton.action = #selector(copyPathPressed)
         copyButton.translatesAutoresizingMaskIntoConstraints = false
 
+        nextButton.title = "Next"
+        nextButton.target = self
+        nextButton.action = #selector(nextPressed)
+        nextButton.isHidden = true
+        nextButton.translatesAutoresizingMaskIntoConstraints = false
+
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 3
         statusDot.layer?.backgroundColor = FloaterPalette.cobalt.cgColor
@@ -564,7 +596,7 @@ private final class PermissionFloaterPanel: NSPanel {
         statusLabel.textColor = FloaterPalette.muted
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, revealButton, copyButton, statusDot, statusLabel] {
+        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, revealButton, copyButton, nextButton, statusDot, statusLabel] {
             activeContainer.addSubview(sub)
         }
 
@@ -608,6 +640,7 @@ private final class PermissionFloaterPanel: NSPanel {
             brandLabel.centerYAnchor.constraint(equalTo: markView.centerYAnchor),
 
             panePill.leadingAnchor.constraint(equalTo: brandLabel.trailingAnchor, constant: 6),
+            panePill.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -6),
             panePill.centerYAnchor.constraint(equalTo: markView.centerYAnchor),
             panePill.heightAnchor.constraint(equalToConstant: 18),
 
@@ -634,6 +667,11 @@ private final class PermissionFloaterPanel: NSPanel {
             copyButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
             copyButton.widthAnchor.constraint(equalToConstant: 72),
             copyButton.heightAnchor.constraint(equalToConstant: 22),
+
+            nextButton.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
+            nextButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
+            nextButton.widthAnchor.constraint(equalToConstant: 56),
+            nextButton.heightAnchor.constraint(equalToConstant: 22),
 
             statusLabel.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
             statusLabel.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
@@ -669,7 +707,16 @@ private final class PermissionFloaterPanel: NSPanel {
         }
     }
 
-    func configure(kind: PermissionHelper.PermissionKind, step: Int, total: Int, done: Bool, nextKind: PermissionHelper.PermissionKind?) {
+    func configure(
+        kind: PermissionHelper.PermissionKind,
+        step: Int,
+        total: Int,
+        done: Bool,
+        nextKind: PermissionHelper.PermissionKind?,
+        manualAdvance: Bool
+    ) {
+        self.manualAdvance = manualAdvance
+        self.hasNextStep = nextKind != nil
         refreshColors()
         let badge = total > 1 ? "  \(kind.title) \(step)/\(total)  " : "  \(kind.title)  "
         panePill.stringValue = badge
@@ -677,6 +724,7 @@ private final class PermissionFloaterPanel: NSPanel {
         instructionLabel.stringValue = kind.instruction(for: target.displayName)
         doneTitleLabel.stringValue = kind.doneLine(for: target.displayName)
         doneSubLabel.stringValue = nextKind.map { "Opening \($0.title) next..." } ?? "Ready for Local Studio"
+        updateFooterVisibility(width: frame.width)
 
         if done && doneContainer.isHidden {
             doneContainer.alphaValue = 0
@@ -701,6 +749,20 @@ private final class PermissionFloaterPanel: NSPanel {
         }
     }
 
+    func updateFooterVisibility(width: CGFloat) {
+        let compact = width < 240
+        if manualAdvance {
+            statusDot.isHidden = true
+            statusLabel.isHidden = true
+            nextButton.title = hasNextStep ? "Next" : "Done"
+            nextButton.isHidden = compact
+        } else {
+            nextButton.isHidden = true
+            statusDot.isHidden = compact
+            statusLabel.isHidden = compact
+        }
+    }
+
     @objc private func revealPressed() {
         NSWorkspace.shared.activateFileViewerSelecting([target.url])
     }
@@ -715,6 +777,10 @@ private final class PermissionFloaterPanel: NSPanel {
         }
     }
 
+    @objc private func nextPressed() {
+        onNext()
+    }
+
     @objc private func closePressed() {
         onClose()
     }
@@ -724,22 +790,95 @@ private final class PermissionFloaterPanel: NSPanel {
 
 private final class PermissionFloaterController {
     private let target: PermissionHelper.DragTarget
+    private let externalTarget: Bool
     private var flow: PermissionHelper.Flow
     private var panel: PermissionFloaterPanel?
     private var timer: Timer?
     private var lastFrame: CGRect?
     private var allGranted = false
+    private var dismissed = false
+    private var screenRecordingLiveGranted = false
+    private var lastScreenProbeTime: TimeInterval = 0
+    private var screenProbeInFlight = false
+    private let probeQueue = DispatchQueue(label: "local-studio-computer.grant-probe")
 
-    init(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget) {
+    init(kinds: [PermissionHelper.PermissionKind], target: PermissionHelper.DragTarget, externalTarget: Bool = false) {
         self.target = target
-        self.flow = PermissionHelper.Flow(kinds: kinds, isGranted: PermissionGrantCLI.isGranted, now: ProcessInfo.processInfo.systemUptime)
+        self.externalTarget = externalTarget
+        self.screenRecordingLiveGranted = !externalTarget && PermissionGrantCLI.isGranted(.screenRecording)
+        let initialCheck: (PermissionHelper.PermissionKind) -> Bool = { kind in
+            externalTarget ? false : PermissionGrantCLI.isGranted(kind)
+        }
+        self.flow = PermissionHelper.Flow(kinds: kinds, isGranted: initialCheck, now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func liveIsGranted(_ kind: PermissionHelper.PermissionKind) -> Bool {
+        if externalTarget { return false }
+        switch kind {
+        case .accessibility:
+            return AXIsProcessTrusted()
+        case .screenRecording:
+            if screenRecordingLiveGranted { return true }
+            if CGPreflightScreenCaptureAccess() {
+                screenRecordingLiveGranted = true
+                return true
+            }
+            return false
+        }
+    }
+
+    private func maybeProbeScreenRecording(now: TimeInterval) {
+        guard !externalTarget, !screenRecordingLiveGranted, !screenProbeInFlight else { return }
+        guard flow.current == .screenRecording else { return }
+        guard now - lastScreenProbeTime >= 0.75 else { return }
+        lastScreenProbeTime = now
+        screenProbeInFlight = true
+        // Spawn a fresh child probe using our verified absolute executable path so macOS SkyLight does not serve a
+        // stale per-process negative cache and `$PATH` invocations never resolve relative to the working directory.
+        let ownPath = AccessibilityGrant.ownPath
+        guard ownPath.hasPrefix("/") else {
+            screenProbeInFlight = false
+            return
+        }
+        let exe = URL(fileURLWithPath: ownPath).resolvingSymlinksInPath()
+        guard exe.isFileURL, exe.path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: exe.path) else {
+            screenProbeInFlight = false
+            return
+        }
+        probeQueue.async { [weak self] in
+            let proc = Process()
+            proc.executableURL = exe
+            proc.arguments = ["grant", "screen-recording", "--no-ui"]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            let ok: Bool
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                ok = proc.terminationStatus == 0
+            } catch {
+                ok = false
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.screenProbeInFlight = false
+                if ok { self.screenRecordingLiveGranted = true }
+            }
+        }
     }
 
     func run() -> Bool {
         guard let first = flow.current else { return true }
-        let floater = PermissionFloaterPanel(target: target, initialKind: first) { [weak self] in
-            self?.dismiss(allGranted: false)
-        }
+        let floater = PermissionFloaterPanel(
+            target: target,
+            initialKind: first,
+            onClose: { [weak self] in
+                self?.dismiss(allGranted: false)
+            },
+            onNext: { [weak self] in
+                self?.advanceManual()
+            }
+        )
         self.panel = floater
         openPane(first)
 
@@ -750,8 +889,23 @@ private final class PermissionFloaterController {
             RunLoop.main.add(timer, forMode: .common)
         }
         tick()
-        NSApp.run()
+        if !dismissed {
+            NSApp.run()
+        }
         return allGranted
+    }
+
+    private func advanceManual() {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch flow.advance(now: now) {
+        case .openPane(let next):
+            openPane(next)
+            updatePanel(settingsRect: currentSettingsRect())
+        case .finished(let ok):
+            dismiss(allGranted: ok)
+        case .none:
+            break
+        }
     }
 
     private func openPane(_ kind: PermissionHelper.PermissionKind) {
@@ -760,8 +914,9 @@ private final class PermissionFloaterController {
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
+        maybeProbeScreenRecording(now: now)
         let settingsRect = currentSettingsRect()
-        let transition = flow.step(now: now, settings: settingsRect, isGranted: PermissionGrantCLI.isGranted)
+        let transition = flow.step(now: now, settings: settingsRect, isGranted: liveIsGranted)
 
         switch transition {
         case .openPane(let next):
@@ -785,17 +940,25 @@ private final class PermissionFloaterController {
             if case .done = flow.phase { return true }
             return false
         }()
-        panel.configure(kind: kind, step: flow.stepNumber, total: flow.totalSteps, done: isDone, nextKind: flow.nextPending)
+        panel.configure(
+            kind: kind,
+            step: flow.stepNumber,
+            total: flow.totalSteps,
+            done: isDone,
+            nextKind: flow.nextPending,
+            manualAdvance: externalTarget
+        )
 
         if let settingsRect {
             let screens = NSScreen.screens.map(\.visibleFrame)
-            let desired = PermissionHelper.frame(beside: settingsRect, screens: screens)
+            let desired = PermissionHelper.frame(beside: settingsRect, screens: screens, size: PermissionHelper.floaterSize)
             let moved = lastFrame.map {
                 abs($0.origin.x - desired.origin.x) > 1 || abs($0.origin.y - desired.origin.y) > 1
                     || abs($0.width - desired.width) > 1 || abs($0.height - desired.height) > 1
             } ?? true
             if moved {
                 panel.setFrame(desired, display: true, animate: lastFrame != nil)
+                panel.updateFooterVisibility(width: desired.width)
                 lastFrame = desired
             }
         }
@@ -824,6 +987,8 @@ private final class PermissionFloaterController {
     }
 
     private func dismiss(allGranted: Bool) {
+        guard !dismissed else { return }
+        dismissed = true
         self.allGranted = allGranted
         flow.dismiss()
         timer?.invalidate()
