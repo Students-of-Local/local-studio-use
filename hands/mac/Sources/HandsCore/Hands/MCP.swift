@@ -35,9 +35,11 @@ public struct HandsMCP {
     /// `hands/grants`: the OS grants the helper has and lacks, read live (`{"missing": [...], "grants": [...]}`, docs/hands-protocol.md). Nil
     /// answers the method as unknown, as a helper without it does.
     public var grants: (() -> JSONValue)?
+    /// Cancellation gate used for `notifications/cancelled` and `hands/stop` (defaults to `.shared`).
+    public var cancelGate: CancelGate
 
-    public init(version: String, session: String, perform: @escaping (HandsRequest) -> HandsEnvelope, readImage: @escaping (String) -> Data? = { _ in nil }) {
-        self.version = version; self.session = session; self.perform = perform; self.readImage = readImage
+    public init(version: String, session: String, perform: @escaping (HandsRequest) -> HandsEnvelope, readImage: @escaping (String) -> Data? = { _ in nil }, cancelGate: CancelGate = .shared) {
+        self.version = version; self.session = session; self.perform = perform; self.readImage = readImage; self.cancelGate = cancelGate
     }
 
     /// The tools, as `tools/list` returns them.
@@ -77,7 +79,7 @@ public struct HandsMCP {
         }
         if method == "notifications/cancelled" {
             if let key = CancelGate.idKey(msg["params"]?["requestId"]) {
-                CancelGate.shared.cancel(requestId: key)
+                cancelGate.cancel(requestId: key)
             }
             return nil
         }
@@ -94,7 +96,7 @@ public struct HandsMCP {
         case "ping":
             return reply(id: id, result: .object([:]))
         case "hands/stop":
-            let epoch = CancelGate.shared.stopAll()
+            let epoch = cancelGate.stopAll()
             return reply(id: id, result: .object(["stopped": .bool(true), "epoch": .int(Int(epoch))]))
         case "hands/grants" where grants != nil:
             return reply(id: id, result: grants?() ?? .object(["missing": .array([])]))
@@ -103,10 +105,13 @@ public struct HandsMCP {
         case "tools/call":
             guard let name = msg["params"]?["name"]?.string else { return reply(id: id, error: (-32602, "tools/call needs a name")) }
             let args = msg["params"]?["arguments"] ?? .object([:])
-            let token = CancelGate.shared.begin(requestId: CancelGate.idKey(id))
-            defer { CancelGate.shared.end(token) }
+            let token = cancelGate.begin(requestId: CancelGate.idKey(id))
+            defer { cancelGate.end(token) }
             let envelope: HandsEnvelope
-            if let e = refuse(name) {
+            if cancelGate.isCancelled(token) {
+                envelope = .failure(HandsError(.timeout, "request cancelled",
+                                               suggestion: "The request was cancelled before execution.", retry: .safe, nextCall: .null))
+            } else if let e = refuse(name) {
                 envelope = HandsNextCall.fill(.failure(e), window: args["window"]?.int)
             } else if args.object == nil && !HandsTools.userOnly.contains(name) {
                 envelope = .failure(HandsError(.badArguments, "arguments must be an object",
@@ -126,9 +131,12 @@ public struct HandsMCP {
             let (lines, read) = rows == nil ? Self.splitRead(envelope) : (envelope, nil)
             var content: [JSONValue] = [.object(["type": "text", "text": .string(rows ?? lines.line)])]
             if let read { content.append(.object(["type": "text", "text": .string(read)])) }
-            // Rows carry no other field, so a failed capture is said in its own part.
+            // Rows carry no other field, so a failed capture or Set-of-Marks legend goes out in its own part.
             if rows != nil, let failed = envelope.data?["screenshot_error"]?.string {
                 content.append(.object(["type": "text", "text": .string("screenshot failed: \(failed)")]))
+            }
+            if rows != nil, let marks = envelope.data?["marks"]?.array, !marks.isEmpty {
+                content.append(.object(["type": "text", "text": .string(JSONValue.object(["marks": .array(marks)]).text)]))
             }
             if envelope.ok, let image = imageParts(verb: HandsTools.tool(verb: name)?.verb, arguments: args.object ?? [:], data: envelope.data) {
                 content += image

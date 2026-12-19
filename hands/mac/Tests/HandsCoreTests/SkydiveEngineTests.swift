@@ -30,13 +30,37 @@ final class SkydiveEngineTests: XCTestCase {
     }
 
     func testMCPHandlesHandsStopAndCancellationNotification() {
-        let server = HandsMCP(version: "0.1.0", session: "test", perform: { _ in .success(.object([:])) })
+        var performed = false
+        let gate = CancelGate()
+        let server = HandsMCP(version: "0.1.0", session: "test", perform: { _ in
+            performed = true
+            return .success(.object([:]))
+        }, cancelGate: gate)
         XCTAssertNil(server.handle(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#))
+        // A queued call for requestId 7 must not execute perform().
+        let cancelledReply = server.handle(#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"windows","arguments":{}}}"#)
+        XCTAssertFalse(performed)
+        let parsedCancel = JSONValue.parse(cancelledReply ?? "")
+        XCTAssertEqual(parsedCancel?["result"]?["isError"]?.bool, true)
+
         let replyText = server.handle(#"{"jsonrpc":"2.0","id":8,"method":"hands/stop","params":{}}"#)
         XCTAssertNotNil(replyText)
         let parsed = JSONValue.parse(replyText ?? "")
         XCTAssertEqual(parsed?["result"]?["stopped"]?.bool, true)
         XCTAssertNotNil(parsed?["result"]?["epoch"]?.int)
+
+        // format:"rows" snapshot with marks emits the marks legend in its own text part.
+        let marksServer = HandsMCP(version: "0.1.0", session: "test", perform: { _ in
+            .success(.object([
+                "format": "rows",
+                "text": "[1] button \"Export\"",
+                "marks": .array([ShotImage.MarkBox(id: 1, ref: "@s1:e1", role: "button", label: "Export", x: 10, y: 20, width: 80, height: 28).json]),
+            ]))
+        }, cancelGate: CancelGate())
+        let rowsReply = marksServer.handle(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"snapshot","arguments":{"window":7}}}"#)
+        let parsedRows = JSONValue.parse(rowsReply ?? "")
+        let parts = parsedRows?["result"]?["content"]?.array ?? []
+        XCTAssertTrue(parts.contains { ($0["text"]?.string ?? "").contains("\"marks\"") })
     }
 
     func testSetOfMarksExtractsInteractiveBoundsAndAnnotatesPNG() throws {
@@ -59,6 +83,23 @@ final class SkydiveEngineTests: XCTestCase {
         XCTAssertEqual(marks[0].y, 40)
         XCTAssertEqual(marks[1].id, 2)
         XCTAssertEqual(marks[1].label, "Filename")
+
+        // Clipped partially offscreen bounds and huge/non-finite bounds are handled safely.
+        let edgeTree: JSONValue = .object([
+            "role": "window",
+            "children": .array([
+                .object(["ref_id": "@s1:e10", "role": "button", "name": "Clipped",
+                         "bounds": .object(["x": .double(80), "y": .double(90), "width": .double(60), "height": .double(30)])]),
+                .object(["ref_id": "@s1:e11", "role": "button", "name": "Huge",
+                         "bounds": .object(["x": .double(100), "y": .double(100), "width": .double(1e20), "height": .double(28)])]),
+            ]),
+        ])
+        let edgeMarks = ShotImage.extractMarks(from: edgeTree, windowOrigin: CGPoint(x: 100, y: 100), windowSize: CGSize(width: 400, height: 300))
+        XCTAssertEqual(edgeMarks.count, 1)
+        XCTAssertEqual(edgeMarks[0].x, 0)
+        XCTAssertEqual(edgeMarks[0].y, 0)
+        XCTAssertEqual(edgeMarks[0].width, 40)
+        XCTAssertEqual(edgeMarks[0].height, 20)
 
         // Create a 400x300 blank white PNG and verify annotation draws cobalt pixels
         guard let ctx = CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
