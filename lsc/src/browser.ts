@@ -573,9 +573,12 @@ export class ZeroExtBrowser {
 	private async launch(): Promise<CdpConnection> {
 		const bin = findChromiumBinaries()[0];
 		if (!bin) throw new Error("No Chromium browser found. Set LSC_BROWSER_BIN or use the native helper.");
-		const resolved = realpathSync(bin.path);
-		const macArdia = resolved.endsWith(MAC_ARDIA);
-		const executable = macArdia || resolved === LINUX_ARDIA ? resolved : bin.path;
+		// An executable alias can point into Ardia.app, or Ardia.app can itself
+		// point to a versioned bundle. Keep the recognized path on the child.
+		const executable = [realpathSync(bin.path), bin.path].find(path =>
+			path.endsWith(MAC_ARDIA) || path === LINUX_ARDIA
+		) ?? bin.path;
+		const macArdia = executable.endsWith(MAC_ARDIA);
 		const port = macArdia ? await loopbackPort() : 0;
 		if (this.closed) throw new Error("Browser session closed");
 		const profile = mkdtempSync(join(tmpdir(), "lsc-browser-"));
