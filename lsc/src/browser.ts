@@ -1,7 +1,7 @@
 // Each session owns one headless Chromium process and a fresh temporary profile.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -573,7 +573,9 @@ export class ZeroExtBrowser {
 	private async launch(): Promise<CdpConnection> {
 		const bin = findChromiumBinaries()[0];
 		if (!bin) throw new Error("No Chromium browser found. Set LSC_BROWSER_BIN or use the native helper.");
-		const macArdia = bin.path.endsWith(MAC_ARDIA);
+		const resolved = realpathSync(bin.path);
+		const macArdia = resolved.endsWith(MAC_ARDIA);
+		const executable = macArdia || resolved === LINUX_ARDIA ? resolved : bin.path;
 		const port = macArdia ? await loopbackPort() : 0;
 		if (this.closed) throw new Error("Browser session closed");
 		const profile = mkdtempSync(join(tmpdir(), "lsc-browser-"));
@@ -586,7 +588,7 @@ export class ZeroExtBrowser {
 			"--disable-backgrounding-occluded-windows", "--run-all-compositor-stages-before-draw",
 			"--disable-features=CalculateNativeWinOcclusion,MacWebContentsOcclusion",
 		] : ["--remote-debugging-port=0", "--user-data-dir=" + profile];
-		const child = spawn(bin.path, [
+		const child = spawn(executable, [
 			...sessionArgs, "--headless=new",
 			"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
 			"--disable-background-networking", "about:blank",
@@ -602,7 +604,7 @@ export class ZeroExtBrowser {
 				clearTimeout(timer);
 				child.stderr.off("data", onChunk);
 				child.stderr.resume();
-				if (port && new URL(m[1]).port !== String(port)) reject(new Error("Unexpected browser endpoint"));
+				if (port && !m[1].startsWith(`ws://127.0.0.1:${port}/`)) reject(new Error("Unexpected browser endpoint"));
 				else resolve(m[1]);
 			};
 			child.stderr.on("data", onChunk);
@@ -656,8 +658,15 @@ export class ZeroExtBrowser {
 		try {
 			signal?.throwIfAborted();
 			const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-			const page = new ZeroExtPage(targetId, cdp.session(sessionId), close);
+			const session = cdp.session(sessionId);
+			const page = new ZeroExtPage(targetId, session, close);
 			await page.init();
+			if (this.spawned?.spawnfile.endsWith(MAC_ARDIA)) {
+				// Give the hidden view a stable surface before navigation. No window activation.
+				await session.send("Emulation.setDeviceMetricsOverride", {
+					width: 1024, height: 768, deviceScaleFactor: 1, mobile: false,
+				});
+			}
 			if (targetUrl !== "about:blank") await page.goto(targetUrl);
 			if (this.closed) throw new Error("Browser session closed");
 			signal?.throwIfAborted();
@@ -756,10 +765,14 @@ export class ZeroExtBrowser {
 				const force = setTimeout(() => child.kill("SIGKILL"), 2000);
 				// Ardia can acknowledge Browser.close but keep its app process alive.
 				const ardia = child.spawnfile.endsWith(MAC_ARDIA) || child.spawnfile === LINUX_ARDIA;
-				const stop = ardia && this.connected ? setTimeout(() => child.kill("SIGTERM"), 120) : undefined;
+				let stop: ReturnType<typeof setTimeout> | undefined;
 				child.once("exit", () => { clearTimeout(stop); clearTimeout(force); resolve(); });
 				if (this.connected) {
-					void this.connected.send("Browser.close", {}, 1000).catch(() => {
+					void this.connected.send("Browser.close", {}, 1000).then(() => {
+						if (ardia && child.exitCode === null && child.signalCode === null) {
+							stop = setTimeout(() => child.kill("SIGTERM"), 120);
+						}
+					}).catch(() => {
 						if (child.exitCode === null && child.signalCode === null) child.kill();
 					});
 				} else child.kill();
