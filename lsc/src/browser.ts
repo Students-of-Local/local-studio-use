@@ -2,6 +2,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
@@ -11,15 +12,23 @@ export interface BrowserCandidate {
 	path: string;
 }
 
-export function findChromiumBinaries(): BrowserCandidate[] {
-	const envBin = process.env.LSC_BROWSER_BIN;
+const MAC_ARDIA = "/Ardia.app/Contents/MacOS/Ardia";
+const LINUX_ARDIA = "/usr/lib/ardia/ardia";
+
+export function findChromiumBinaries(
+	platform = process.platform,
+	available = existsSync,
+	envBin = process.env.LSC_BROWSER_BIN,
+): BrowserCandidate[] {
 	const found: BrowserCandidate[] = [];
-	if (envBin && existsSync(envBin)) found.push({ name: "LSC_BROWSER_BIN", path: envBin });
+	if (envBin && available(envBin)) found.push({ name: "LSC_BROWSER_BIN", path: envBin });
 
 	const home = homedir();
 	const candidates: BrowserCandidate[] =
-		process.platform === "darwin"
+		platform === "darwin"
 			? [
+					{ name: "Ardia", path: "/Applications" + MAC_ARDIA },
+					{ name: "Ardia (User)", path: join(home, "Applications", MAC_ARDIA) },
 					{ name: "Chrome", path: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
 					{ name: "Chromium", path: "/Applications/Chromium.app/Contents/MacOS/Chromium" },
 					{ name: "Helium", path: "/Applications/Helium.app/Contents/MacOS/Helium" },
@@ -27,7 +36,7 @@ export function findChromiumBinaries(): BrowserCandidate[] {
 					{ name: "Edge", path: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
 					{ name: "Chrome (User)", path: join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome") },
 				]
-			: process.platform === "win32"
+			: platform === "win32"
 				? [
 						{ name: "Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
 						{ name: "Chrome (x86)", path: "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe" },
@@ -35,6 +44,8 @@ export function findChromiumBinaries(): BrowserCandidate[] {
 						{ name: "Brave", path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
 					]
 				: [
+						// Use the engine directly. The ardia command may be a client for live tabs.
+						{ name: "Ardia", path: LINUX_ARDIA },
 						// Prefer the native package over a Chromium Snap launcher that may
 						// remap the session's temporary directory or require a login session.
 						{ name: "Chrome", path: "/usr/bin/google-chrome" },
@@ -48,9 +59,25 @@ export function findChromiumBinaries(): BrowserCandidate[] {
 					];
 
 	for (const c of candidates) {
-		if (existsSync(c.path) && !found.some((x) => x.path === c.path)) found.push(c);
+		if (available(c.path) && !found.some((x) => x.path === c.path)) found.push(c);
 	}
 	return found;
+}
+
+// Mac Ardia requires a nonzero port. Only connect if the child announces this port itself.
+function loopbackPort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const listener = createServer();
+		listener.once("error", reject);
+		listener.listen(0, "127.0.0.1", () => {
+			const address = listener.address();
+			listener.close(error => {
+				if (error) reject(error);
+				else if (address && typeof address !== "string") resolve(address.port);
+				else reject(new Error("Could not allocate a loopback port"));
+			});
+		});
+	});
 }
 
 export function wrapUntrusted(text: string, tag = "page-data"): string {
@@ -546,10 +573,21 @@ export class ZeroExtBrowser {
 	private async launch(): Promise<CdpConnection> {
 		const bin = findChromiumBinaries()[0];
 		if (!bin) throw new Error("No Chromium browser found. Set LSC_BROWSER_BIN or use the native helper.");
+		const macArdia = bin.path.endsWith(MAC_ARDIA);
+		const port = macArdia ? await loopbackPort() : 0;
+		if (this.closed) throw new Error("Browser session closed");
 		const profile = mkdtempSync(join(tmpdir(), "lsc-browser-"));
 		this.profileDir = profile;
+		const sessionArgs = macArdia ? [
+			"--background", "--safe-mode", "--no-ipc", "--no-onboarding", "--data-dir", profile,
+			"--remote-debugging-port", String(port),
+			// Hidden tabs still need compositor frames for Page.captureScreenshot.
+			"--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+			"--disable-backgrounding-occluded-windows", "--run-all-compositor-stages-before-draw",
+			"--disable-features=CalculateNativeWinOcclusion,MacWebContentsOcclusion",
+		] : ["--remote-debugging-port=0", "--user-data-dir=" + profile];
 		const child = spawn(bin.path, [
-			"--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + profile,
+			...sessionArgs, "--headless=new",
 			"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
 			"--disable-background-networking", "about:blank",
 		], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
@@ -564,7 +602,8 @@ export class ZeroExtBrowser {
 				clearTimeout(timer);
 				child.stderr.off("data", onChunk);
 				child.stderr.resume();
-				resolve(m[1]);
+				if (port && new URL(m[1]).port !== String(port)) reject(new Error("Unexpected browser endpoint"));
+				else resolve(m[1]);
 			};
 			child.stderr.on("data", onChunk);
 			child.once("error", err => {clearTimeout(timer); reject(err);});
@@ -715,7 +754,10 @@ export class ZeroExtBrowser {
 			await new Promise<void>(resolve => {
 				// Let Chromium flush the profile and stop its writers before removing it.
 				const force = setTimeout(() => child.kill("SIGKILL"), 2000);
-				child.once("exit", () => { clearTimeout(force); resolve(); });
+				// Ardia can acknowledge Browser.close but keep its app process alive.
+				const ardia = child.spawnfile.endsWith(MAC_ARDIA) || child.spawnfile === LINUX_ARDIA;
+				const stop = ardia && this.connected ? setTimeout(() => child.kill("SIGTERM"), 120) : undefined;
+				child.once("exit", () => { clearTimeout(stop); clearTimeout(force); resolve(); });
 				if (this.connected) {
 					void this.connected.send("Browser.close", {}, 1000).catch(() => {
 						if (child.exitCode === null && child.signalCode === null) child.kill();
