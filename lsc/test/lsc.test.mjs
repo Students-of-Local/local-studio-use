@@ -1,7 +1,8 @@
 import { buildSync } from "esbuild";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, symlinkSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
@@ -135,6 +136,76 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 		child.stdin.end();
 		child.kill();
 	}
+});
+
+async function browserModule(t) {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-discovery-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "browser.cjs");
+	buildSync({entryPoints: [join(here, "../src/browser.ts")], platform: "node", bundle: true, outfile: file});
+	return (await import(pathToFileURL(file).href)).default;
+}
+
+test("Ardia discovery prefers the app or native engine and preserves explicit choices", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	for (const [platform, ardia, fallback] of [
+		["darwin", "/Applications/Ardia.app/Contents/MacOS/Ardia", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+		["linux", "/usr/lib/ardia/ardia", "/usr/bin/chromium"],
+	]) {
+		const installed = new Set([ardia, fallback, "/usr/bin/ardia"]);
+		const paths = override => findChromiumBinaries(platform, path => installed.has(path), override).map(b => b.path);
+		assert.deepEqual(paths(""), [ardia, fallback]);
+		assert.deepEqual(paths(fallback), [fallback, ardia]);
+		installed.delete(ardia);
+		assert.deepEqual(paths(""), [fallback]);
+	}
+});
+
+test("a private Ardia process that lingers after Browser.close gets a graceful stop before force", async t => {
+	const { ZeroExtBrowser } = await browserModule(t);
+	const browser = new ZeroExtBrowser();
+	const calls = [];
+	const child = Object.assign(new EventEmitter(), {
+		pid: 42, exitCode: null, signalCode: null, spawnfile: "/usr/lib/ardia/ardia",
+		kill(signal) { calls.push(signal); this.emit("exit"); },
+	});
+	browser.spawned = child;
+	browser.connected = { async send(method) {
+		calls.push(method);
+		await new Promise(resolve => setTimeout(resolve, 200));
+		calls.push("acknowledged");
+	}, close() {} };
+	await browser.shutdown();
+	assert.deepEqual(calls, ["Browser.close", "acknowledged", "SIGTERM"]);
+});
+
+for (const versioned of [false, true]) test(`Mac Ardia ${versioned ? "bundle" : "executable"} alias starts privately and rejects a different debugging port`, {skip: process.platform === "win32"}, async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-ardia-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const bundle = versioned ? "Ardia 1.app" : "Ardia.app";
+	const bin = join(dir, bundle, "Contents/MacOS/Ardia");
+	mkdirSync(dirname(bin), { recursive: true });
+	const log = join(dir, "arguments");
+	const alias = join(dir, versioned ? "Ardia.app" : "browser");
+	symlinkSync(versioned ? join(dir, bundle) : bin, alias);
+	const override = versioned ? join(alias, "Contents/MacOS/Ardia") : alias;
+	writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$@" >> "$ARGS_LOG"
+echo 'DevTools listening on ws://127.0.0.1:1/devtools/browser/abcd' >&2
+exec sleep 10
+`, { mode: 0o700 });
+	await assert.rejects(runCli(["repl", "--json", "-e", "await openTab()"], {
+		LSC_BROWSER_BIN: override, TMPDIR: dir, ARGS_LOG: log,
+	}), error => /Unexpected browser endpoint/.test(error.stdout));
+	const args = readFileSync(log, "utf8").trim().split("\n");
+	for (const flag of ["--background", "--safe-mode", "--no-ipc", "--no-onboarding", "--disable-extensions", "--headless=new"]) {
+		assert.equal(args.filter(a => a === flag).length, 1);
+	}
+	assert.ok(Number(args[args.indexOf("--remote-debugging-port") + 1]) > 1);
+	const profile = args[args.indexOf("--data-dir") + 1];
+	assert.ok(profile.startsWith(join(dir, "lsc-browser-")));
+	assert.equal(args.some(a => a.startsWith("--user-data-dir")), false);
+	assert.deepEqual(readdirSync(dir).sort(), [bundle, "arguments", versioned ? "Ardia.app" : "browser"].sort());
 });
 
 test("lsc repl drives zero-extension background browser against local HTTP fixture", async (t) => {
@@ -304,11 +375,7 @@ test("type --clear replaces instead of appending", async t => {
 });
 
 test("tab order, cancellation and failed closes preserve ownership", async t => {
-	const dir=mkdtempSync(join(tmpdir(),"lsc-cdp-"));
-	t.after(()=>rmSync(dir,{recursive:true,force:true}));
-	const file=join(dir,"browser.cjs");
-	buildSync({entryPoints:[join(here,"../src/browser.ts")],platform:"node",bundle:true,outfile:file});
-	const {ZeroExtBrowser} = (await import(pathToFileURL(file).href)).default;
+	const { ZeroExtBrowser } = await browserModule(t);
 	const browser=new ZeroExtBrowser();
 	let id=0, close="yes", ready, resume;
 	const started=new Promise(resolve=>{ready=resolve});

@@ -13,7 +13,7 @@ npm test
 node dist/index.js doctor
 ```
 
-Use `node dist/index.js` in place of `lsc` when running from source. Set `LSC_BROWSER_BIN` to choose a Chromium executable. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LOCAL_STUDIO_COMPUTER_BIN` to select a specific build.
+Use `node dist/index.js` in place of `lsc` when running from source. On macOS and Linux, discovery prefers Ardia when its application or native engine is installed. Otherwise it uses the next Chromium browser listed by `lsc doctor`. Set `LSC_BROWSER_BIN` to choose a browser executable explicitly. Use the app binary on macOS, not the automation CLI. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LOCAL_STUDIO_COMPUTER_BIN` to select a specific build.
 
 ## Use a desktop app
 
