@@ -22,12 +22,15 @@ enum PermissionGrantCLI {
         }
 
         let responsible = AccessibilityGrant.responsibleProgram()
-        let explicitTarget = options.targetPath.map { AccessibilityGrant.program(at: $0) }
+        let resolvedTargetPath = options.targetPath.map {
+            PermissionHelper.resolveTargetPath($0, helperPath: AccessibilityGrant.ownPath)
+        }
+        let explicitTarget = resolvedTargetPath.map { AccessibilityGrant.program(at: $0) }
         let program = explicitTarget ?? responsible
         let externalTarget = explicitTarget != nil && program.path != responsible.path
         let target = PermissionHelper.dragTarget(for: URL(fileURLWithPath: program.path), displayName: program.name)
             ?? PermissionHelper.DragTarget(url: URL(fileURLWithPath: program.path), displayName: program.name, isAppBundle: !program.plain)
-        if options.targetPath != nil, !FileManager.default.fileExists(atPath: target.url.path) {
+        if resolvedTargetPath != nil, !FileManager.default.fileExists(atPath: target.url.path) {
             let text = "local-studio-computer: target not found: \(target.url.path)\n"
             FileHandle.standardError.write(Data(text.utf8))
             return 2
@@ -75,7 +78,7 @@ enum PermissionGrantCLI {
             displayName: "local-studio-computer",
             isAppBundle: false
         )
-        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility, onClose: {}, onNext: {})
+        let panel = PermissionFloaterPanel(target: target, initialKind: .accessibility, onClose: {}, onNext: {}, onOpenSettings: {})
         panel.configure(kind: .accessibility, step: 1, total: 2, done: false, nextKind: .screenRecording, manualAdvance: false)
         guard let view = panel.contentView else { return 1 }
         view.layoutSubtreeIfNeeded()
@@ -303,18 +306,18 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
     init(target: PermissionHelper.DragTarget, kind: PermissionHelper.PermissionKind) {
         self.target = target
         let icon: NSImage
-        if !target.isAppBundle && target.displayName.lowercased().contains("local-studio") {
-            icon = LocalStudioLogo.appIconImage(size: 32)
+        if !target.isAppBundle {
+            icon = LocalStudioLogo.appIconImage(size: 36)
         } else {
             icon = NSWorkspace.shared.icon(forFile: target.url.path)
-            icon.size = NSSize(width: 32, height: 32)
+            icon.size = NSSize(width: 36, height: 36)
         }
         self.targetIcon = icon
         super.init(frame: .zero)
 
         wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 1
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 1.5
 
         iconView.image = icon
         iconView.imageScaling = .scaleProportionallyUpOrDown
@@ -341,8 +344,8 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 32),
-            iconView.heightAnchor.constraint(equalToConstant: 32),
+            iconView.widthAnchor.constraint(equalToConstant: 36),
+            iconView.heightAnchor.constraint(equalToConstant: 36),
 
             gripView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             gripView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -365,7 +368,7 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { nil }
 
     func update(kind: PermissionHelper.PermissionKind) {
-        subtitleLabel.stringValue = "Drag into " + kind.title
+        subtitleLabel.stringValue = "Drag icon into " + kind.title
     }
 
     override func updateTrackingAreas() {
@@ -471,11 +474,12 @@ private final class PermissionFloaterPanel: NSPanel {
     private let doneContainer = NSView()
 
     private let markView = LocalStudioMarkView()
-    private let brandLabel = NSTextField(labelWithString: "Local Studio")
+    private let brandLabel = NSTextField(labelWithString: "Local Studio Use")
     private let panePill = NSTextField(labelWithString: "")
     private let closeButton = CloseGlyphButton()
     private let tileView: DraggableTargetTileView
     private let instructionLabel = NSTextField(wrappingLabelWithString: "")
+    private let settingsButton = GhostButton()
     private let revealButton = GhostButton()
     private let copyButton = GhostButton()
     private let nextButton = GhostButton()
@@ -489,6 +493,7 @@ private final class PermissionFloaterPanel: NSPanel {
     private let target: PermissionHelper.DragTarget
     private let onClose: () -> Void
     private let onNext: () -> Void
+    private let onOpenSettings: () -> Void
     private var copyResetTimer: Timer?
     private var manualAdvance = false
     private var hasNextStep = false
@@ -497,11 +502,13 @@ private final class PermissionFloaterPanel: NSPanel {
         target: PermissionHelper.DragTarget,
         initialKind: PermissionHelper.PermissionKind,
         onClose: @escaping () -> Void,
-        onNext: @escaping () -> Void
+        onNext: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void
     ) {
         self.target = target
         self.onClose = onClose
         self.onNext = onNext
+        self.onOpenSettings = onOpenSettings
         self.tileView = DraggableTargetTileView(target: target, kind: initialKind)
 
         let rect = NSRect(origin: .zero, size: PermissionHelper.floaterSize)
@@ -571,6 +578,11 @@ private final class PermissionFloaterPanel: NSPanel {
         instructionLabel.maximumNumberOfLines = 2
         instructionLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        settingsButton.title = "Settings"
+        settingsButton.target = self
+        settingsButton.action = #selector(openSettingsPressed)
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+
         revealButton.title = "Reveal"
         revealButton.target = self
         revealButton.action = #selector(revealPressed)
@@ -596,7 +608,7 @@ private final class PermissionFloaterPanel: NSPanel {
         statusLabel.textColor = FloaterPalette.muted
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, revealButton, copyButton, nextButton, statusDot, statusLabel] {
+        for sub in [markView, brandLabel, panePill, closeButton, tileView, instructionLabel, settingsButton, revealButton, copyButton, nextButton, statusDot, statusLabel] {
             activeContainer.addSubview(sub)
         }
 
@@ -649,32 +661,37 @@ private final class PermissionFloaterPanel: NSPanel {
             closeButton.widthAnchor.constraint(equalToConstant: 20),
             closeButton.heightAnchor.constraint(equalToConstant: 20),
 
-            tileView.topAnchor.constraint(equalTo: markView.bottomAnchor, constant: 9),
+            tileView.topAnchor.constraint(equalTo: markView.bottomAnchor, constant: 8),
             tileView.leadingAnchor.constraint(equalTo: activeContainer.leadingAnchor, constant: 12),
             tileView.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
-            tileView.heightAnchor.constraint(equalToConstant: 48),
+            tileView.heightAnchor.constraint(equalToConstant: 50),
 
             instructionLabel.topAnchor.constraint(equalTo: tileView.bottomAnchor, constant: 8),
             instructionLabel.leadingAnchor.constraint(equalTo: activeContainer.leadingAnchor, constant: 12),
             instructionLabel.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
 
-            revealButton.leadingAnchor.constraint(equalTo: activeContainer.leadingAnchor, constant: 12),
-            revealButton.bottomAnchor.constraint(equalTo: activeContainer.bottomAnchor, constant: -10),
-            revealButton.widthAnchor.constraint(equalToConstant: 56),
+            settingsButton.leadingAnchor.constraint(equalTo: activeContainer.leadingAnchor, constant: 12),
+            settingsButton.bottomAnchor.constraint(equalTo: activeContainer.bottomAnchor, constant: -10),
+            settingsButton.widthAnchor.constraint(equalToConstant: 60),
+            settingsButton.heightAnchor.constraint(equalToConstant: 22),
+
+            revealButton.leadingAnchor.constraint(equalTo: settingsButton.trailingAnchor, constant: 5),
+            revealButton.centerYAnchor.constraint(equalTo: settingsButton.centerYAnchor),
+            revealButton.widthAnchor.constraint(equalToConstant: 52),
             revealButton.heightAnchor.constraint(equalToConstant: 22),
 
-            copyButton.leadingAnchor.constraint(equalTo: revealButton.trailingAnchor, constant: 6),
-            copyButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
-            copyButton.widthAnchor.constraint(equalToConstant: 72),
+            copyButton.leadingAnchor.constraint(equalTo: revealButton.trailingAnchor, constant: 5),
+            copyButton.centerYAnchor.constraint(equalTo: settingsButton.centerYAnchor),
+            copyButton.widthAnchor.constraint(equalToConstant: 68),
             copyButton.heightAnchor.constraint(equalToConstant: 22),
 
             nextButton.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
-            nextButton.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
-            nextButton.widthAnchor.constraint(equalToConstant: 56),
+            nextButton.centerYAnchor.constraint(equalTo: settingsButton.centerYAnchor),
+            nextButton.widthAnchor.constraint(equalToConstant: 54),
             nextButton.heightAnchor.constraint(equalToConstant: 22),
 
             statusLabel.trailingAnchor.constraint(equalTo: activeContainer.trailingAnchor, constant: -12),
-            statusLabel.centerYAnchor.constraint(equalTo: revealButton.centerYAnchor),
+            statusLabel.centerYAnchor.constraint(equalTo: settingsButton.centerYAnchor),
 
             statusDot.trailingAnchor.constraint(equalTo: statusLabel.leadingAnchor, constant: -5),
             statusDot.centerYAnchor.constraint(equalTo: statusLabel.centerYAnchor),
@@ -723,7 +740,7 @@ private final class PermissionFloaterPanel: NSPanel {
         tileView.update(kind: kind)
         instructionLabel.stringValue = kind.instruction(for: target.displayName)
         doneTitleLabel.stringValue = kind.doneLine(for: target.displayName)
-        doneSubLabel.stringValue = nextKind.map { "Opening \($0.title) next..." } ?? "Ready for Local Studio"
+        doneSubLabel.stringValue = nextKind.map { "Opening \($0.title) next..." } ?? "Ready for Local Studio Use"
         updateFooterVisibility(width: frame.width)
 
         if done && doneContainer.isHidden {
@@ -761,6 +778,10 @@ private final class PermissionFloaterPanel: NSPanel {
             statusDot.isHidden = compact
             statusLabel.isHidden = compact
         }
+    }
+
+    @objc private func openSettingsPressed() {
+        onOpenSettings()
     }
 
     @objc private func revealPressed() {
@@ -877,9 +898,18 @@ private final class PermissionFloaterController {
             },
             onNext: { [weak self] in
                 self?.advanceManual()
+            },
+            onOpenSettings: { [weak self] in
+                guard let self, let current = self.flow.current else { return }
+                self.openPane(current)
             }
         )
         self.panel = floater
+        let initialScreens = NSScreen.screens.map(\.visibleFrame)
+        let startFrame = PermissionHelper.fallbackFrame(screens: initialScreens, size: PermissionHelper.floaterSize)
+        floater.setFrame(startFrame, display: true)
+        floater.orderFrontRegardless()
+        lastFrame = startFrame
         openPane(first)
 
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -933,6 +963,19 @@ private final class PermissionFloaterController {
         guard let panel, let kind = flow.current else { return }
         let visible = PermissionHelper.isVisible(flow.phase)
         if !visible {
+            // Keep the drag icon visible at fallbackFrame while System Settings is opening (.waiting).
+            if case .waiting = flow.phase {
+                panel.configure(
+                    kind: kind,
+                    step: flow.stepNumber,
+                    total: flow.totalSteps,
+                    done: false,
+                    nextKind: flow.nextPending,
+                    manualAdvance: externalTarget
+                )
+                if !panel.isVisible { panel.orderFrontRegardless() }
+                return
+            }
             if panel.isVisible { panel.orderOut(nil) }
             return
         }

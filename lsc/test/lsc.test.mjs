@@ -562,3 +562,76 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	const closedRes = await call(12, "browse_close", { tab });
 	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });
+
+test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions to the GUI console", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-grant-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "computer.cjs");
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: file });
+	const { planGrantCommand, resolveGrantTarget } = (await import(pathToFileURL(file).href)).default;
+
+	assert.equal(
+		resolveGrantTarget("ssh", "/Users/a/.local/bin/local-studio-computer", "darwin", (p) => p === "/usr/libexec/sshd-session"),
+		"/usr/libexec/sshd-session",
+	);
+	assert.equal(
+		resolveGrantTarget("helper", "/Users/a/.local/bin/local-studio-computer", "darwin", () => false),
+		"/Users/a/.local/bin/local-studio-computer",
+	);
+	assert.equal(
+		resolveGrantTarget("T3 Code", "/bin/h", "darwin", (p) => p === "/Applications/T3 Code.app", "/Users/a"),
+		"/Applications/T3 Code.app",
+	);
+
+	// SSH session on Mac with matching GUI console user bridges via launchctl asuser and picks only missing Screen Recording.
+	const sshPlan = planGrantCommand(["grant"], {
+		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		platform: "darwin",
+		env: { SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: (p) => p === "/usr/libexec/sshd-session",
+		grants: [
+			{ name: "Accessibility", ok: true, text: "ok" },
+			{ name: "Screen Recording", ok: false, text: "missing" },
+		],
+	});
+	assert.equal(sshPlan.viaConsoleSession, true);
+	assert.equal(sshPlan.command, "/bin/launchctl");
+	assert.deepEqual(sshPlan.args, [
+		"asuser",
+		"501",
+		"/Users/a/.local/bin/local-studio-computer",
+		"grant",
+		"screen-recording",
+		"--target",
+		"/usr/libexec/sshd-session",
+	]);
+
+	// SSH session without a matching local GUI console falls back cleanly to --no-ui.
+	const headlessSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
+		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		platform: "darwin",
+		env: { SSH_TTY: "/dev/ttys001" },
+		uid: 501,
+		consoleUid: null,
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(headlessSsh.viaConsoleSession, false);
+	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session", "--no-ui"]);
+
+	// Local Mac session with shorthand `lsu grant ssh`.
+	const localSsh = planGrantCommand(["grant", "ssh"], {
+		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		platform: "darwin",
+		env: {},
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(localSsh.viaConsoleSession, false);
+	assert.equal(localSsh.command, "/Users/a/.local/bin/local-studio-computer");
+	assert.deepEqual(localSsh.args, ["grant", "--target", "/usr/libexec/sshd-session"]);
+
+	// `lsu grant --help` exits 0 with examples.
+	const help = await runCli(["grant", "--help"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands });
+	assert.match(help.stdout, /lsu grant screen-recording ssh/);
+});

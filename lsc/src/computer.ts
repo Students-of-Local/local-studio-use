@@ -203,15 +203,220 @@ function toComputerTool(tool: HelperTool, readOnly: boolean): ComputerTool {
 	return { name: PREFIX + tool.name, description: tool.description ?? "", shape, inputSchema, readOnly };
 }
 
+export function resolveGrantTarget(
+	raw: string,
+	helperPath: string,
+	platform: NodeJS.Platform = process.platform,
+	available: (p: string) => boolean = existsSync,
+	home = homedir(),
+): string {
+	const trimmed = raw.trim();
+	const lower = trimmed.toLowerCase();
+	if (lower === "helper" || lower === "lsu" || lower === "local-studio-use" || lower === "local-studio-computer") {
+		return helperPath;
+	}
+	if (platform === "darwin" && (lower === "ssh" || lower === "sshd" || lower === "sshd-session")) {
+		for (const candidate of ["/usr/libexec/sshd-session", "/usr/sbin/sshd"]) {
+			if (available(candidate)) return candidate;
+		}
+		return "/usr/libexec/sshd-session";
+	}
+	if (platform === "darwin" && !trimmed.includes("/") && !trimmed.startsWith("~")) {
+		const appName = trimmed.endsWith(".app") ? trimmed : `${trimmed}.app`;
+		for (const dir of ["/Applications", join(home, "Applications"), "/System/Applications", "/System/Applications/Utilities"]) {
+			const candidate = join(dir, appName);
+			if (available(candidate)) return candidate;
+		}
+	}
+	return trimmed;
+}
+
+export interface GrantCommandPlan {
+	command: string;
+	args: string[];
+	displayTarget?: string;
+	viaConsoleSession: boolean;
+	alreadyGranted?: boolean;
+	help?: boolean;
+	error?: string;
+}
+
+const GRANT_SCOPES = new Set(["accessibility", "screen-recording", "screen_recording", "screenrecording", "all"]);
+
+export function planGrantCommand(
+	rawArgs: string[],
+	opts: {
+		helperPath: string;
+		platform?: NodeJS.Platform;
+		env?: NodeJS.ProcessEnv;
+		uid?: number;
+		consoleUid?: number | null;
+		available?: (p: string) => boolean;
+		home?: string;
+		grants?: Grant[];
+	},
+): GrantCommandPlan {
+	const platform = opts.platform ?? process.platform;
+	const env = opts.env ?? process.env;
+	const available = opts.available ?? existsSync;
+	const home = opts.home ?? homedir();
+	const args = rawArgs[0] === "grant" || rawArgs[0] === "grants" ? rawArgs.slice(1) : [...rawArgs];
+
+	if (rawArgs[0] === "grants") {
+		return { command: opts.helperPath, args: ["grants", ...args], viaConsoleSession: false };
+	}
+	if (args.includes("--help") || args.includes("-h")) {
+		return { command: opts.helperPath, args: [], viaConsoleSession: false, help: true };
+	}
+	if (platform !== "darwin") {
+		return { command: opts.helperPath, args: ["grant", ...args], viaConsoleSession: false };
+	}
+
+	let scope: string | undefined;
+	let targetRaw: string | undefined;
+	let noUI = false;
+	const passthrough: string[] = [];
+
+	for (let i = 0; i < args.length; i++) {
+		const a = args[i];
+		if (a === "--no-ui" || a === "--status") {
+			noUI = true;
+		} else if (a === "--target") {
+			const next = args[i + 1];
+			if (!next || !next.trim()) {
+				return { command: opts.helperPath, args: [], viaConsoleSession: false, error: "--target requires a path, app name, or alias (ssh, helper)." };
+			}
+			targetRaw = next;
+			i++;
+		} else if (a === "--render-preview") {
+			const next = args[i + 1];
+			if (!next) {
+				return { command: opts.helperPath, args: [], viaConsoleSession: false, error: "--render-preview requires an output path." };
+			}
+			return { command: opts.helperPath, args: ["grant", "--render-preview", next], viaConsoleSession: false };
+		} else if (a.startsWith("-")) {
+			passthrough.push(a);
+		} else if (GRANT_SCOPES.has(a.toLowerCase())) {
+			if (scope) {
+				return { command: opts.helperPath, args: [], viaConsoleSession: false, error: `Multiple permission scopes given: ${a}` };
+			}
+			scope = a.toLowerCase().replace("_", "-").replace("screenrecording", "screen-recording");
+		} else if (!targetRaw) {
+			targetRaw = a;
+		} else {
+			passthrough.push(a);
+		}
+	}
+
+	const inSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
+	if (!scope && opts.grants && !targetRaw) {
+		const missingA11y = opts.grants.some((g) => g.name.toLowerCase().includes("accessibility") && !g.ok);
+		const missingScreen = opts.grants.some((g) => g.name.toLowerCase().includes("screen") && !g.ok);
+		if (!missingA11y && !missingScreen && opts.grants.length > 0) {
+			return { command: opts.helperPath, args: ["grant", "all", "--no-ui"], viaConsoleSession: false, alreadyGranted: true };
+		}
+		if (missingScreen && !missingA11y) scope = "screen-recording";
+		else if (missingA11y && !missingScreen) scope = "accessibility";
+		else scope = "all";
+	}
+	if (!targetRaw && inSsh) {
+		targetRaw = "ssh";
+	}
+
+	const resolvedTarget = targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home) : undefined;
+	const helperArgs = ["grant"];
+	if (scope) helperArgs.push(scope);
+	if (resolvedTarget) helperArgs.push("--target", resolvedTarget);
+	if (noUI) helperArgs.push("--no-ui");
+	helperArgs.push(...passthrough);
+
+	if (inSsh && !noUI) {
+		if (opts.uid !== undefined && opts.consoleUid !== null && opts.consoleUid !== undefined && opts.uid === opts.consoleUid) {
+			return {
+				command: "/bin/launchctl",
+				args: ["asuser", String(opts.uid), opts.helperPath, ...helperArgs],
+				displayTarget: resolvedTarget,
+				viaConsoleSession: true,
+			};
+		}
+		// No matching local GUI session on this Mac: degrade cleanly to --no-ui status instructions.
+		return {
+			command: opts.helperPath,
+			args: [...helperArgs, "--no-ui"],
+			displayTarget: resolvedTarget,
+			viaConsoleSession: false,
+		};
+	}
+
+	return {
+		command: opts.helperPath,
+		args: helperArgs,
+		displayTarget: resolvedTarget,
+		viaConsoleSession: false,
+	};
+}
+
+function macConsoleUid(): number | null {
+	if (process.platform !== "darwin") return null;
+	const res = spawnSync("/usr/bin/stat", ["-f", "%u", "/dev/console"], { encoding: "utf8", timeout: 1_500 });
+	if (res.status !== 0 || !res.stdout) return null;
+	const n = Number(res.stdout.trim());
+	return Number.isInteger(n) ? n : null;
+}
+
 /** Runs the native helper's interactive `grant` or `grants` command (macOS drag-and-drop floater, Linux/Windows check). */
-export function runNativeGrant(args: string[]): number {
+export async function runNativeGrant(args: string[]): Promise<number> {
 	const found = findHelper();
 	if (!found) {
 		console.error(`${HANDS_COMMAND} is not installed. ${handsHowTo()}`);
 		return 1;
 	}
-	const argv = args[0] === "grant" || args[0] === "grants" ? args : ["grant", ...args];
-	const res = spawnSync(found.path, argv, { stdio: "inherit" });
+	let grants: Grant[] | undefined;
+	if (process.platform === "darwin" && args[0] !== "grants" && !args.includes("--help") && !args.includes("-h") && !args.includes("--render-preview")) {
+		const report = await computerReport(2_000).catch(() => undefined);
+		if (report?.answered) grants = report.grants;
+	}
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	const plan = planGrantCommand(args, {
+		helperPath: found.path,
+		platform: process.platform,
+		env: process.env,
+		uid,
+		consoleUid: process.platform === "darwin" && Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT) ? macConsoleUid() : null,
+		grants,
+	});
+	if (plan.help) {
+		process.stdout.write(
+			`Usage: ${COMMAND_NAME} grant [accessibility|screen-recording|all] [ssh|helper|<app-or-path>] [--no-ui|--status] [--apply]\n` +
+				`\nExamples:\n` +
+				`  ${COMMAND_NAME} grant                      Open System Settings + drag-and-drop icon for any missing macOS permission\n` +
+				`  ${COMMAND_NAME} grant ssh                  Drag-and-drop icon for SSH sessions (/usr/libexec/sshd-session)\n` +
+				`  ${COMMAND_NAME} grant screen-recording ssh Jump straight to Screen Recording with the sshd-session drag icon\n` +
+				`  ${COMMAND_NAME} grant helper               Drag-and-drop icon for ${HANDS_COMMAND}\n` +
+				`  ${COMMAND_NAME} grant --target "T3 Code"   Drag-and-drop icon for a Mac app by name or path\n` +
+				`  ${COMMAND_NAME} grant --apply              Enable GNOME desktop accessibility on Linux\n`,
+		);
+		return 0;
+	}
+	if (plan.error) {
+		console.error(`${COMMAND_NAME} grant: ${plan.error}`);
+		return 2;
+	}
+	if (plan.alreadyGranted) {
+		process.stdout.write("All Local Studio Use OS permissions are already granted.\n");
+		return 0;
+	}
+	if (plan.viaConsoleSession) {
+		const child = spawn(plan.command, plan.args, { detached: true, stdio: "ignore" });
+		child.unref();
+		const targetLabel = plan.displayTarget ? ` for ${plan.displayTarget}` : "";
+		process.stdout.write(
+			`Opened System Settings and the Local Studio Use drag-and-drop icon on this Mac's screen${targetLabel}.\n` +
+				`Drag the icon tile into the Privacy list and switch it on.\n`,
+		);
+		return 0;
+	}
+	const res = spawnSync(plan.command, plan.args, { stdio: "inherit" });
 	return res.status ?? 1;
 }
 

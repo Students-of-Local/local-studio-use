@@ -90,7 +90,7 @@ public enum PermissionHelper {
         public init(_ message: String) { self.message = message }
     }
 
-    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui] [--target <path>]`.
+    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [ssh|helper|<target>] [--no-ui|--status] [--target <path>]`.
     public static func parseGrantArgs(_ args: [String]) -> Result<GrantOptions, GrantArgError> {
         var scope: GrantScope?
         var noUI = false
@@ -99,7 +99,7 @@ public enum PermissionHelper {
         while i < args.count {
             let arg = args[i]
             switch arg {
-            case "--no-ui":
+            case "--no-ui", "--status":
                 noUI = true
             case "--target":
                 guard i + 1 < args.count, !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -117,11 +117,52 @@ public enum PermissionHelper {
                 if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
                 scope = .all
             default:
-                return .failure(GrantArgError("unknown grant option \(arg)"))
+                if arg.hasPrefix("-") {
+                    return .failure(GrantArgError("unknown grant option \(arg)"))
+                }
+                if targetPath == nil {
+                    targetPath = arg
+                } else {
+                    return .failure(GrantArgError("unknown grant option \(arg)"))
+                }
             }
             i += 1
         }
         return .success(GrantOptions(scope: scope ?? .all, noUI: noUI, targetPath: targetPath))
+    }
+
+    /// Resolves short target aliases (`ssh`, `helper`, or a Mac app name) to a filesystem path.
+    public static func resolveTargetPath(
+        _ raw: String,
+        helperPath: String,
+        homeDirectory: String = NSHomeDirectory(),
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower == "helper" || lower == "lsu" || lower == "local-studio-use" || lower == "local-studio-computer" {
+            return helperPath
+        }
+        if lower == "ssh" || lower == "sshd" || lower == "sshd-session" {
+            for candidate in ["/usr/libexec/sshd-session", "/usr/sbin/sshd"] where fileExists(candidate) {
+                return candidate
+            }
+            return "/usr/libexec/sshd-session"
+        }
+        if !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.hasPrefix("~") {
+            let appName = trimmed.lowercased().hasSuffix(".app") ? trimmed : "\(trimmed).app"
+            let roots = [
+                "/Applications",
+                (homeDirectory as NSString).appendingPathComponent("Applications"),
+                "/System/Applications",
+                "/System/Applications/Utilities",
+            ]
+            for root in roots {
+                let candidate = (root as NSString).appendingPathComponent(appName)
+                if fileExists(candidate) { return candidate }
+            }
+        }
+        return trimmed
     }
 
     // MARK: Drag target
@@ -227,6 +268,14 @@ public enum PermissionHelper {
         let narrowX = settings.minX + gap
         let narrowY = clamp(settings.minY + gap, screen.minY, screen.maxY - narrowHeight)
         return CGRect(x: narrowX, y: narrowY, width: narrowWidth, height: narrowHeight)
+    }
+
+    /// Fallback frame in the upper-right of the primary screen while waiting for System Settings to appear.
+    public static func fallbackFrame(screens: [CGRect], size: CGSize = floaterSize, margin: CGFloat = 24) -> CGRect {
+        let screen = screens.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = clamp(screen.maxX - size.width - margin, screen.minX, screen.maxX - size.width)
+        let y = clamp(screen.maxY - size.height - margin, screen.minY, screen.maxY - size.height)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
 
     /// The part of System Settings' window that holds the list: everything right of its sidebar.

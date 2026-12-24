@@ -225,4 +225,35 @@ final class PermissionHelperTests: XCTestCase {
         XCTAssertEqual(flow.advance(now: 2), .finished(allGranted: false))
         XCTAssertTrue(flow.isFinished)
     }
+
+    func testGrantTargetAliasesAndFallbackFrame() {
+        XCTAssertEqual(
+            try? PermissionHelper.parseGrantArgs(["screen-recording", "ssh"]).get(),
+            PermissionHelper.GrantOptions(scope: .screenRecording, noUI: false, targetPath: "ssh")
+        )
+        XCTAssertEqual(
+            try? PermissionHelper.parseGrantArgs(["--status", "helper"]).get(),
+            PermissionHelper.GrantOptions(scope: .all, noUI: true, targetPath: "helper")
+        )
+        XCTAssertEqual(
+            PermissionHelper.resolveTargetPath("ssh", helperPath: "/usr/local/bin/local-studio-computer", fileExists: { $0 == "/usr/libexec/sshd-session" }),
+            "/usr/libexec/sshd-session"
+        )
+        XCTAssertEqual(
+            PermissionHelper.resolveTargetPath("ssh", helperPath: "/usr/local/bin/local-studio-computer", fileExists: { $0 == "/usr/sbin/sshd" }),
+            "/usr/sbin/sshd"
+        )
+        XCTAssertEqual(
+            PermissionHelper.resolveTargetPath("helper", helperPath: "/Users/alice/.local/bin/local-studio-computer", fileExists: { _ in false }),
+            "/Users/alice/.local/bin/local-studio-computer"
+        )
+        XCTAssertEqual(
+            PermissionHelper.resolveTargetPath("T3 Code", helperPath: "/bin/h", homeDirectory: "/Users/alice", fileExists: { $0 == "/Applications/T3 Code.app" }),
+            "/Applications/T3 Code.app"
+        )
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let fb = PermissionHelper.fallbackFrame(screens: [screen], size: PermissionHelper.floaterSize)
+        XCTAssertTrue(screen.contains(fb))
+        XCTAssertEqual(fb.size, PermissionHelper.floaterSize)
+    }
 }

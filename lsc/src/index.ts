@@ -23,8 +23,8 @@ ${c.bold("Core commands:")}
       Single-session async JS REPL for background OS apps + zero-extension browser tabs.
   ${c.cobalt(`${COMMAND_NAME} mcp`)} [--connector] [--tools both|computer|browse]
       Run the stdio MCP server (native computer_* + zero-extension browse_* tools).
-  ${c.cobalt(`${COMMAND_NAME} grant`)} [args...]
-      Open the native Local Studio permission assistant (macOS drag-and-drop floater / Linux / Windows).
+  ${c.cobalt(`${COMMAND_NAME} grant`)} [accessibility|screen-recording|all] [ssh|helper|<app>] [--no-ui] [--apply]
+      Pop up the drag-and-drop icon beside System Settings (macOS) or enable Linux accessibility.
   ${c.cobalt(`${COMMAND_NAME} grants`)} [--json]
       Print live OS permission status from the native helper.
   ${c.cobalt(`${COMMAND_NAME} doctor`)} [--json]

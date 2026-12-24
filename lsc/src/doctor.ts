@@ -237,8 +237,25 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 			const why = g.text ? c.dim(` (${g.text})`) : "";
 			process.stdout.write(`    ${icon} ${g.name}${why}\n`);
 		}
-		if (computer.missing.length) {
-			process.stdout.write(`    ${c.cobalt(`Run '${COMMAND_NAME} grant' to grant OS permissions.`)}\n`);
+		const failedGrants = computer.grants.filter((g) => !g.ok);
+		if (computer.missing.length || failedGrants.length) {
+			if (report.platform === "darwin") {
+				const forSsh = failedGrants.some((g) => /sshd/i.test(g.text)) || Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
+				const onlyScreen =
+					failedGrants.length === 1 && failedGrants[0].name.toLowerCase().includes("screen");
+				const cmd = onlyScreen
+					? forSsh
+						? `${COMMAND_NAME} grant screen-recording ssh`
+						: `${COMMAND_NAME} grant screen-recording`
+					: forSsh
+						? `${COMMAND_NAME} grant ssh`
+						: `${COMMAND_NAME} grant`;
+				process.stdout.write(`    ${c.cobalt(`Run '${cmd}' to pop up the drag-and-drop icon beside System Settings.`)}\n`);
+			} else if (report.platform === "linux" && failedGrants.some((g) => g.name === "Apps")) {
+				process.stdout.write(`    ${c.cobalt(`Run '${COMMAND_NAME} grant --apply' to check and enable desktop accessibility.`)}\n`);
+			} else if (computer.missing.length) {
+				process.stdout.write(`    ${c.cobalt(`Run '${COMMAND_NAME} grant' to grant OS permissions.`)}\n`);
+			}
 		}
 	}
 

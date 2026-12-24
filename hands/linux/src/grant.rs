@@ -92,7 +92,7 @@ pub fn format_report(
     applied: bool,
 ) -> String {
     let mut out = String::new();
-    out.push_str("Local Studio Computer (Linux) permissions and desktop check\n\n");
+    out.push_str("Local Studio Use (Linux) permissions and desktop check\n\n");
     if let Some(rows) = grants_json.get("grants").and_then(Value::as_array) {
         for r in rows {
             let name = r.get("name").and_then(Value::as_str).unwrap_or("Check");
@@ -147,7 +147,7 @@ pub fn format_report(
     }
     if gnome == GnomeA11y::Disabled && !applied {
         hints.push(
-            "Enable GTK/GNOME accessibility now: local-studio-computer grant --apply  (or: gsettings set org.gnome.desktop.interface toolkit-accessibility true)"
+            "Enable GTK/GNOME accessibility now: lsu grant --apply  (or: gsettings set org.gnome.desktop.interface toolkit-accessibility true)"
                 .to_string(),
         );
     }
@@ -230,7 +230,7 @@ mod tests {
         let text = format_report(&grants, GnomeA11y::Disabled, "GNOME", false);
         assert!(text.contains("[OK] Apps: AT-SPI ready"));
         assert!(text.contains("[MISSING] GNOME toolkit-accessibility: disabled"));
-        assert!(text.contains("local-studio-computer grant --apply"));
+        assert!(text.contains("lsu grant --apply"));
         assert!(
             text.contains("gsettings set org.gnome.desktop.interface toolkit-accessibility true")
         );
