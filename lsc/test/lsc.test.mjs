@@ -27,14 +27,15 @@ function runCli(args, env = {}) {
 	});
 }
 
-test("lsc --version and --help print Local Studio Computer info", async () => {
+test("lsu --version and --help print Local Studio Use info", async () => {
 	const v = await runCli(["--version"]);
 	assert.match(v.stdout.trim(), /^\d+\.\d+\.\d+/);
 	const h = await runCli(["--help"]);
-	assert.match(h.stdout, /Local Studio Computer/);
-	assert.match(h.stdout, /lsc repl/);
-	assert.match(h.stdout, /lsc grant/);
+	assert.match(h.stdout, /Local Studio Use/);
+	assert.match(h.stdout, /lsu repl/);
+	assert.match(h.stdout, /lsu grant/);
 	assert.match(h.stdout, /Zero browser extensions/);
+	assert.doesNotMatch(h.stdout, /\blsc\b|\blsb\b|Local Studio Computer/);
 });
 
 test("lsc repl runs computer use calls and hands/stop against helper", async () => {
@@ -96,7 +97,7 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 			params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
 		});
 		const init = await nextMsg(1);
-		assert.equal(init.result.serverInfo.name, connector ? "local-studio-connector" : "local-studio-computer");
+		assert.equal(init.result.serverInfo.name, connector ? "local-studio-connector" : "local-studio-use");
 
 		// Both requests enter before the native process finishes its first handshake.
 		send({jsonrpc:"2.0",id:20,method:"tools/call",params:{name:"computer_click",arguments:{ref:"1"}}});
@@ -117,7 +118,11 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 			return;
 		}
 		assert.ok(names.includes("browse_open"), "includes browse_open");
+		assert.ok(names.includes("browse_navigate"), "includes browse_navigate");
 		assert.ok(names.includes("browse_snapshot"), "includes browse_snapshot");
+		assert.ok(names.includes("browse_select"), "includes browse_select");
+		assert.ok(names.includes("browse_press"), "includes browse_press");
+		assert.ok(names.includes("browse_wait_for"), "includes browse_wait_for");
 		assert.ok(names.includes("browse_shot"), "includes browse_shot");
 		for (const [name, args] of [
 			["browse_close", {tab: null}], ["browse_close", {tab: 123}], ["browse_close", {tabs:"typo"}],
@@ -203,7 +208,7 @@ exec sleep 10
 	}
 	assert.ok(Number(args[args.indexOf("--remote-debugging-port") + 1]) > 1);
 	const profile = args[args.indexOf("--data-dir") + 1];
-	assert.ok(profile.startsWith(join(dir, "lsc-browser-")));
+	assert.ok(profile.startsWith(join(dir, "lsu-browser-")));
 	assert.equal(args.some(a => a.startsWith("--user-data-dir")), false);
 	assert.deepEqual(readdirSync(dir).sort(), [bundle, "arguments", versioned ? "Ardia.app" : "browser"].sort());
 });
@@ -226,15 +231,27 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
 		res.end(`<!doctype html>
 <html>
-<head><title>LSC Fixture</title></head>
+<head><title>LSU Fixture</title></head>
 <body>
-  <main>
-    <input type="password" value="secret-fixture-text" />\n    <h1>Local Studio Computer</h1>
+  <main></main>
+  <section>
+    <input type="password" value="secret-fixture-text" />
+    <h1>Local Studio Use</h1>
     <label for="q">Query</label>
     <input id="q" type="text" placeholder="Type here" />
     <button id="go" onclick="document.getElementById('out').textContent = 'Result: ' + document.getElementById('q').value">Run</button>
-    <select><option value="x">First</option><option value="x">Second</option></select><p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
-  </main>
+    <select aria-label="Choice"><option value="x">First</option><option value="x">Second</option></select><p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
+    <div id="shadow-host"></div>
+    <div style="height:1400px"></div>
+    <button id="far">Far Button</button>
+  </section>
+  <script>
+    const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<label for="sh-in">Shadow Input</label><input id="sh-in" type="text" /><button id="sh-go">Shadow Run</button><span id="sh-out"></span>';
+    root.getElementById('sh-go').addEventListener('click', () => {
+      root.getElementById('sh-out').textContent = 'Shadow: ' + root.getElementById('sh-in').value;
+    });
+  </script>
 </body>
 </html>`);
 	});
@@ -250,15 +267,19 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 			`
 			const pages = await openTabs(Array(3).fill(` + JSON.stringify(url) + `));
 			const page = pages[0];
+			const viewport = await page.eval("({w: innerWidth, h: innerHeight})");
 			const tabs = await listTabs();
 			const unknown = await connectTab("unknown").then(() => true, () => false);
 			const foreign = await closeTab("unknown");
-			await page.select("select","Second");
+			await page.select("Choice","Second");
 			if (await page.eval("document.querySelector('select').selectedIndex") !== 1) throw Error("Wrong selection");
 			const form = await page.form();
 			const s1 = await page.snapshot();
 			await page.fill("Query", "Skydive");
 			await page.click("Run");
+			await page.fill("Shadow Input", "DeepVal");
+			await page.click("Shadow Run");
+			const shadowOut = await page.eval("document.getElementById('shadow-host').shadowRoot.getElementById('sh-out').textContent");
 			const text = await page.read();
 			if (text.includes("Internal") || !/First\\s+Second/.test(text)) throw Error("Hidden or merged text");
 			if (await page.read({selector:"#absent"}).then(()=>true,()=>false)) throw Error("Selector ignored");
@@ -267,6 +288,7 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 					throw Error("Temporary tab changed the default");
 			});
 			const shot = await page.screenshot({ annotate: true });
+			const fullShot = await page.screenshot({ annotate: true, fullPage: true });
 			const ref = s1.refs.find(r=>r.name==="Run").ref;
 			await page.eval("document.querySelector('#go').replaceWith(document.querySelector('#go').cloneNode(true))");
 			const stale = await page.click(ref).then(()=>true,()=>false);
@@ -275,29 +297,35 @@ test("lsc repl drives zero-extension background browser against local HTTP fixtu
 			if(stale||blank||ambiguous) throw new Error("Ambiguous or stale action was accepted");
 			const batch = await readUrls([${JSON.stringify(url)}]);
 			return {
+				viewport,
 				tabs: tabs.length, unknown, foreign, leaked: JSON.stringify([form,s1]).includes("secret-fixture-text"),
 				title: s1.title,
 				refs: s1.refs.length,
 				hasResult: text.includes("Result: Skydive"),
+				shadowOut,
 				pngBytes: shot.base64.length,
 				marks: shot.marks,
+				fullMarks: fullShot.marks,
 				batchCount: batch.length,
 			};
 			`,
 		],{TMPDIR:scratch,TMP:scratch,TEMP:scratch,LSC_CDP_URL:url});
 		assert.equal(probes,0);
-		assert.deepEqual(readdirSync(scratch).filter(name=>name.startsWith("lsc-browser-")),[]);
+		assert.deepEqual(readdirSync(scratch).filter(name=>name.startsWith("lsu-browser-")),[]);
 		const parsed = JSON.parse(stdout);
 		assert.equal(parsed.ok, true, JSON.stringify(parsed));
+		assert.ok(parsed.result.viewport.w >= 1024 && parsed.result.viewport.h >= 768, JSON.stringify(parsed.result.viewport));
 		assert.equal(parsed.result.tabs,3);
 		assert.equal(parsed.result.unknown,false);
 		assert.equal(parsed.result.foreign,false);
 		assert.equal(parsed.result.leaked,false);
-		assert.equal(parsed.result.title, "LSC Fixture");
-		assert.ok(parsed.result.refs >= 2);
+		assert.equal(parsed.result.title, "LSU Fixture");
+		assert.ok(parsed.result.refs >= 4);
 		assert.equal(parsed.result.hasResult, true);
+		assert.equal(parsed.result.shadowOut, "Shadow: DeepVal");
 		assert.ok(parsed.result.pngBytes > 500);
 		assert.ok(parsed.result.marks >= 2);
+		assert.ok(parsed.result.fullMarks > parsed.result.marks, `expected fullMarks (${parsed.result.fullMarks}) > marks (${parsed.result.marks})`);
 		assert.equal(parsed.result.batchCount, 1);
 	} finally {
 		server.close();
@@ -311,17 +339,30 @@ test("REPL timeout stops pending sleeps and tight scripts",async()=>{
 	}
 });
 
-test("setup preserves existing entries and refusals",async(t)=>{
-	const home=mkdtempSync(join(tmpdir(),"lsc-home-"));
+test("setup preserves existing entries and refusals and migrates active legacy entries",async(t)=>{
+	const home=mkdtempSync(join(tmpdir(),"lsu-home-"));
 	t.after(()=>rmSync(home,{recursive:true,force:true}));
-	for(const dir of [".codex",".cursor"]) mkdirSync(join(home,dir));
+	for(const dir of [".codex",".cursor",".pi/agent"]) mkdirSync(join(home,dir), {recursive:true});
 	const toml=join(home,".codex","config.toml");
 	const json=join(home,".cursor","mcp.json");
-	writeFileSync(toml,"[mcp_servers.local-studio-computer]\\nenabled = false\\n");
+	const pi=join(home,".pi","agent","mcp.json");
+	writeFileSync(toml,"[mcp_servers.local-studio-computer]\nenabled = false\n");
 	writeFileSync(json,JSON.stringify({mcpServers:{"local-studio-computer":{disabled:true}}}));
+	writeFileSync(pi,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp"]},"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
 	const before=[toml,json].map(file=>readFileSync(file,"utf8"));
 	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
 	assert.deepEqual([toml,json].map(file=>readFileSync(file,"utf8")),before);
+	const migrated = JSON.parse(readFileSync(pi, "utf8"));
+	assert.deepEqual(migrated.mcpServers, { "local-studio-use": { command: "lsu", args: ["mcp"] } });
+});
+
+test("invalid window ids are rejected with exit code 2 and doctor reports lss", async () => {
+	for (const args of [["snapshot", "abc"], ["find", "nan", "Save"], ["close", "1.5"]]) {
+		await assert.rejects(runCli(args), error => error.code === 2);
+	}
+	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch(e => e);
+	const report = JSON.parse(doc.stdout || "{}");
+	assert.equal(typeof report.lss?.installed, "boolean");
 });
 
 test("mcp rejects incomplete, duplicate and unknown scopes", async () => {
@@ -358,7 +399,7 @@ test("an interrupted browse and a failed launch both release the profile", {skip
 	}
 	child.kill("SIGTERM");
 	assert.deepEqual(await done,[1,null]);
-	assert.deepEqual(readdirSync(dir).filter(n=>n.startsWith("lsc-browser-")),[]);
+	assert.deepEqual(readdirSync(dir).filter(n=>n.startsWith("lsu-browser-")),[]);
 });
 
 test("type --clear replaces instead of appending", async t => {
@@ -421,4 +462,82 @@ test("tab order, cancellation and failed closes preserve ownership", async t => 
 	close="yes";
 	await browser.closeTabs();
 	assert.deepEqual(closed.sort(),["1","2","3","4"]);
+});
+
+test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_for, diff snapshot, and recovers from errors", async (t) => {
+	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch((e) => e);
+	const report = JSON.parse(doc.stdout || "{}");
+	if (!report.browsers?.length) {
+		t.skip("No Chromium binary installed on this host");
+		return;
+	}
+	const server = createServer((req, res) => {
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		if (req.url === "/step2") {
+			res.end(`<!doctype html><html><head><title>Step Two</title></head><body>
+				<select aria-label="Plan"><option value="a">Alpha</option><option value="b">Beta</option></select>
+				<input id="box" aria-label="Prompt" onkeydown="if(event.key==='Enter'){setTimeout(()=>{const p=document.createElement('p');p.id='done';p.textContent='Entered: '+this.value+' / '+document.querySelector('select').value;document.body.appendChild(p);},40)}" />
+			</body></html>`);
+			return;
+		}
+		res.end(`<!doctype html><html><head><title>Step One</title></head><body><button>Start</button></body></html>`);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const base = `http://127.0.0.1:${server.address().port}`;
+	const child = spawn(process.execPath, [cliBin, "mcp", "--tools", "browse"], {
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	t.after(() => { child.stdin.end(); child.kill(); });
+	const lines = [];
+	const waiters = [];
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		lines.push(line);
+		for (const w of waiters.splice(0)) w();
+	});
+	const nextMsg = async (id) => {
+		const deadline = Date.now() + 20_000;
+		for (;;) {
+			const idx = lines.findIndex((l) => { try { return JSON.parse(l).id === id; } catch { return false; } });
+			if (idx >= 0) return JSON.parse(lines.splice(idx, 1)[0]);
+			if (Date.now() > deadline) throw new Error(`timeout waiting for id ${id}`);
+			await new Promise((r) => { const timer = setTimeout(r, 100); waiters.push(() => { clearTimeout(timer); r(); }); });
+		}
+	};
+	const call = async (id, name, args) => {
+		child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })}\n`);
+		return (await nextMsg(id)).result;
+	};
+	child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`);
+	await nextMsg(1);
+
+	const bad = await call(2, "browse_open", { url: "http://127.0.0.1:1/" });
+	assert.equal(bad.isError, true);
+
+	const opened = await call(3, "browse_open", { url: `${base}/` });
+	assert.equal(opened.isError ?? false, false);
+	const { tab } = JSON.parse(opened.content[0].text);
+
+	const stale = await call(4, "browse_click", { tab, target: "@e999" });
+	assert.equal(stale.isError, true);
+
+	const nav = await call(5, "browse_navigate", { tab, url: `${base}/step2` });
+	assert.equal(JSON.parse(nav.content[0].text).title, "Step Two");
+
+	const snap1 = await call(6, "browse_snapshot", { tab });
+	assert.match(snap1.content[0].text, /Step Two/);
+
+	const sel = await call(7, "browse_select", { tab, target: "Plan", option: "Beta" });
+	assert.equal(JSON.parse(sel.content[0].text).selected, "Beta");
+
+	await call(8, "browse_fill", { tab, target: "Prompt", value: "go" });
+	await call(9, "browse_press", { tab, key: "Enter" });
+	const waited = await call(10, "browse_wait_for", { tab, target: "Entered: go / b", timeout_ms: 3000 });
+	assert.equal(JSON.parse(waited.content[0].text).ok, true);
+
+	const snapDiff = await call(11, "browse_snapshot", { tab, diff: true });
+	assert.match(snapDiff.content[0].text, /\(no changes\)|\+ \[@e/);
+
+	const closedRes = await call(12, "browse_close", { tab });
+	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });

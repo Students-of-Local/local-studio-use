@@ -1,16 +1,28 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { findChromiumBinaries } from "./browser.ts";
-import { COMMAND_NAME, HANDS_COMMAND, type ComputerReport, computerReport, handsHowTo } from "./computer.ts";
+import { COMMAND_NAME, HANDS_COMMAND, MCP_SERVER_NAME, type ComputerReport, computerReport, handsHowTo } from "./computer.ts";
 import { banner, c, sym } from "./ui.ts";
+
+const LEGACY_SERVER_NAMES = ["local-studio-computer", "local-studio-browser"] as const;
 
 export interface HarnessEntry {
 	name: string;
 	configPath: string;
 	format: "json" | "toml";
 	configured: boolean;
+	legacyConfigured: string[];
 	exists: boolean;
+}
+
+export interface LssReport {
+	installed: boolean;
+	path: string | null;
+	version: string | null;
+	serviceUrl: string | null;
+	serviceReachable: boolean | null;
 }
 
 export interface DoctorResult {
@@ -20,7 +32,45 @@ export interface DoctorResult {
 	arch: string;
 	computer: ComputerReport;
 	browsers: { name: string; path: string }[];
+	lss: LssReport;
 	harnesses: HarnessEntry[];
+}
+
+function findLssBinary(): string | null {
+	const explicit = process.env.LSS_BIN;
+	if (explicit && existsSync(explicit)) return explicit;
+	const binName = process.platform === "win32" ? "lss.exe" : "lss";
+	const local = join(homedir(), ".local", "bin", binName);
+	if (existsSync(local)) return local;
+	const pathEnv = process.env.PATH ?? "";
+	const sep = process.platform === "win32" ? ";" : ":";
+	for (const dir of pathEnv.split(sep)) {
+		if (!dir) continue;
+		const full = join(dir, binName);
+		if (existsSync(full)) return full;
+	}
+	return null;
+}
+
+async function lssReport(): Promise<LssReport> {
+	const bin = findLssBinary();
+	let version: string | null = null;
+	if (bin) {
+		const res = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 1_500 });
+		if (res.status === 0 && res.stdout) version = res.stdout.trim().split(/\r?\n/)[0] || null;
+	}
+	const serviceUrl =
+		process.env.LSU_LSS_URL || process.env.LOCAL_STUDIO_USE_LSS_URL || process.env.LOCAL_STUDIO_BROWSER_LSS_URL || null;
+	let serviceReachable: boolean | null = null;
+	if (serviceUrl && /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?\/?$/.test(serviceUrl)) {
+		try {
+			const resp = await fetch(new URL("/health", serviceUrl), { signal: AbortSignal.timeout(1_500), redirect: "error" });
+			serviceReachable = resp.ok;
+		} catch {
+			serviceReachable = false;
+		}
+	}
+	return { installed: Boolean(bin), path: bin, version, serviceUrl, serviceReachable };
 }
 
 function harnessTargets(home = homedir()): { name: string; configPath: string; format: "json" | "toml"; key: string }[] {
@@ -34,29 +84,64 @@ function harnessTargets(home = homedir()): { name: string; configPath: string; f
 	];
 }
 
-function isConfigured(path: string, format: "json" | "toml"): boolean {
-	if (!existsSync(path)) return false;
+function tomlSectionPattern(name: string): RegExp {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\][\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, "gm");
+}
+
+function tomlHasServer(raw: string, name: string): boolean {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]`, "m").test(raw);
+}
+
+function tomlSectionDisabled(raw: string, name: string): boolean {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const match = raw.match(new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]([\\s\\S]*?)(?=^\\[|$(?![\\s\\S]))`, "m"));
+	if (!match) return false;
+	return /^\s*(?:enabled\s*=\s*false|disabled\s*=\s*true)\b/m.test(match[1]);
+}
+
+function jsonEntryDisabled(entry: unknown): boolean {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+	const rec = entry as Record<string, unknown>;
+	return rec.disabled === true || rec.enabled === false;
+}
+
+function inspectHarness(path: string, format: "json" | "toml"): { configured: boolean; legacyConfigured: string[] } {
+	if (!existsSync(path)) return { configured: false, legacyConfigured: [] };
 	try {
 		const raw = readFileSync(path, "utf8");
 		if (format === "toml") {
-			return /\[mcp_servers\.["']?local-studio-computer["']?\]/.test(raw);
+			const configured = tomlHasServer(raw, MCP_SERVER_NAME);
+			const legacyConfigured = LEGACY_SERVER_NAMES.filter((name) => tomlHasServer(raw, name));
+			return { configured, legacyConfigured };
 		}
 		const obj = JSON.parse(raw) as Record<string, Record<string, unknown>>;
-		return Boolean(obj.mcpServers?.["local-studio-computer"] || obj.mcp?.["local-studio-computer"]);
+		const bucket = obj.mcpServers ?? obj.mcp;
+		if (!bucket || typeof bucket !== "object" || Array.isArray(bucket)) {
+			return { configured: false, legacyConfigured: [] };
+		}
+		const configured = Object.hasOwn(bucket, MCP_SERVER_NAME);
+		const legacyConfigured = LEGACY_SERVER_NAMES.filter((name) => Object.hasOwn(bucket, name));
+		return { configured, legacyConfigured };
 	} catch {
-		return false;
+		return { configured: false, legacyConfigured: [] };
 	}
 }
 
 export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> {
-	const [computer, browsers] = await Promise.all([computerReport(), Promise.resolve(findChromiumBinaries())]);
-	const harnesses: HarnessEntry[] = harnessTargets().map((t) => ({
-		name: t.name,
-		configPath: t.configPath,
-		format: t.format,
-		exists: existsSync(t.configPath),
-		configured: isConfigured(t.configPath, t.format),
-	}));
+	const [computer, browsers, lss] = await Promise.all([computerReport(), Promise.resolve(findChromiumBinaries()), lssReport()]);
+	const harnesses: HarnessEntry[] = harnessTargets().map((t) => {
+		const state = inspectHarness(t.configPath, t.format);
+		return {
+			name: t.name,
+			configPath: t.configPath,
+			format: t.format,
+			exists: existsSync(t.configPath),
+			configured: state.configured,
+			legacyConfigured: state.legacyConfigured,
+		};
+	});
 
 	const ok = Boolean(computer.helper && computer.answered && computer.missing.length === 0);
 	const report: DoctorResult = {
@@ -66,6 +151,7 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 		arch: process.arch,
 		computer,
 		browsers,
+		lss,
 		harnesses,
 	};
 
@@ -100,14 +186,31 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 		process.stdout.write(`  ${sym.warn} Zero-extension CDP browsers: none found (OS computer use still drives Safari/Firefox)\n`);
 	}
 
+	if (lss.installed) {
+		const ver = lss.version ? ` (${lss.version})` : "";
+		const svc =
+			lss.serviceUrl === null
+				? ""
+				: lss.serviceReachable
+					? `, service reachable at ${lss.serviceUrl}`
+					: `, service unreachable at ${lss.serviceUrl}`;
+		process.stdout.write(`  ${sym.ok} Local Studio Search (LSS / Magnus): ${lss.path}${ver}${svc}\n`);
+	} else {
+		process.stdout.write(`  ${sym.dot} Local Studio Search (LSS / Magnus): not found on PATH\n`);
+	}
+
 	const configured = harnesses.filter((h) => h.configured).map((h) => h.name);
+	const legacyOnly = harnesses.filter((h) => !h.configured && h.legacyConfigured.length > 0).map((h) => h.name);
 	const detected = harnesses.filter((h) => h.exists).map((h) => h.name);
 	if (configured.length) {
-		process.stdout.write(`  ${sym.ok} MCP configured in: ${configured.join(", ")}\n`);
-	} else if (detected.length) {
+		process.stdout.write(`  ${sym.ok} MCP (${MCP_SERVER_NAME}) configured in: ${configured.join(", ")}\n`);
+	}
+	if (legacyOnly.length) {
+		process.stdout.write(`  ${sym.warn} Legacy MCP entry still present in: ${legacyOnly.join(", ")} (run '${COMMAND_NAME} setup' to unify as ${MCP_SERVER_NAME})\n`);
+	} else if (!configured.length && detected.length) {
 		process.stdout.write(`  ${sym.warn} MCP not yet wired into: ${detected.join(", ")} (run '${COMMAND_NAME} setup')\n`);
-	} else {
-		process.stdout.write(`  ${sym.dot} MCP harnesses: run '${COMMAND_NAME} setup' to register local-studio-computer\n`);
+	} else if (!configured.length) {
+		process.stdout.write(`  ${sym.dot} MCP harnesses: run '${COMMAND_NAME} setup' to register ${MCP_SERVER_NAME}\n`);
 	}
 
 	return ok ? 0 : 1;
@@ -126,12 +229,26 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 		}
 		if (target.format === "toml") {
 			let raw = existsSync(target.configPath) ? readFileSync(target.configPath, "utf8") : "";
-			const block = `\n[mcp_servers.local-studio-computer]\ncommand = ${JSON.stringify(cmd)}\nargs = ["mcp"]\n`;
-			if (raw.includes("local-studio-computer")) {
+			const hasCurrent = tomlHasServer(raw, MCP_SERVER_NAME);
+			const activeLegacy = LEGACY_SERVER_NAMES.filter((name) => tomlHasServer(raw, name) && !tomlSectionDisabled(raw, name));
+			const refusedLegacy = LEGACY_SERVER_NAMES.some((name) => tomlHasServer(raw, name) && tomlSectionDisabled(raw, name));
+			if (hasCurrent && !activeLegacy.length) {
 				skipped.push(target.name + " (existing configuration)");
 				continue;
 			}
-			raw = raw.trimEnd() + "\n" + block;
+			if (!hasCurrent && refusedLegacy) {
+				skipped.push(target.name + " (existing refusal preserved)");
+				continue;
+			}
+			for (const legacy of activeLegacy) {
+				raw = raw.replace(tomlSectionPattern(legacy), "");
+			}
+			if (!hasCurrent) {
+				const block = `\n[mcp_servers.${MCP_SERVER_NAME}]\ncommand = ${JSON.stringify(cmd)}\nargs = ["mcp"]\n`;
+				raw = raw.trimEnd() + "\n" + block;
+			} else {
+				raw = raw.replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+			}
 			writeFileSync(target.configPath, raw);
 			updated.push(`${target.name} (${target.configPath})`);
 			continue;
@@ -150,27 +267,40 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 		}
 
 		if (!obj || typeof obj !== "object" || Array.isArray(obj) ||
-			(target.key in obj && (!obj[target.key] || typeof obj[target.key] !== "object" || Array.isArray(obj[target.key]) ||
-			"local-studio-computer" in (obj[target.key] as object)))) {
+			(target.key in obj && (!obj[target.key] || typeof obj[target.key] !== "object" || Array.isArray(obj[target.key])))) {
 			skipped.push(target.name + " (existing or unsupported configuration)");
 			continue;
 		}
-		if (target.key === "mcp") {
-			const mcp = (obj.mcp && typeof obj.mcp === "object" ? obj.mcp : {}) as Record<string, unknown>;
-			mcp["local-studio-computer"] = {
-				type: "local",
-				command: [cmd, "mcp"],
-				enabled: true,
-			};
-			obj.mcp = mcp;
-		} else {
-			const servers = (obj[target.key] && typeof obj[target.key] === "object" ? obj[target.key] : {}) as Record<string, unknown>;
-			servers["local-studio-computer"] = {
-				command: cmd,
-				args: ["mcp"],
-			};
-			obj[target.key] = servers;
+		const bucket = (obj[target.key] && typeof obj[target.key] === "object" ? obj[target.key] : {}) as Record<string, unknown>;
+		const hasCurrent = Object.hasOwn(bucket, MCP_SERVER_NAME);
+		const activeLegacy = LEGACY_SERVER_NAMES.filter((name) => Object.hasOwn(bucket, name) && !jsonEntryDisabled(bucket[name]));
+		const refusedLegacy = LEGACY_SERVER_NAMES.some((name) => Object.hasOwn(bucket, name) && jsonEntryDisabled(bucket[name]));
+		if (hasCurrent && !activeLegacy.length) {
+			skipped.push(target.name + " (existing configuration)");
+			continue;
 		}
+		if (!hasCurrent && refusedLegacy) {
+			skipped.push(target.name + " (existing refusal preserved)");
+			continue;
+		}
+		for (const legacy of activeLegacy) {
+			delete bucket[legacy];
+		}
+		if (!hasCurrent) {
+			if (target.key === "mcp") {
+				bucket[MCP_SERVER_NAME] = {
+					type: "local",
+					command: [cmd, "mcp"],
+					enabled: true,
+				};
+			} else {
+				bucket[MCP_SERVER_NAME] = {
+					command: cmd,
+					args: ["mcp"],
+				};
+			}
+		}
+		obj[target.key] = bucket;
 
 		writeFileSync(target.configPath, `${JSON.stringify(obj, null, 2)}\n`);
 		updated.push(`${target.name} (${target.configPath})`);
@@ -185,7 +315,7 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 	if (updated.length) {
 		for (const u of updated) process.stdout.write(`  ${sym.ok} Configured ${u}\n`);
 	} else {
-		process.stdout.write(`  ${sym.dot} No harness config directories found yet.\n`);
+		process.stdout.write(`  ${sym.dot} No harness config directories updated.\n`);
 	}
 	return 0;
 }

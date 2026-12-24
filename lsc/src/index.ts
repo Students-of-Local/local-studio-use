@@ -1,7 +1,8 @@
-import { realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
-import { COMMAND_NAME, ComputerClient, findHelper, handsHowTo, runNativeGrant } from "./computer.ts";
+import { COMMAND_NAME, ComputerClient, MCP_SERVER_NAME, findHelper, handsHowTo, runNativeGrant } from "./computer.ts";
 import { runDoctor, runSetup } from "./doctor.ts";
 import { type ToolScope, runMcpServer } from "./mcp.ts";
 import { runRepl } from "./repl.ts";
@@ -25,11 +26,11 @@ ${c.bold("Core commands:")}
   ${c.cobalt(`${COMMAND_NAME} grant`)} [args...]
       Open the native Local Studio permission assistant (macOS drag-and-drop floater / Linux / Windows).
   ${c.cobalt(`${COMMAND_NAME} grants`)} [--json]
-      Print live OS permission status from local-studio-computer.
+      Print live OS permission status from the native helper.
   ${c.cobalt(`${COMMAND_NAME} doctor`)} [--json]
-      Check native helper, OS grants, zero-extension browsers, and MCP harness wiring.
+      Check native helper, OS grants, zero-extension browsers, LSS integration, and MCP wiring.
   ${c.cobalt(`${COMMAND_NAME} setup`)} [--json]
-      Register local-studio-computer MCP in Codex, OpenCode, OMP, Pi, Gemini CLI, and Cursor.
+      Register ${MCP_SERVER_NAME} MCP in Codex, OpenCode, OMP, Pi, Gemini CLI, and Cursor.
 
 ${c.bold("Direct background OS computer commands:")}
   ${c.cobalt(`${COMMAND_NAME} windows`)}
@@ -73,10 +74,16 @@ function positionalArgs(args: string[], valueFlags: Set<string>): string[] {
 	return out;
 }
 
+function parseWindowId(raw: string | undefined): number | undefined {
+	if (raw === undefined || !raw.trim()) return undefined;
+	const n = Number(raw);
+	return Number.isSafeInteger(n) ? n : undefined;
+}
+
 async function runSingleComputerVerb(verb: string, args: Record<string, unknown>, outFile?: string): Promise<number> {
 	const helper = findHelper();
 	if (!helper) {
-		process.stderr.write(`local-studio-computer helper not found. ${handsHowTo()}\n`);
+		process.stderr.write(`Local Studio Use native helper not found. ${handsHowTo()}\n`);
 		return 1;
 	}
 	const client = new ComputerClient(helper.path, "local");
@@ -85,6 +92,7 @@ async function runSingleComputerVerb(verb: string, args: Record<string, unknown>
 		const res = await client.call(verb, args);
 		for (const item of res.content) {
 			if (item.type === "image" && item.data && outFile) {
+				mkdirSync(dirname(outFile), { recursive: true });
 				writeFileSync(outFile, Buffer.from(item.data, "base64"));
 				process.stdout.write(`Saved screenshot to ${outFile}\n`);
 			} else if (item.type === "text" && item.text) {
@@ -117,7 +125,7 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 				const sel = flagValue(rest, "--selector");
 				const url = positionalArgs(rest, new Set(["--selector"]))[0];
 				if (!url) {
-					process.stderr.write("Usage: lsc browse read <url> [--selector <css>]\n");
+					process.stderr.write(`Usage: ${COMMAND_NAME} browse read <url> [--selector <css>]\n`);
 					return 2;
 				}
 				const text = await browser.withTab(url, async (p) => `${await p.title()} (${await p.url()})\n\n${await p.read({ selector: sel })}`);
@@ -128,7 +136,7 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 				const sel = flagValue(rest, "--selector");
 				const urls = positionalArgs(rest, new Set(["--selector"]));
 				if (!urls.length) {
-					process.stderr.write("Usage: lsc browse read-urls <url1> <url2> ...\n");
+					process.stderr.write(`Usage: ${COMMAND_NAME} browse read-urls <url1> <url2> ...\n`);
 					return 2;
 				}
 				const pages = await browser.readUrls(urls, { selector: sel });
@@ -138,7 +146,7 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 			case "snapshot": {
 				const url = positionalArgs(rest, new Set())[0];
 				if (!url) {
-					process.stderr.write("Usage: lsc browse snapshot <url> [--all]\n");
+					process.stderr.write(`Usage: ${COMMAND_NAME} browse snapshot <url> [--all]\n`);
 					return 2;
 				}
 				const snap = await browser.withTab(url, (p) => p.snapshot({ interactive: !hasFlag(rest, "--all") }));
@@ -149,13 +157,14 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 				const out = flagValue(rest, "--out");
 				const url = positionalArgs(rest, new Set(["--out"]))[0];
 				if (!url) {
-					process.stderr.write("Usage: lsc browse shot <url> [--annotate] [--full-page] --out <file.png>\n");
+					process.stderr.write(`Usage: ${COMMAND_NAME} browse shot <url> [--annotate] [--full-page] --out <file.png>\n`);
 					return 2;
 				}
 				const shot = await browser.withTab(url, (p) =>
 					p.screenshot({ annotate: hasFlag(rest, "--annotate"), fullPage: hasFlag(rest, "--full-page") }),
 				);
 				if (out) {
+					mkdirSync(dirname(out), { recursive: true });
 					writeFileSync(out, Buffer.from(shot.base64, "base64"));
 					process.stdout.write(`${JSON.stringify({ saved: out, marks: shot.marks ?? 0 })}\n`);
 				} else {
@@ -164,11 +173,11 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 				return 0;
 			}
 			default:
-				process.stderr.write(`Unknown browse subcommand '${sub}'. Run 'lsc --help'.\n`);
+				process.stderr.write(`Unknown browse subcommand '${sub}'. Run '${COMMAND_NAME} --help'.\n`);
 				return 2;
 		}
 	} catch (err) {
-		process.stderr.write(`lsc browse error: ${err instanceof Error ? err.message : String(err)}\n`);
+		process.stderr.write(`${COMMAND_NAME} browse error: ${err instanceof Error ? err.message : String(err)}\n`);
 		return 1;
 	} finally {
 		process.off("SIGINT", interrupt);
@@ -211,7 +220,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 				if (rest[i] === "--connector") continue;
 				const value = rest[i] === "--tools" ? rest[++i] : undefined;
 				if (scoped || (value !== "computer" && value !== "browse" && value !== "both")) {
-					process.stderr.write("Usage: lsc mcp [--tools computer|browse|both] [--connector]\n");
+					process.stderr.write(`Usage: ${COMMAND_NAME} mcp [--tools computer|browse|both] [--connector]\n`);
 					return 2;
 				}
 				tools = value;
@@ -242,15 +251,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 		case "open": {
 			const app = positionalArgs(rest, new Set())[0];
 			if (!app) {
-				process.stderr.write("Usage: lsc open <app> [--reuse]\n");
+				process.stderr.write(`Usage: ${COMMAND_NAME} open <app> [--reuse]\n`);
 				return 2;
 			}
 			return runSingleComputerVerb("open", { app, ...(hasFlag(rest, "--reuse") ? { new_window: false } : {}) });
 		}
 		case "snapshot": {
-			const win = positionalArgs(rest, new Set(["--depth", "--max", "--query"]))[0];
-			if (!win) {
-				process.stderr.write("Usage: lsc snapshot <window-id> [--annotate] [--screenshot] [--depth <n>] [--max <n>] [--query <text>]\n");
+			const win = parseWindowId(positionalArgs(rest, new Set(["--depth", "--max", "--query"]))[0]);
+			if (win === undefined) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} snapshot <window-id> [--annotate] [--screenshot] [--depth <n>] [--max <n>] [--query <text>]\n`);
 				return 2;
 			}
 			const depth = flagValue(rest, "--depth");
@@ -258,7 +267,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 			const query = flagValue(rest, "--query");
 			const annotate = hasFlag(rest, "--annotate");
 			return runSingleComputerVerb("snapshot", {
-				window: Number(win),
+				window: win,
 				...(annotate ? { screenshot: true, annotate: true } : hasFlag(rest, "--screenshot") ? { screenshot: true } : {}),
 				...(depth ? { depth: Number(depth) } : {}),
 				...(max ? { max_elements: Number(max) } : {}),
@@ -267,44 +276,45 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 		}
 		case "find": {
 			const pos = positionalArgs(rest, new Set(["--role"]));
-			if (pos.length < 2) {
-				process.stderr.write("Usage: lsc find <window-id> <text> [--role <role>]\n");
+			const win = parseWindowId(pos[0]);
+			if (win === undefined || pos.length < 2) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} find <window-id> <text> [--role <role>]\n`);
 				return 2;
 			}
 			const role = flagValue(rest, "--role");
-			return runSingleComputerVerb("find", { window: Number(pos[0]), text: pos[1], ...(role ? { role } : {}) });
+			return runSingleComputerVerb("find", { window: win, text: pos[1], ...(role ? { role } : {}) });
 		}
 		case "click": {
-			const win = flagValue(rest, "--window");
+			const win = parseWindowId(flagValue(rest, "--window"));
 			const text = flagValue(rest, "--text") ?? flagValue(rest, "--label");
 			const role = flagValue(rest, "--role");
 			const pos = positionalArgs(rest, new Set(["--window", "--text", "--label", "--role"]))[0];
-			const args = win && text ? { window: Number(win), text, ...(role ? { role } : {}) } : pos ? { ref: pos } : undefined;
+			const args = win !== undefined && text ? { window: win, text, ...(role ? { role } : {}) } : !hasFlag(rest, "--window") && pos ? { ref: pos } : undefined;
 			if (!args) {
-				process.stderr.write("Usage: lsc click <ref> | lsc click --window <id> --text <label>\n");
+				process.stderr.write(`Usage: ${COMMAND_NAME} click <ref> | ${COMMAND_NAME} click --window <id> --text <label>\n`);
 				return 2;
 			}
 			return runSingleComputerVerb("click", args);
 		}
 		case "type": {
-			const win = flagValue(rest, "--window");
+			const win = parseWindowId(flagValue(rest, "--window"));
 			const label = flagValue(rest, "--label");
 			const ref = flagValue(rest, "--ref");
 			const text = flagValue(rest, "--text");
-			if (!text || (!ref && !(win && label))) {
-				process.stderr.write("Usage: lsc type --window <id> --label <label> --text <value>\n");
+			if (!text || (!ref && !(win !== undefined && label))) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} type --window <id> --label <label> --text <value>\n`);
 				return 2;
 			}
 			const clear = hasFlag(rest, "--clear");
 			return runSingleComputerVerb(clear ? "set_value" : "type", {
-				...(ref ? { ref } : { window: Number(win), label }),
+				...(ref ? { ref } : { window: win, label }),
 				...(clear ? { value: text } : { text }),
 			});
 		}
 		case "wait-for": {
-			const win = positionalArgs(rest, new Set(["--text", "--label", "--query", "--role", "--timeout"]))[0];
-			if (!win) {
-				process.stderr.write("Usage: lsc wait-for <window-id> [--text <text>] [--query <q>] [--role <role>] [--gone] [--timeout <ms>]\n");
+			const win = parseWindowId(positionalArgs(rest, new Set(["--text", "--label", "--query", "--role", "--timeout"]))[0]);
+			if (win === undefined) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} wait-for <window-id> [--text <text>] [--query <q>] [--role <role>] [--gone] [--timeout <ms>]\n`);
 				return 2;
 			}
 			const text = flagValue(rest, "--text") ?? flagValue(rest, "--label");
@@ -312,7 +322,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 			const role = flagValue(rest, "--role");
 			const timeout = flagValue(rest, "--timeout");
 			return runSingleComputerVerb("wait_for", {
-				window: Number(win),
+				window: win,
 				...(text ? { text } : {}),
 				...(query ? { query } : {}),
 				...(role ? { role } : {}),
@@ -322,26 +332,26 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 		}
 		case "shot": {
 			const out = flagValue(rest, "--out");
-			const win = positionalArgs(rest, new Set(["--out"]))[0];
-			if (!win) {
-				process.stderr.write("Usage: lsc shot <window-id> [--annotate] [--out <file.png>]\n");
+			const win = parseWindowId(positionalArgs(rest, new Set(["--out"]))[0]);
+			if (win === undefined) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} shot <window-id> [--annotate] [--out <file.png>]\n`);
 				return 2;
 			}
-			return runSingleComputerVerb("shot", { window: Number(win), ...(hasFlag(rest, "--annotate") ? { annotate: true } : {}) }, out);
+			return runSingleComputerVerb("shot", { window: win, ...(hasFlag(rest, "--annotate") ? { annotate: true } : {}) }, out);
 		}
 		case "close": {
-			const win = positionalArgs(rest, new Set())[0];
-			if (!win) {
-				process.stderr.write("Usage: lsc close <window-id>\n");
+			const win = parseWindowId(positionalArgs(rest, new Set())[0]);
+			if (win === undefined) {
+				process.stderr.write(`Usage: ${COMMAND_NAME} close <window-id>\n`);
 				return 2;
 			}
-			return runSingleComputerVerb("close", { window: Number(win) });
+			return runSingleComputerVerb("close", { window: win });
 		}
 		case "call": {
 			const verb = rest[0];
 			const jsonStr = rest[1] ?? "{}";
 			if (!verb) {
-				process.stderr.write("Usage: lsc call <verb> '<json-args>'\n");
+				process.stderr.write(`Usage: ${COMMAND_NAME} call <verb> '<json-args>'\n`);
 				return 2;
 			}
 			let parsed: Record<string, unknown>;

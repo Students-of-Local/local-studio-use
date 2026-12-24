@@ -1,12 +1,13 @@
 {
-	"name": "local-studio-computer",
+	"name": "local-studio-use",
 	"version": "2.0.0",
-	"description": "Local Studio Computer (lsc): background OS computer use and zero-extension browser control for agents",
+	"description": "Local Studio Use (lsu): background OS computer use and zero-extension browser control for agents",
 	"license": "AGPL-3.0",
 	"type": "module",
 	"bin": {
-		"lsc": "./dist/index.js",
-		"local-studio-computer-cli": "./dist/index.js"
+		"lsu": "./dist/index.js",
+		"local-studio-use": "./dist/index.js",
+		"lsc": "./dist/index.js"
 	},
 	"files": [
 		"dist",

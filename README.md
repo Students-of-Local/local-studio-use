@@ -3,7 +3,7 @@
 [![CI](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml/badge.svg?branch=main)](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-Local Studio Computer is a command line tool for background desktop work and private browser sessions. Use [`lsc`](lsc/README.md) for both. It launches Chromium with a temporary profile and needs no browser extension. Desktop work uses the native helper in [`hands/`](hands/).
+Local Studio Use (`lsu`) is a single command line tool and MCP server for background desktop work and private browser sessions. Use [`lsu`](lsc/README.md) for both. It launches Ardia or Chromium with a temporary profile and needs no browser extension. Desktop work uses the native helper in [`hands/`](hands/). For search, crawl, and archive work, use Local Studio Search (`lss`, also known as Magnus).
 
 ## Start from source
 
@@ -17,7 +17,7 @@ node dist/index.js doctor
 node dist/index.js browse read https://example.org
 ```
 
-Use `lsc grant` for the Mac permission assistant. [The CLI guide](lsc/README.md) covers the REPL, access modes and connecting an MCP client.
+Use `lsu grant` for the Mac permission assistant. [The CLI guide](lsc/README.md) covers the REPL, access modes and connecting an MCP client.
 
 ## Checks
 

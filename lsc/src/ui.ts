@@ -33,5 +33,5 @@ export const sym = {
 };
 
 export function banner(title: string): string {
-	return `${c.cobalt("●")} ${c.bold("Local Studio Computer")} ${c.dim(title)}`;
+	return `${c.cobalt("●")} ${c.bold("Local Studio Use")} ${c.dim(title)}`;
 }

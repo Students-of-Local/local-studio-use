@@ -8,6 +8,7 @@ import {
 	COMPUTER_STOP_TOOL,
 	type CallResult,
 	LocalComputer,
+	MCP_SERVER_NAME,
 	PREFIX,
 } from "./computer.ts";
 import { OUTPUT_CAP, capJson, capOutput } from "./output-cap.ts";
@@ -59,14 +60,28 @@ const BROWSE_TOOLS = [
 		},
 	},
 	{
+		name: "browse_navigate",
+		description: "Navigate an open background browser tab to a new URL and return its final url and title.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab id (defaults to the last tab opened by this session)." },
+				url: { type: "string", description: "URL to navigate to." },
+			},
+			required: ["url"],
+			additionalProperties: false,
+		},
+	},
+	{
 		name: "browse_snapshot",
-		description: "Capture an interactive DOM snapshot with stable @eN refs and automatic diffs since the last snapshot.",
+		description: "Capture an interactive DOM snapshot with stable @eN refs and optional diffs since the last snapshot.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				tab: { type: "string", description: "Tab id (defaults to the last tab opened by this session)." },
 				interactive: { type: "boolean", description: "Only interactive elements (default true)." },
 				max: { type: "number", description: "Max elements (default 200)." },
+				diff: { type: "boolean", description: "Return only changes since the previous snapshot on this tab." },
 			},
 			additionalProperties: false,
 		},
@@ -104,6 +119,48 @@ const BROWSE_TOOLS = [
 				value: { type: "string", description: "Text value to enter." },
 			},
 			required: ["target", "value"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "browse_select",
+		description: "Select an option in a <select> dropdown by @eN ref, label, or CSS selector.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab id (defaults to the last tab opened by this session)." },
+				target: { type: "string", description: "@eN ref, label, or CSS selector for the <select>." },
+				option: { type: "string", description: "Visible option text or value." },
+			},
+			required: ["target", "option"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "browse_press",
+		description: "Press a keyboard key (such as Enter, Escape, Tab, or ArrowDown) inside a browser tab.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab id (defaults to the last tab opened by this session)." },
+				key: { type: "string", description: "Key name to press." },
+			},
+			required: ["key"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "browse_wait_for",
+		description: "Wait for a CSS selector or page text to appear (or disappear with gone=true) in a browser tab.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab id (defaults to the last tab opened by this session)." },
+				target: { type: "string", description: "CSS selector or text to wait for." },
+				gone: { type: "boolean", description: "Wait until the selector or text disappears." },
+				timeout_ms: { type: "number", description: "Timeout in milliseconds (default 5000)." },
+			},
+			required: ["target"],
 			additionalProperties: false,
 		},
 	},
@@ -168,7 +225,7 @@ function validateBrowse(name: string, args: Record<string, unknown>): void {
 			: typeof value === type;
 		if (!valid || (key === "tab" && !(value as string).trim())) throw new Error("Invalid " + key);
 	}
-	if ("url" in args && "tab" in args) throw new Error("Choose a URL or a tab");
+	if (name === "browse_read" && "url" in args && "tab" in args) throw new Error("Choose a URL or a tab");
 }
 
 function capCallResult(result: CallResult): CallResult {
@@ -192,7 +249,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 
 	const server = new Server(
 		{
-			name: opts.connector ? "local-studio-connector" : "local-studio-computer",
+			name: opts.connector ? "local-studio-connector" : MCP_SERVER_NAME,
 			version: opts.version ?? "2.0.0",
 		},
 		{
@@ -213,7 +270,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			const nativeTools = await computer.ready();
 			tools.push({
 				name: COMPUTER_STATUS_TOOL,
-				description: "Check whether Local Studio Computer is ready and whether OS permissions are granted.",
+				description: "Check whether Local Studio Use is ready and whether OS permissions are granted.",
 				inputSchema: { type: "object", properties: {}, additionalProperties: false },
 			});
 			tools.push({
@@ -297,13 +354,20 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 						});
 						return { content: [{ type: "text", text: wrapUntrusted(capJson(pages)) }] };
 					}
+					case "browse_navigate": {
+						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
+						const nav = await page.goto(String(args.url ?? "about:blank"));
+						return { content: [{ type: "text", text: JSON.stringify({ tab: page.targetId, ...nav }) }] };
+					}
 					case "browse_snapshot": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						const snap = await page.snapshot({
 							interactive: typeof args.interactive === "boolean" ? args.interactive : true,
 							max: typeof args.max === "number" ? args.max : 200,
 						});
-						return { content: [{ type: "text", text: capOutput(wrapUntrusted(snap.text)) }] };
+						const body = args.diff ? snap.diff : snap.text;
+						const header = `${snap.title} (${snap.url})`;
+						return { content: [{ type: "text", text: capOutput(wrapUntrusted(body ? `${header}\n\n${body}` : header)) }] };
 					}
 					case "browse_form": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
@@ -319,6 +383,24 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						await page.fill(String(args.target ?? ""), String(args.value ?? ""));
 						return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+					}
+					case "browse_select": {
+						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
+						const res = await page.select(String(args.target ?? ""), String(args.option ?? ""));
+						return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...res }) }] };
+					}
+					case "browse_press": {
+						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
+						await page.press(String(args.key ?? ""));
+						return { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] };
+					}
+					case "browse_wait_for": {
+						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
+						const res = await page.waitFor(String(args.target ?? ""), {
+							gone: Boolean(args.gone),
+							timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
+						});
+						return { content: [{ type: "text", text: JSON.stringify(res) }] };
 					}
 					case "browse_shot": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);

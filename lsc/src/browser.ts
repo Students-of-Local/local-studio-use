@@ -18,10 +18,13 @@ const LINUX_ARDIA = "/usr/lib/ardia/ardia";
 export function findChromiumBinaries(
 	platform = process.platform,
 	available = existsSync,
-	envBin = process.env.LSC_BROWSER_BIN,
+	envBin = process.env.LSU_BROWSER_BIN ?? process.env.LSC_BROWSER_BIN,
 ): BrowserCandidate[] {
 	const found: BrowserCandidate[] = [];
-	if (envBin && available(envBin)) found.push({ name: "LSC_BROWSER_BIN", path: envBin });
+	if (envBin && available(envBin)) {
+		const envName = process.env.LSU_BROWSER_BIN && envBin === process.env.LSU_BROWSER_BIN ? "LSU_BROWSER_BIN" : "LSC_BROWSER_BIN";
+		found.push({ name: envName, path: envBin });
+	}
 
 	const home = homedir();
 	const candidates: BrowserCandidate[] =
@@ -97,15 +100,20 @@ class CdpConnection {
 	private ws: WebSocket;
 	private nextId = 1;
 	private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+	private eventListeners = new Set<(method: string, params: Record<string, unknown>, sessionId?: string) => void>();
 	private closed = false;
 
 	private constructor(ws: WebSocket) {
 		this.ws = ws;
 		ws.on("message", (raw) => {
-			let msg: { id?: number; result?: unknown; error?: { message?: string } };
+			let msg: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: unknown; error?: { message?: string } };
 			try {
 				msg = JSON.parse(raw.toString());
 			} catch {
+				return;
+			}
+			if (typeof msg.method === "string") {
+				for (const fn of this.eventListeners) fn(msg.method, msg.params ?? {}, msg.sessionId);
 				return;
 			}
 			if (typeof msg.id !== "number") return;
@@ -128,6 +136,10 @@ class CdpConnection {
 
 	onDisconnect(fn: () => void): void {
 		this.ws.once("close", fn);
+	}
+
+	onEvent(fn: (method: string, params: Record<string, unknown>, sessionId?: string) => void): void {
+		this.eventListeners.add(fn);
 	}
 
 	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
@@ -160,7 +172,13 @@ class CdpConnection {
 			this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
 			const payload: Record<string, unknown> = { id, method, params };
 			if (sessionId) payload.sessionId = sessionId;
-			this.ws.send(JSON.stringify(payload));
+			try {
+				this.ws.send(JSON.stringify(payload));
+			} catch (err) {
+				this.pending.delete(id);
+				clearTimeout(timer);
+				reject(err instanceof Error ? err : new Error("CDP send failed"));
+			}
 		});
 	}
 
@@ -205,6 +223,28 @@ export interface FormField {
 	required: boolean;
 	options?: string[];
 }
+
+const DEEP_DOM_HELPERS = `
+const queryAllDeep = (root, sel) => {
+	const out = [];
+	const visit = (node) => {
+		if (!node || typeof node.querySelectorAll !== 'function') return;
+		for (const el of node.querySelectorAll(sel)) out.push(el);
+		for (const el of node.querySelectorAll('*')) {
+			if (el.shadowRoot) visit(el.shadowRoot);
+		}
+	};
+	visit(root);
+	return out;
+};
+const findLabel = (el) => {
+	const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+	const byFor = el.id && root && typeof root.querySelector === 'function'
+		? root.querySelector('label[for="' + CSS.escape(el.id) + '"]')
+		: null;
+	return byFor || el.closest('label');
+};
+`;
 
 /** Target-bound zero-extension browser tab with Ardia-style ergonomic helpers. */
 export class ZeroExtPage {
@@ -263,11 +303,23 @@ export class ZeroExtPage {
 		const sel = opts.selector !== undefined ? JSON.stringify(opts.selector) : "null";
 		const max = opts.maxChars ?? 30_000;
 		const text = await this.eval<string>(`(() => {
-			const root = ${sel} !== null ? document.querySelector(${sel}) :
-				document.querySelector('main, article, [role="main"]') || document.body;
+			const clean = (el) => (el.innerText ?? '').replace(/\\n{3,}/g, '\\n\\n').trim();
+			const visible = (el) => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+			if (${sel} !== null) {
+				const root = document.querySelector(${sel});
+				if (!root) throw new Error("No matching page content");
+				if (!visible(root)) return "";
+				return clean(root).slice(0, ${max});
+			}
+			for (const candidate of document.querySelectorAll('main, article, [role="main"]')) {
+				if (!visible(candidate)) continue;
+				const txt = clean(candidate);
+				if (txt) return txt.slice(0, ${max});
+			}
+			const root = document.body;
 			if (!root) throw new Error("No matching page content");
-			if (!root.getClientRects().length || getComputedStyle(root).visibility === "hidden") return "";
-			return (root.innerText ?? '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, ${max});
+			if (!visible(root)) return "";
+			return clean(root).slice(0, ${max});
 		})()`);
 		return text;
 	}
@@ -277,25 +329,26 @@ export class ZeroExtPage {
 		const interactiveOnly = opts.interactive ?? true;
 		const max = opts.max ?? 200;
 		const res = await this.eval<{ url: string; title: string; refs: { ref: string; role: string; name: string; value?: string }[] }>(`(() => {
+			${DEEP_DOM_HELPERS}
 			const sel = ${interactiveOnly}
 				? 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]'
 				: 'h1, h2, h3, a[href], button, input, textarea, select, label, [role]';
-			const els = [...document.querySelectorAll(sel)];
+			const els = queryAllDeep(document, sel);
 			const refs = [];
-			const ids = globalThis.__lscIds ??= new WeakMap();
-			globalThis.__lscNext ??= ${this.nextRef};
-			for (const old of document.querySelectorAll('[data-lsc-ref]')) old.removeAttribute('data-lsc-ref');
+			const ids = globalThis.__lsuIds ??= new WeakMap();
+			globalThis.__lsuNext ??= ${this.nextRef};
+			for (const old of queryAllDeep(document, '[data-lsu-ref]')) old.removeAttribute('data-lsu-ref');
 			for (const el of els) {
 				if (refs.length >= ${max}) break;
 				const r = el.getBoundingClientRect();
 				if (r.width < 2 || r.height < 2) continue;
 				const style = getComputedStyle(el);
 				if (style.visibility === 'hidden' || style.display === 'none') continue;
-				const ref = ids.get(el) ?? '@e' + (++globalThis.__lscNext);
+				const ref = ids.get(el) ?? '@e' + (++globalThis.__lsuNext);
 				ids.set(el, ref);
-				el.setAttribute('data-lsc-ref', ref);
+				el.setAttribute('data-lsu-ref', ref);
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
-				const labelEl = el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : el.closest('label');
+				const labelEl = findLabel(el);
 				const name = (el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 				const val = (el.type !== 'password' && 'value' in el && typeof el.value === 'string' && el.value) ? el.value.slice(0, 120) : undefined;
 				refs.push({ ref, role, name, value: val });
@@ -318,12 +371,13 @@ export class ZeroExtPage {
 	async form(): Promise<FormField[]> {
 		await this.snapshot({ interactive: true });
 		return this.eval<FormField[]>(`(() => {
+			${DEEP_DOM_HELPERS}
 			const out = [];
-			for (const el of document.querySelectorAll('input, textarea, select')) {
+			for (const el of queryAllDeep(document, 'input, textarea, select')) {
 				const r = el.getBoundingClientRect();
 				if (r.width < 2 || r.height < 2) continue;
-				const ref = el.getAttribute('data-lsc-ref') || '';
-				const labelEl = el.id ? document.querySelector('label[for="' + CSS.escape(el.id) + '"]') : el.closest('label');
+				const ref = el.getAttribute('data-lsu-ref') || '';
+				const labelEl = findLabel(el);
 				const label = (el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
 				const options = el.tagName === 'SELECT' ? [...el.options].map(o => o.textContent.trim()) : undefined;
 				out.push({
@@ -364,21 +418,22 @@ export class ZeroExtPage {
 	/** Clicks by `@eN` ref, CSS selector, or visible text label. */
 	async click(target: string): Promise<{ clicked: string }> {
 		const res = await this.eval<{ ok: boolean; desc?: string; err?: string }>(`(() => {
+			${DEEP_DOM_HELPERS}
 			const t = ${JSON.stringify(target)};
 			if (!t.trim()) return { ok:false, err:'A target is required' };
-			const hits = t.startsWith('@e') ? [...document.querySelectorAll('[data-lsc-ref]')].filter(e=>e.getAttribute('data-lsc-ref') === t && globalThis.__lscIds?.get(e) === t) : [];
+			const hits = t.startsWith('@e') ? queryAllDeep(document, '[data-lsu-ref]').filter(e=>e.getAttribute('data-lsu-ref') === t && globalThis.__lsuIds?.get(e) === t) : [];
 			let el = hits.length === 1 ? hits[0] : null;
 			if (t.startsWith('@e') && !el) return { ok:false, err:'Stale reference. Take a fresh snapshot.' };
 			if (!el && !t.startsWith('@e')) {
 				try {
-					const matches = document.querySelectorAll(t);
+					const matches = queryAllDeep(document, t);
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
 					el = matches[0];
 				} catch {}
 			}
 			if (!el) {
 				const needle = t.toLowerCase();
-				const cands = [...document.querySelectorAll('button, a, [role="button"], [role="link"], [role="tab"], input[type="submit"], input[type="button"], label')];
+				const cands = queryAllDeep(document, 'button, a, [role="button"], [role="link"], [role="tab"], input[type="submit"], input[type="button"], label');
 				const matching = cands.filter(e => (e.innerText || e.getAttribute('aria-label') || e.value || '').trim().toLowerCase() === needle);
 				if (matching.length > 1) return {ok:false, err:'Ambiguous label'};
 				el = matching[0];
@@ -396,23 +451,24 @@ export class ZeroExtPage {
 	/** Fills an input/textarea by `@eN` ref, CSS selector, or label/placeholder (React/Vue/native compatible). */
 	async fill(target: string, value: string): Promise<{ filled: string; value: string }> {
 		const res = await this.eval<{ ok: boolean; desc?: string; value?: string; err?: string }>(`(() => {
+			${DEEP_DOM_HELPERS}
 			const t = ${JSON.stringify(target)};
 			const val = ${JSON.stringify(value)};
 			if (!t.trim()) return { ok:false, err:'A target is required' };
-			const hits = t.startsWith('@e') ? [...document.querySelectorAll('[data-lsc-ref]')].filter(e=>e.getAttribute('data-lsc-ref') === t && globalThis.__lscIds?.get(e) === t) : [];
+			const hits = t.startsWith('@e') ? queryAllDeep(document, '[data-lsu-ref]').filter(e=>e.getAttribute('data-lsu-ref') === t && globalThis.__lsuIds?.get(e) === t) : [];
 			let el = hits.length === 1 ? hits[0] : null;
 			if (t.startsWith('@e') && !el) return { ok:false, err:'Stale reference. Take a fresh snapshot.' };
 			if (!el && !t.startsWith('@e')) {
 				try {
-					const matches = document.querySelectorAll(t);
+					const matches = queryAllDeep(document, t);
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
 					el = matches[0];
 				} catch {}
 			}
 			if (!el) {
 				const needle = t.toLowerCase();
-				for (const inp of document.querySelectorAll('input, textarea, [contenteditable="true"]')) {
-					const lbl = inp.id ? document.querySelector('label[for="' + CSS.escape(inp.id) + '"]')?.innerText : inp.closest('label')?.innerText;
+				for (const inp of queryAllDeep(document, 'input, textarea, [contenteditable="true"]')) {
+					const lbl = findLabel(inp)?.innerText;
 					const hay = [lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous field'}; el = inp; }
 				}
@@ -447,17 +503,28 @@ export class ZeroExtPage {
 
 	async select(target: string, optionText: string): Promise<{ selected: string }> {
 		const res = await this.eval<{ ok: boolean; selected?: string; err?: string }>(`(() => {
+			${DEEP_DOM_HELPERS}
 			const t = ${JSON.stringify(target)};
 			const want = ${JSON.stringify(optionText)}.toLowerCase();
 			if (!t.trim()) return { ok:false, err:'A target is required' };
-			const hits = t.startsWith('@e') ? [...document.querySelectorAll('[data-lsc-ref]')].filter(e=>e.getAttribute('data-lsc-ref') === t && globalThis.__lscIds?.get(e) === t) : [];
+			const hits = t.startsWith('@e') ? queryAllDeep(document, '[data-lsu-ref]').filter(e=>e.getAttribute('data-lsu-ref') === t && globalThis.__lsuIds?.get(e) === t) : [];
 			let el = hits.length === 1 ? hits[0] : null;
 			if (t.startsWith('@e') && !el) return { ok:false, err:'Stale reference. Take a fresh snapshot.' };
-			if (!el) { try {
-					const matches = document.querySelectorAll(t);
+			if (!el) {
+				try {
+					const matches = queryAllDeep(document, t);
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
 					el = matches[0];
-				} catch {} }
+				} catch {}
+			}
+			if (!el) {
+				const needle = t.toLowerCase();
+				for (const sel of queryAllDeep(document, 'select')) {
+					const lbl = findLabel(sel)?.innerText;
+					const hay = [lbl, sel.getAttribute('aria-label'), sel.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous select'}; el = sel; }
+				}
+			}
 			if (!el || el.tagName !== 'SELECT') return { ok: false, err: 'Select not found: ' + t };
 			const options = [...el.options].filter(o => o.textContent.trim().toLowerCase() === want || o.value.toLowerCase() === want);
 			const opt = options[0];
@@ -497,21 +564,29 @@ export class ZeroExtPage {
 	/** Captures PNG screenshot, optionally overlaying Local Studio cobalt Set-of-Marks badges cleanly. */
 	async screenshot(opts: { annotate?: boolean; path?: string; fullPage?: boolean } = {}): Promise<{ base64: string; path?: string; marks?: number }> {
 		let marks = 0;
+		const fullPage = Boolean(opts.fullPage);
 		if (opts.annotate) {
 			await this.snapshot({ interactive: true });
 			marks = await this.eval<number>(`(() => {
-				document.getElementById('__lsc_som_layer')?.remove();
+				${DEEP_DOM_HELPERS}
+				document.getElementById('__lsu_som_layer')?.remove();
+				const full = ${fullPage};
 				const layer = document.createElement('div');
-				layer.id = '__lsc_som_layer';
-				layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+				layer.id = '__lsu_som_layer';
+				layer.style.cssText = full
+					? 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;'
+					: 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
 				let count = 0;
-				for (const el of document.querySelectorAll('[data-lsc-ref]')) {
+				for (const el of queryAllDeep(document, '[data-lsu-ref]')) {
 					if (count >= 60) break;
 					const r = el.getBoundingClientRect();
-					if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue;
-					const ref = el.getAttribute('data-lsc-ref').replace('@e', '');
+					if (r.width < 4 || r.height < 4) continue;
+					if (!full && (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth)) continue;
+					const ref = el.getAttribute('data-lsu-ref').replace('@e', '');
+					const left = full ? r.left + window.scrollX : r.left;
+					const top = full ? r.top + window.scrollY : r.top;
 					const box = document.createElement('div');
-					box.style.cssText = 'position:fixed;left:' + r.left + 'px;top:' + r.top + 'px;width:' + r.width + 'px;height:' + r.height + 'px;border:1.5px solid rgba(52,107,241,0.85);box-sizing:border-box;border-radius:3px;';
+					box.style.cssText = 'position:' + (full ? 'absolute' : 'fixed') + ';left:' + left + 'px;top:' + top + 'px;width:' + r.width + 'px;height:' + r.height + 'px;border:1.5px solid rgba(52,107,241,0.85);box-sizing:border-box;border-radius:3px;';
 					const badge = document.createElement('span');
 					badge.textContent = ref;
 					badge.style.cssText = 'position:absolute;left:-1px;top:-1px;background:#346BF1;color:#fff;font:700 11px/1 ui-monospace,monospace;padding:2px 4px;border-radius:3px;border:1px solid #fff;';
@@ -526,7 +601,7 @@ export class ZeroExtPage {
 		try {
 			const res = await this.cdp.send<{ data: string }>("Page.captureScreenshot", {
 				format: "png",
-				captureBeyondViewport: Boolean(opts.fullPage),
+				captureBeyondViewport: fullPage,
 			});
 			if (opts.path) {
 				mkdirSync(join(opts.path, ".."), { recursive: true });
@@ -535,7 +610,7 @@ export class ZeroExtPage {
 			return { base64: res.data, path: opts.path, marks: opts.annotate ? marks : undefined };
 		} finally {
 			if (opts.annotate) {
-				await this.eval("document.getElementById('__lsc_som_layer')?.remove()").catch(() => {});
+				await this.eval("document.getElementById('__lsu_som_layer')?.remove()").catch(() => {});
 			}
 		}
 	}
@@ -562,6 +637,7 @@ export class ZeroExtBrowser {
 	private spawned?: ChildProcess;
 	private profileDir?: string;
 	private openedPages = new Map<string, ZeroExtPage>();
+	private sessionToTarget = new Map<string, string>();
 	private order = 0;
 	private sequence = new Map<string, number>();
 	private pendingCleanup = new Set<() => Promise<void>>();
@@ -572,7 +648,7 @@ export class ZeroExtBrowser {
 
 	private async launch(): Promise<CdpConnection> {
 		const bin = findChromiumBinaries()[0];
-		if (!bin) throw new Error("No Chromium browser found. Set LSC_BROWSER_BIN or use the native helper.");
+		if (!bin) throw new Error("No Chromium browser found. Set LSU_BROWSER_BIN or use the native helper.");
 		// An executable alias can point into Ardia.app, or Ardia.app can itself
 		// point to a versioned bundle. Keep the recognized path on the child.
 		const executable = [realpathSync(bin.path), bin.path].find(path =>
@@ -581,7 +657,7 @@ export class ZeroExtBrowser {
 		const macArdia = executable.endsWith(MAC_ARDIA);
 		const port = macArdia ? await loopbackPort() : 0;
 		if (this.closed) throw new Error("Browser session closed");
-		const profile = mkdtempSync(join(tmpdir(), "lsc-browser-"));
+		const profile = mkdtempSync(join(tmpdir(), "lsu-browser-"));
 		this.profileDir = profile;
 		const sessionArgs = macArdia ? [
 			"--background", "--safe-mode", "--no-ipc", "--no-onboarding", "--data-dir", profile,
@@ -592,7 +668,7 @@ export class ZeroExtBrowser {
 			"--disable-features=CalculateNativeWinOcclusion,MacWebContentsOcclusion",
 		] : ["--remote-debugging-port=0", "--user-data-dir=" + profile];
 		const child = spawn(executable, [
-			...sessionArgs, "--headless=new",
+			...sessionArgs, "--headless=new", "--window-size=1280,800",
 			"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
 			"--disable-background-networking", "about:blank",
 		], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
@@ -621,6 +697,16 @@ export class ZeroExtBrowser {
 			throw new Error("Browser exited during startup");
 		}
 		const connection = this.connected;
+		connection.onEvent((method, params, sessionId) => {
+			if (method !== "Target.detachedFromTarget" && method !== "Target.targetCrashed") return;
+			const sid = typeof params.sessionId === "string" ? params.sessionId : sessionId;
+			const tid = typeof params.targetId === "string" ? params.targetId : sid ? this.sessionToTarget.get(sid) : undefined;
+			if (sid) this.sessionToTarget.delete(sid);
+			if (tid) {
+				this.openedPages.delete(tid);
+				this.sequence.delete(tid);
+			}
+		});
 		connection.onDisconnect(() => {
 			if (connection === this.connected) void this.reset().catch(() => {});
 		});
@@ -661,13 +747,18 @@ export class ZeroExtBrowser {
 		try {
 			signal?.throwIfAborted();
 			const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+			this.sessionToTarget.set(sessionId, targetId);
 			const session = cdp.session(sessionId);
-			const page = new ZeroExtPage(targetId, session, close);
+			const page = new ZeroExtPage(targetId, session, async () => {
+				this.sessionToTarget.delete(sessionId);
+				await close();
+			});
 			await page.init();
-			if (this.spawned?.spawnfile.endsWith(MAC_ARDIA)) {
-				// Give the hidden view a stable surface before navigation. No window activation.
+			const isArdia = Boolean(this.spawned?.spawnfile && (this.spawned.spawnfile.endsWith(MAC_ARDIA) || this.spawned.spawnfile === LINUX_ARDIA));
+			if (isArdia) {
+				// Give the hidden view a stable desktop surface before navigation on both macOS and Linux Ardia.
 				await session.send("Emulation.setDeviceMetricsOverride", {
-					width: 1024, height: 768, deviceScaleFactor: 1, mobile: false,
+					width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
 				});
 			}
 			if (targetUrl !== "about:blank") await page.goto(targetUrl);
@@ -783,6 +874,7 @@ export class ZeroExtBrowser {
 		}
 		this.connected?.close();
 		this.openedPages.clear();
+		this.sessionToTarget.clear();
 		this.sequence.clear();
 		this.pendingCleanup.clear();
 		if (this.profileDir) {
