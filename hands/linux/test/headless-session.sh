@@ -83,6 +83,10 @@ for r in /usr/libexec/at-spi2-registryd /usr/lib/at-spi2-registryd /usr/lib/at-s
 done
 sleep 0.5
 
+if ! python3 -c 'import gi' >/dev/null 2>&1 && [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import gi' >/dev/null 2>&1; then
+	PATH="/usr/bin:$PATH"
+	export PATH
+fi
 python3 "$here/fixture.py" --person >"$XDG_RUNTIME_DIR/person.log" 2>&1 &
 pids="$pids $!"
 sleep 1

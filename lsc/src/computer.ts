@@ -9,7 +9,8 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z, type ZodTypeAny } from "zod";
 
-export const COMMAND_NAME = "lsc";
+export const COMMAND_NAME = "lsu";
+export const MCP_SERVER_NAME = "local-studio-use";
 export const HANDS_COMMAND = "local-studio-computer";
 export const HANDS_BINARY = process.platform === "win32" ? `${HANDS_COMMAND}.exe` : HANDS_COMMAND;
 export const PREFIX = "computer_";
@@ -128,7 +129,7 @@ function whichBinary(name: string): string | undefined {
 }
 
 export function findHelper(): HelperFound | undefined {
-	const named = process.env.LOCAL_STUDIO_COMPUTER_BIN || process.env.LSC_HELPER;
+	const named = process.env.LSU_HELPER_BIN || process.env.LOCAL_STUDIO_USE_HELPER_BIN || process.env.LOCAL_STUDIO_COMPUTER_BIN || process.env.LSC_HELPER;
 	if (named) return existsSync(named) ? { path: named } : undefined;
 	const beside = dirname(process.argv[1] || process.execPath);
 	const home = homedir();
@@ -510,10 +511,10 @@ export class LocalComputer {
 			const blocked = grantsText(missing);
 			if (blocked) return blocked;
 			const answered = this.client.server ? ` (${this.client.server})` : "";
-			return `Local Studio Computer is ready: ${this.tools.length} computer_* tools via ${helper ? helperName(helper) : HANDS_COMMAND}${answered}. Background mode active.`;
+			return `Local Studio Use is ready: ${this.tools.length} computer_* tools via ${helper ? helperName(helper) : HANDS_COMMAND}${answered}. Background mode active.`;
 		}
 		if (!helper) {
-			return `Local Studio Computer helper (${HANDS_COMMAND}) is not installed. ${handsHowTo()}`;
+			return `Local Studio Use native helper (${HANDS_COMMAND}) is not installed. ${handsHowTo()}`;
 		}
 		return `${this.reason ?? `${helperName(helper)} is not running.`} Run '${COMMAND_NAME} doctor' to diagnose.`;
 	}

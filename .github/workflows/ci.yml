@@ -1,4 +1,4 @@
-name: Local Studio Computer
+name: Local Studio Use
 
 on:
   pull_request:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: lsc-${{ github.event_name }}-${{ github.ref }}
+  group: lsu-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

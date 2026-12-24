@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
-import { type CallResult, ComputerClient, findHelper, handsHowTo } from "./computer.ts";
+import { COMMAND_NAME, type CallResult, ComputerClient, findHelper, handsHowTo } from "./computer.ts";
 
 export interface ReplOptions {
 	code?: string;
@@ -105,7 +105,7 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		source = readFileSync(0, "utf8");
 	}
 	if (!source.trim()) {
-		process.stderr.write("lsc repl: pass -e <code>, -f <file>, or pipe code on stdin.\n");
+		process.stderr.write(`${COMMAND_NAME} repl: pass -e <code>, -f <file>, or pipe code on stdin.\n`);
 		return 2;
 	}
 
@@ -114,11 +114,20 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 	const abort = new AbortController();
 	const ensureComputer = async (): Promise<ComputerClient> => {
 		abort.signal.throwIfAborted();
-		if (!computerClient) {
+		if (!computerClient || computerClient.isStopped) {
+			computerClient?.close();
 			const helper = findHelper();
 			if (!helper) throw new Error("local-studio-computer helper not found. " + handsHowTo());
-			computerClient = new ComputerClient(helper.path, "local");
-			loading = computerClient.loadLocal(15_000);
+			const next = new ComputerClient(helper.path, "local");
+			computerClient = next;
+			loading = next.loadLocal(15_000).catch((err) => {
+				next.close();
+				if (computerClient === next) {
+					computerClient = undefined;
+					loading = undefined;
+				}
+				throw err;
+			});
 		}
 		await loading;
 		abort.signal.throwIfAborted();
@@ -258,7 +267,7 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		if (opts.json) {
 			process.stdout.write(`${JSON.stringify({ ok: false, error: msg, logs }, null, 2)}\n`);
 		} else {
-			process.stderr.write(`lsc repl error: ${msg}\n`);
+			process.stderr.write(`${COMMAND_NAME} repl error: ${msg}\n`);
 		}
 		return 1;
 	} finally {
