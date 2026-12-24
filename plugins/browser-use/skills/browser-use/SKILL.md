@@ -1,10 +1,10 @@
 ---
 name: browser-use
-description: Use when a task needs a live web page, a signed-in site, a form, a web app check, multiple browser tabs, a tab group or an isolated page script. Prefer search for public web queries.
+description: Local Studio Use (LSU) for Chromium sessions with tabs_context. Use when a task needs a live web page, a signed-in site, a form, a web app check, multiple browser tabs, a tab group or an isolated page script. Prefer search for public web queries.
 version: 1.4.2
 ---
 
-# Work in background Chromium tabs
+# Background Chromium tabs with Local Studio Use (LSU)
 
 1. Call `tabs_context` first. Check which tabs already exist and which is current (*).
    Stop and tell the user if the browser is disconnected. Never take over an earlier task's tab.
