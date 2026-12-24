@@ -1,9 +1,9 @@
 ---
 name: local-studio-browser
-description: Use when a task needs the user's browser, a signed-in page, a form, a screenshot, a web app or local server check, a lasting site change, a tab group, switching tabs or running a page script. For plain web search, prefer the search tool.
+description: Local Studio Use (LSU) for sessions with tabs_context. Use when a task needs the user's browser for signed-in pages, forms, screenshots, web app or local server checks, lasting site changes, tab groups, switching tabs or page scripts. Prefer search for public queries.
 ---
 
-# Work in background tabs
+# Background tabs with Local Studio Use (LSU)
 
 Call `tabs_context` first. It shows your group, your tabs, the current one (*) and news from the user.
 If disconnected, tell the user and stop. `status` adds site permissions. You work under the user's sign-in.
