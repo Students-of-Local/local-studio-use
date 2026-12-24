@@ -90,7 +90,7 @@ public enum PermissionHelper {
         public init(_ message: String) { self.message = message }
     }
 
-    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [--no-ui] [--target <path>]`.
+    /// Parses arguments after `local-studio-computer grant`: `[accessibility|screen-recording|all] [ssh|helper|<target>] [--no-ui|--status] [--target <path>]`.
     public static func parseGrantArgs(_ args: [String]) -> Result<GrantOptions, GrantArgError> {
         var scope: GrantScope?
         var noUI = false
@@ -99,10 +99,12 @@ public enum PermissionHelper {
         while i < args.count {
             let arg = args[i]
             switch arg {
-            case "--no-ui":
+            case "--no-ui", "--status":
                 noUI = true
             case "--target":
-                guard i + 1 < args.count, !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard targetPath == nil else { return .failure(GrantArgError("Choose one grant target.")) }
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("-"),
+                      !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return .failure(GrantArgError("--target requires a file path"))
                 }
                 targetPath = args[i + 1]
@@ -117,11 +119,64 @@ public enum PermissionHelper {
                 if scope != nil { return .failure(GrantArgError("multiple permission scopes given: \(arg)")) }
                 scope = .all
             default:
-                return .failure(GrantArgError("unknown grant option \(arg)"))
+                if arg.hasPrefix("-") {
+                    return .failure(GrantArgError("unknown grant option \(arg)"))
+                }
+                if targetPath == nil {
+                    targetPath = arg
+                } else {
+                    return .failure(GrantArgError("unknown grant option \(arg)"))
+                }
             }
             i += 1
         }
         return .success(GrantOptions(scope: scope ?? .all, noUI: noUI, targetPath: targetPath))
+    }
+
+    /// Resolves short target aliases (`ssh`, `helper`, or a Mac app name) to a filesystem path.
+    public static func resolveTargetPath(
+        _ raw: String,
+        helperPath: String,
+        homeDirectory: String = NSHomeDirectory(),
+        currentDirectory: String = FileManager.default.currentDirectoryPath,
+        responsiblePath: String? = nil,
+        sshSession: Bool = false,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        // A verified executable path may contain leading or trailing spaces in a filename.
+        if raw.hasPrefix("/") { return raw }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower == "helper" || lower == "lsu" || lower == "local-studio-use" || lower == "local-studio-computer" {
+            return helperPath
+        }
+        if lower == "ssh" || lower == "sshd" || lower == "sshd-session" {
+            let paths = ["/usr/libexec/sshd-session", "/usr/sbin/sshd"]
+            if let responsiblePath, paths.contains(responsiblePath) {
+                return fileExists(responsiblePath) ? responsiblePath : nil
+            }
+            if sshSession { return nil }
+            for candidate in paths where fileExists(candidate) {
+                return candidate
+            }
+            return "/usr/libexec/sshd-session"
+        }
+        if !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.hasPrefix("~") {
+            let relative = (currentDirectory as NSString).appendingPathComponent(trimmed)
+            if fileExists(relative) { return relative }
+            let appName = trimmed.lowercased().hasSuffix(".app") ? trimmed : "\(trimmed).app"
+            let roots = [
+                "/Applications",
+                (homeDirectory as NSString).appendingPathComponent("Applications"),
+                "/System/Applications",
+                "/System/Applications/Utilities",
+            ]
+            for root in roots {
+                let candidate = (root as NSString).appendingPathComponent(appName)
+                if fileExists(candidate) { return candidate }
+            }
+        }
+        return trimmed
     }
 
     // MARK: Drag target
@@ -229,6 +284,14 @@ public enum PermissionHelper {
         return CGRect(x: narrowX, y: narrowY, width: narrowWidth, height: narrowHeight)
     }
 
+    /// Fallback frame in the upper-right of the primary screen while waiting for System Settings to appear.
+    public static func fallbackFrame(screens: [CGRect], size: CGSize = floaterSize, margin: CGFloat = 24) -> CGRect {
+        let screen = screens.first ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = clamp(screen.maxX - size.width - margin, screen.minX, screen.maxX - size.width)
+        let y = clamp(screen.maxY - size.height - margin, screen.minY, screen.maxY - size.height)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
     /// The part of System Settings' window that holds the list: everything right of its sidebar.
     public static func listArea(of settings: CGRect) -> CGRect {
         CGRect(x: settings.minX + settingsSidebarWidth, y: settings.minY,
@@ -255,13 +318,19 @@ public enum PermissionHelper {
     }
 
     /// One look at the world: System Settings' frame if it is on screen, and whether the permission is on now.
-    public static func step(_ phase: Phase, now: TimeInterval, settings: CGRect?, granted: Bool) -> Phase {
+    public static func step(
+        _ phase: Phase,
+        now: TimeInterval,
+        settings: CGRect?,
+        granted: Bool,
+        waitTimeout: TimeInterval = waitForSettings
+    ) -> Phase {
         switch phase {
         case .waiting(let since):
             // Already on, or System Settings never came: there's nothing to help with.
             if granted { return .closed }
             if settings != nil { return .showing(missingSince: nil) }
-            return now - since > waitForSettings ? .closed : phase
+            return now - since > waitTimeout ? .closed : phase
         case .showing(let missingSince):
             if granted { return .done(since: now) }
             if settings != nil { return .showing(missingSince: nil) }
@@ -296,6 +365,7 @@ public enum PermissionHelper {
         public private(set) var queue: [PermissionKind]
         public private(set) var index: Int
         public private(set) var phase: Phase
+        public let waitTimeout: TimeInterval
 
         public var current: PermissionKind? {
             index < queue.count && phase != .closed ? queue[index] : nil
@@ -310,20 +380,26 @@ public enum PermissionHelper {
         public var totalSteps: Int { queue.count }
         public var isFinished: Bool { current == nil }
 
-        public init(kinds: [PermissionKind], isGranted: (PermissionKind) -> Bool, now: TimeInterval) {
+        public init(
+            kinds: [PermissionKind],
+            isGranted: (PermissionKind) -> Bool,
+            now: TimeInterval,
+            waitTimeout: TimeInterval = PermissionHelper.waitForSettings
+        ) {
             var pending: [PermissionKind] = []
             for kind in kinds where !isGranted(kind) && !pending.contains(kind) {
                 pending.append(kind)
             }
             self.queue = pending
             self.index = 0
+            self.waitTimeout = waitTimeout
             self.phase = pending.isEmpty ? .closed : .waiting(since: now)
         }
 
         public mutating func step(now: TimeInterval, settings: CGRect?, isGranted: (PermissionKind) -> Bool) -> Transition {
             guard let kind = current else { return .finished(allGranted: queue.allSatisfy(isGranted)) }
             let grantedNow = isGranted(kind)
-            let nextPhase = PermissionHelper.step(phase, now: now, settings: settings, granted: grantedNow)
+            let nextPhase = PermissionHelper.step(phase, now: now, settings: settings, granted: grantedNow, waitTimeout: waitTimeout)
             phase = nextPhase
             guard nextPhase == .closed else { return .none }
             if grantedNow {
@@ -341,6 +417,13 @@ public enum PermissionHelper {
             }
             index = queue.count
             return .finished(allGranted: false)
+        }
+
+        /// Resets the `.waiting` deadline when the user explicitly re-opens System Settings.
+        public mutating func resetWait(now: TimeInterval) {
+            if case .waiting = phase {
+                phase = .waiting(since: now)
+            }
         }
 
         /// Manually advances to the next pending pane (used when helping grant an external `--target` app whose TCC

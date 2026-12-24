@@ -46,7 +46,7 @@ enum WindowShot {
         guard CGPreflightScreenCaptureAccess() else {
             let program = AccessibilityGrant.responsibleProgram()
             return .failure(HandsError(.permissionDenied, notAllowed(program),
-                                       suggestion: "Run 'local-studio-computer grant screen-recording' to open System Settings with a drag-and-drop helper, or ask the person to open System Settings > Privacy & Security > Screen & System Audio Recording and add \(program.name) (\(program.path)), then try again. `computer_snapshot` reads the window without it.", retry: .safe))
+                                       suggestion: "Use `computer_snapshot` to read controls without a picture. If the person wants help with capture, run 'lsu grant screen-recording' to show the \(program.name) icon beside System Settings. Only the person can enable it. Recheck with 'lsu grants --json'.", retry: .safe))
         }
         guard #available(macOS 14, *) else {
             return .failure(HandsError(.notSupported, "window captures need macOS 14 or later", suggestion: "Use `computer_snapshot` to read the window instead.", retry: .never))

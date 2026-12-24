@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- Your agent can show you which icon to drag into Mac Settings and check access afterward.
+
 ## [1.4.2] - 2026-12-12
 
 ### Added
