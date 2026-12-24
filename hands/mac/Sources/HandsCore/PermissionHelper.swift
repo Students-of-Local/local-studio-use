@@ -102,7 +102,9 @@ public enum PermissionHelper {
             case "--no-ui", "--status":
                 noUI = true
             case "--target":
-                guard i + 1 < args.count, !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard targetPath == nil else { return .failure(GrantArgError("Choose one grant target.")) }
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("-"),
+                      !args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     return .failure(GrantArgError("--target requires a file path"))
                 }
                 targetPath = args[i + 1]

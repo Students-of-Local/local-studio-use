@@ -23,7 +23,13 @@ lsu windows
 lsu repl --json -e 'const result = await windows(); return result.data.windows.length'
 ```
 
-On macOS, `lsu grant` opens the permission assistant. Drag the program it shows into the matching Privacy & Security list, enable it and run `lsu doctor` again. Only the user can grant access. On Linux, run desktop commands in a graphical session with AT-SPI available.
+On a Mac, ask your agent to help with the permission. It can open the right Settings list and show the program to drag. Drop the icon in the list and turn it on. If the program is already listed, just turn it on. To undo, turn it off in the same list. You handle any password or approval prompt.
+
+Agents should check `computer_status` and explain the one permission the task needs. Accessibility lets the named program read and control windows. Screen Recording lets it capture the screen. In an SSH session the grant applies to the SSH program, across sessions. For browser-only work, neither is needed.
+
+When asked for help, call `computer_request_permission` with `{"permission":"accessibility"}` or `{"permission":"screen-recording"}`. Wait for the person, then call `computer_status` again in the original session. If access is still off, report it. Never enable a switch or approve a prompt for them. The guide is available in local Mac computer sessions only.
+
+From a shell, use `lsu grant accessibility` or `lsu grant screen-recording`. For both, `lsu grant` skips permissions already on. Over SSH the same account must be signed in at the Mac. If a drop fails, choose **Copy path**, click **+** in Settings, press Shift-Command-G and paste the path. Check with `lsu grants --json`. On Linux, run desktop commands in a graphical session with AT-SPI available.
 
 Use the window ID returned by `windows`. Inspect a control with `lsu find` and wait for it with `lsu wait-for`. Keep references in the same REPL or MCP session that produced them. After a timeout, check the window before repeating an action.
 

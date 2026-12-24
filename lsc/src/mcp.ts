@@ -10,6 +10,7 @@ import {
 	LocalComputer,
 	MCP_SERVER_NAME,
 	PREFIX,
+	requestPermission,
 } from "./computer.ts";
 import { OUTPUT_CAP, capJson, capOutput } from "./output-cap.ts";
 
@@ -245,6 +246,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 	const includeBrowse = !opts.connector && (scope === "both" || scope === "browse");
 
 	const computer = includeComputer ? new LocalComputer(undefined, opts.connector) : undefined;
+	const permissionGuide = computer && !opts.connector && process.platform === "darwin";
 	const browser = includeBrowse ? new ZeroExtBrowser() : undefined;
 
 	const server = new Server(
@@ -270,8 +272,16 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			const nativeTools = await computer.ready();
 			tools.push({
 				name: COMPUTER_STATUS_TOOL,
-				description: "Check whether Local Studio Use is ready and whether OS permissions are granted.",
+				description: "Check OS access before requesting help and again after the user responds. Screen Recording is only needed for capture.",
 				inputSchema: { type: "object", properties: {}, additionalProperties: false },
+			});
+			if (permissionGuide && computer.present) tools.push({
+				name: "computer_request_permission",
+				description: "After the user asks for help, show a draggable icon beside Mac Settings for one missing permission. Explain what it allows first. Only the person may drag, enable or authenticate. Recheck computer_status afterward.",
+				inputSchema: {
+					type: "object", properties: { permission: { type: "string", enum: ["accessibility", "screen-recording"] } },
+					required: ["permission"], additionalProperties: false,
+				},
 			});
 			tools.push({
 				name: COMPUTER_STOP_TOOL,
@@ -304,6 +314,10 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 
 		if (computer && name === COMPUTER_STATUS_TOOL) {
 			return { content: [{ type: "text", text: await computer.status() }] };
+		}
+		if (name === "computer_request_permission") {
+			if (permissionGuide && computer?.present) return requestPermission(args);
+			return { isError: true, content: [{ type: "text", text: "Permission guidance requires a local Mac computer session." }] };
 		}
 		if (computer && name === COMPUTER_STOP_TOOL) {
 			const res = await computer.stop();

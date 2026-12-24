@@ -196,6 +196,11 @@ final class PermissionHelperTests: XCTestCase {
         if case .success = PermissionHelper.parseGrantArgs(["--target"]) {
             XCTFail("expected error when --target has no path")
         }
+        for args in [["--target", "--no-ui"], ["ssh", "--target", "helper"]] {
+            if case .success = PermissionHelper.parseGrantArgs(args) {
+                XCTFail("Ambiguous permission target should be refused")
+            }
+        }
     }
 
     func testLegacyHostContractAndFloaterSizeAndManualAdvance() {

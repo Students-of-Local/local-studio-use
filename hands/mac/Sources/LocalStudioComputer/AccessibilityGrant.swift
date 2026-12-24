@@ -64,7 +64,8 @@ enum AccessibilityGrant {
             "suggestion": .string(error.suggestion),
             "program": .object(["name": .string(program.name), "path": .string(program.path)]),
         ])]
-        return .object(["missing": .array(absent), "grants": .array([
+        return .object(["program": .object(["name": .string(program.name), "path": .string(program.path)]),
+                        "missing": .array(absent), "grants": .array([
             grant("Accessibility", accessibility, accessibility ? "macOS allows \(program.name) to use Accessibility" : error.message),
             grant("Screen Recording", recording, recording ? "macOS allows \(program.name) to record the screen" : WindowShot.notAllowed(program)),
         ])])

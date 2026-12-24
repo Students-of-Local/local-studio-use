@@ -3,7 +3,7 @@
  * Wire protocol: docs/hands-protocol.md. Cancellation via `notifications/cancelled` and `hands/stop`.
  */
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { createInterface } from "node:readline";
@@ -333,8 +333,9 @@ export function planGrantCommand(
 		if (a === "--no-ui" || a === "--status") {
 			noUI = true;
 		} else if (a === "--target") {
+			if (targetRaw) return { command: opts.helperPath, args: [], viaConsoleSession: false, error: "Choose one grant target." };
 			const next = args[i + 1];
-			if (!next || !next.trim()) {
+			if (!next?.trim() || next.startsWith("-")) {
 				return { command: opts.helperPath, args: [], viaConsoleSession: false, error: "--target requires a path, app name, or alias (ssh, helper)." };
 			}
 			targetRaw = next;
@@ -364,7 +365,8 @@ export function planGrantCommand(
 	if (canNarrowFromGrants && opts.grants) {
 		const missingA11y = opts.grants.some((g) => g.name.toLowerCase().includes("accessibility") && !g.ok);
 		const missingScreen = opts.grants.some((g) => g.name.toLowerCase().includes("screen") && !g.ok);
-		if (!missingA11y && !missingScreen && opts.grants.length > 0 && !targetRaw) {
+		if (!missingA11y && !missingScreen && opts.grants.some(g => g.name === "Accessibility" && g.ok)
+			&& opts.grants.some(g => g.name === "Screen Recording" && g.ok)) {
 			return { command: opts.helperPath, args: ["grant", "all", "--no-ui"], viaConsoleSession: false, alreadyGranted: true };
 		}
 		if (missingScreen && !missingA11y) scope = "screen-recording";
@@ -433,48 +435,31 @@ function macConsoleUid(): number | null {
 	return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-async function launchInMacGuiSession(uid: number, helperPath: string, helperArgs: string[], displayTarget?: string): Promise<number> {
+function launchctl(...args: string[]) {
+	return spawnSync("/bin/launchctl", args, { encoding: "utf8", timeout: 5_000 });
+}
+
+async function launchInMacGuiSession(uid: number, helperPath: string, helperArgs: string[]): Promise<void> {
 	const label = "com.localstudio.use.grant";
 	const domain = `gui/${uid}`;
-	const plistPath = join(tmpdir(), `lsu-grant-${uid}.plist`);
-	const errLogPath = join(tmpdir(), `lsu-grant-${uid}.err`);
-	rmSync(errLogPath, { force: true });
-	writeFileSync(plistPath, buildLaunchAgentPlist(label, [helperPath, ...helperArgs], errLogPath), { mode: 0o600 });
-
-	// Clear any prior drag-and-drop floater job for this user before bootstrapping the new one.
-	spawnSync("/bin/launchctl", ["bootout", `${domain}/${label}`], { stdio: "ignore", timeout: 3_000 });
-	const boot = spawnSync("/bin/launchctl", ["bootstrap", domain, plistPath], { encoding: "utf8", timeout: 5_000 });
-	rmSync(plistPath, { force: true });
-
-	if (boot.error || boot.status !== 0) {
-		const why = boot.error?.message || (boot.stderr || boot.stdout || "").trim() || `exit ${boot.status ?? 1}`;
-		console.error(`${COMMAND_NAME} grant: could not open the GUI floater in ${domain} (${why}); falling back to --no-ui.`);
-		const fallback = spawnSync(helperPath, [...helperArgs, "--no-ui"], { stdio: "inherit" });
-		return fallback.status && fallback.status !== 0 ? fallback.status : 1;
-	}
-
-	await new Promise((resolve) => setTimeout(resolve, 400));
-	const inspect = spawnSync("/bin/launchctl", ["print", `${domain}/${label}`], { encoding: "utf8", timeout: 2_000 });
-	const printOut = inspect.stdout || "";
-	const exitMatch = /last exit code\s*=\s*(\d+)/.exec(printOut);
-	const notRunning = /state\s*=\s*not running/i.test(printOut);
-	let errText = "";
+	const service = `${domain}/${label}`;
+	// LaunchOnlyOnce releases the label on exit. Never evict a guide another session is using.
+	if (launchctl("print", service).status === 0) throw new Error("Finish or close the existing permission guide first.");
+	const dir = mkdtempSync(join(tmpdir(), "lsu-grant-"));
 	try {
-		errText = readFileSync(errLogPath, "utf8").trim();
-	} catch {
-		// No stderr file yet means the helper launched cleanly.
+		const plist = join(dir, "guide.plist");
+		writeFileSync(plist, buildLaunchAgentPlist(label, [helperPath, ...helperArgs], "/dev/null"), { mode: 0o600 });
+		if (macConsoleUid() !== uid || launchctl("bootstrap", domain, plist).status !== 0) {
+			throw new Error("Could not start the guide on this Mac. Check that the same user is signed in at the desktop.");
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
-	if (notRunning && exitMatch && Number(exitMatch[1]) !== 0) {
-		console.error(errText || `${COMMAND_NAME} grant: GUI helper exited immediately with code ${exitMatch[1]}.`);
-		return Number(exitMatch[1]) || 1;
+	await new Promise(resolve => setTimeout(resolve, 500));
+	const check = launchctl("print", service);
+	if (check.status !== 0 || !/^\s*state = running$/m.test(check.stdout)) {
+		throw new Error("Could not confirm the guide is running. Check the Mac before retrying.");
 	}
-
-	const targetLabel = displayTarget ? ` for ${displayTarget}` : "";
-	process.stdout.write(
-		`Opened System Settings and the Local Studio Use drag-and-drop icon on this Mac's screen${targetLabel}.\n` +
-			`Drag the icon tile into the Privacy list and switch it on.\n`,
-	);
-	return 0;
 }
 
 /** Runs the native helper's interactive `grant` or `grants` command (macOS drag-and-drop floater, Linux/Windows check). */
@@ -520,7 +505,15 @@ export async function runNativeGrant(args: string[]): Promise<number> {
 		return 0;
 	}
 	if (plan.viaConsoleSession && plan.consoleUid) {
-		return launchInMacGuiSession(plan.consoleUid, plan.command, plan.args, plan.displayTarget);
+		try {
+			await launchInMacGuiSession(plan.consoleUid, plan.command, plan.args);
+			console.log(`Started the guide for ${plan.displayTarget}. Drag the icon into Settings, then turn it on. Recheck with lsu grants --json.`);
+			return 0;
+		} catch (err) {
+			console.error(err instanceof Error ? err.message : String(err));
+			spawnSync(plan.command, [...plan.args, "--no-ui"], { stdio: "inherit" });
+			return 1;
+		}
 	}
 	const res = spawnSync(plan.command, plan.args, { stdio: "inherit" });
 	return res.status ?? 1;
@@ -662,22 +655,12 @@ export class ComputerClient {
 		return res;
 	}
 
-	async grants(timeout = GRANTS_TIMEOUT_MS): Promise<MissingGrant[]> {
+	async grantReport(timeout = GRANTS_TIMEOUT_MS): Promise<GrantReport> {
 		try {
-			const res = (await this.request("hands/grants", {}, timeout)) as { missing?: MissingGrant[] };
-			return Array.isArray(res?.missing) ? res.missing : [];
+			const res = (await this.request("hands/grants", {}, timeout)) as GrantReport;
+			return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: Array.isArray(res?.missing) ? res.missing : [], program: res?.program };
 		} catch (err) {
-			if ((err as { code?: number }).code === NO_METHOD) return [];
-			throw err;
-		}
-	}
-
-	async allGrants(timeout = GRANTS_TIMEOUT_MS): Promise<Grant[]> {
-		try {
-			const res = (await this.request("hands/grants", {}, timeout)) as { grants?: Grant[] };
-			return Array.isArray(res?.grants) ? res.grants : [];
-		} catch (err) {
-			if ((err as { code?: number }).code === NO_METHOD) return [];
+			if ((err as { code?: number }).code === NO_METHOD) return { grants: [], missing: [] };
 			throw err;
 		}
 	}
@@ -813,13 +796,19 @@ export class LocalComputer {
 		await this.ready();
 		const helper = this.find();
 		if (this.client && !this.client.isStopped && this.tools.length) {
-			let missing: MissingGrant[];
+			let report: GrantReport;
 			try {
-				missing = await this.client.grants();
+				// Screen capture access can be cached for the lifetime of a Mac helper.
+				if (process.platform === "darwin" && !this.connector) {
+					const fresh = await computerReport();
+					if (!fresh.answered) throw new Error("Permission check failed");
+					return macPermissionStatus(fresh);
+				}
+				report = await this.client.grantReport();
 			} catch {
 				return `${this.client.isStopped ? "The computer-use helper stopped." : "The computer-use helper isn't answering."} Run '${COMMAND_NAME} doctor' to diagnose.`;
 			}
-			const blocked = grantsText(missing);
+			const blocked = grantsText(report.missing);
 			if (blocked) return blocked;
 			const answered = this.client.server ? ` (${this.client.server})` : "";
 			return `Local Studio Use is ready: ${this.tools.length} computer_* tools via ${helper ? helperName(helper) : HANDS_COMMAND}${answered}. Background mode active.`;
@@ -855,11 +844,15 @@ export class LocalComputer {
 	}
 }
 
-export interface ComputerReport {
-	helper: string | null;
-	answered: boolean;
+interface GrantReport {
 	grants: Grant[];
 	missing: MissingGrant[];
+	program?: { name: string; path: string };
+}
+
+export interface ComputerReport extends GrantReport {
+	helper: string | null;
+	answered: boolean;
 }
 
 export async function computerReport(budget = REPORT_BUDGET_MS): Promise<ComputerReport> {
@@ -868,11 +861,72 @@ export async function computerReport(budget = REPORT_BUDGET_MS): Promise<Compute
 	const client = new ComputerClient(helper, "local");
 	try {
 		await client.hello(budget);
-		const [grants, missing] = await Promise.all([client.allGrants(budget), client.grants(budget)]);
-		return { helper, answered: true, grants, missing };
+		return { helper, answered: true, ...(await client.grantReport(budget)) };
 	} catch {
 		return { helper, answered: false, grants: [], missing: [] };
 	} finally {
 		client.close();
+	}
+}
+
+const MAC_PERMISSIONS = {
+	accessibility: { name: "Accessibility", purpose: "read and control app windows" },
+	"screen-recording": { name: "Screen Recording", purpose: "capture the screen" },
+} as const;
+type MacPermission = keyof typeof MAC_PERMISSIONS;
+
+export function macPermissionStatus(report: GrantReport): string {
+	const lines = Object.entries(MAC_PERMISSIONS).map(([key, { name, purpose }]) => {
+		const ok = report.grants.find(g => g.name === name)?.ok;
+		if (ok === true) return `${name}: granted.`;
+		if (ok !== false) return `${name}: unknown. Check lsu doctor.`;
+		return `${name}: off. Only needed to ${purpose}. If the user wants help, call computer_request_permission with permission "${key}".`;
+	});
+	const target = report.program?.name;
+	const ssh = report.program?.path && isSshGrantAlias(report.program.path);
+	const who = ssh ? "This applies to the SSH program across sessions." : "";
+	return [target ? `macOS checks ${target}.` : "Mac permissions for this session.", who, ...lines].filter(Boolean).join("\n");
+}
+
+export function permissionPlan(permission: MacPermission, report: ComputerReport, uid?: number, consoleUid?: number | null, env = process.env) {
+	const { name } = MAC_PERMISSIONS[permission];
+	const grant = report.grants.find(g => g.name === name);
+	if (!report.answered || !report.helper || typeof grant?.ok !== "boolean") throw new Error("Cannot verify this permission. Run lsu doctor.");
+	if (grant.ok) return null;
+	if (!uid || uid !== consoleUid) throw new Error("No matching Mac desktop. Sign in to this account at the Mac, then retry.");
+	const path = report.program?.path;
+	if (!path?.startsWith("/") || !report.program?.name) throw new Error(`Cannot identify the program. Run lsu grant ${permission} in this session.`);
+	const ssh = isSshGrantAlias(path);
+	if (!ssh && (env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT)) throw new Error("Cannot confirm which program owns SSH access. Check lsu doctor.");
+	return { helper: report.helper, args: ["grant", permission, "--target", path], ssh, uid, target: report.program.name };
+}
+
+// The tool can only guide the current session. No caller-supplied app, path, flags or "all".
+export async function requestPermission(args: Record<string, unknown>): Promise<CallResult> {
+	try {
+		const key = args.permission;
+		if (Object.keys(args).length !== 1 || (key !== "accessibility" && key !== "screen-recording")) {
+			throw new Error("Choose one permission: accessibility or screen-recording.");
+		}
+		const plan = permissionPlan(key, await computerReport(), process.getuid?.(), macConsoleUid());
+		const { name, purpose } = MAC_PERMISSIONS[key];
+		if (!plan) return { content: [{ type: "text", text: `${name} is already granted. No settings opened.` }] };
+		if (plan.ssh) {
+			await launchInMacGuiSession(plan.uid, plan.helper, plan.args);
+		} else {
+			// Keep the responsible parent. Return control to the agent while the person decides.
+			await new Promise<void>((resolve, reject) => {
+				const child = spawn(plan.helper, plan.args, { stdio: "ignore" });
+				const timer = setTimeout(() => { child.unref(); resolve(); }, 500);
+				child.once("error", err => { clearTimeout(timer); reject(err); });
+				child.once("exit", () => { clearTimeout(timer); reject(new Error("Guide closed or already open. Check computer_status before retrying.")); });
+			});
+		}
+		const text = `Started the ${name} guide. Turning it on lets ${plan.target} ${purpose}. ` +
+			`Ask the person to drag the ${plan.target} icon into the Settings list and turn it on. If already listed, just turn it on. ` +
+			"Only the person can approve. They can turn it off in the same list. Recheck computer_status after they respond.";
+		return { content: [{ type: "text", text }] };
+	} catch (error) {
+		return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
 	}
 }

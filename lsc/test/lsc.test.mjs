@@ -108,6 +108,13 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 		const listed = await nextMsg(2);
 		const names = listed.result.tools.map((t) => t.name);
 		assert.ok(names.includes("computer_status"), "includes computer_status");
+		assert.equal(names.includes("computer_request_permission"), !connector && process.platform === "darwin");
+		for (const args of [{}, { permission: "all" }, { permission: "screen-recording", target: "ssh" }]) {
+			send({ jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "computer_request_permission", arguments: args } });
+			const refused = (await nextMsg(23)).result;
+			assert.equal(refused.isError, true);
+			assert.match(refused.content[0].text, connector || process.platform !== "darwin" ? /local Mac/ : /Choose one permission/);
+		}
 		assert.ok(names.includes("computer_stop"), "includes computer_stop");
 		assert.ok(names.includes("computer_windows"), "includes computer_windows");
 		assert.ok(names.includes("computer_wait_for"), "includes computer_wait_for");
@@ -530,6 +537,9 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`);
 	await nextMsg(1);
 
+	const disabled = await call(22, "computer_request_permission", { permission: "accessibility" });
+	assert.equal(disabled.isError, true);
+	assert.match(disabled.content[0].text, /local Mac/);
 	const bad = await call(2, "browse_open", { url: "http://127.0.0.1:1/" });
 	assert.equal(bad.isError, true);
 
@@ -563,6 +573,35 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });
 
+test("Mac permission guidance rechecks the caller and only targets the requested missing grant", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-guide-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const out = join(dir, "computer.cjs");
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: out });
+	const { macPermissionStatus, permissionPlan } = (await import(pathToFileURL(out).href)).default;
+	const report = {
+		helper: "/bin/helper", answered: true, missing: [],
+		program: { name: "sshd-session", path: "/usr/libexec/sshd-session" },
+		grants: [{ name: "Accessibility", ok: true }, { name: "Screen Recording", ok: false }],
+	};
+	const plan = (r, uid = 501) => permissionPlan("screen-recording", r, 501, uid, { SSH_CLIENT: "test" });
+	assert.match(macPermissionStatus(report), /sshd-session[\s\S]*Accessibility: granted[\s\S]*Screen Recording: off.*computer_request_permission/);
+	assert.equal(permissionPlan("accessibility", report, 501, 501, {}), null);
+	assert.deepEqual(plan(report).args, ["grant", "screen-recording", "--target", report.program.path]);
+	assert.equal(plan(report).ssh, true);
+	assert.throws(() => plan(report, 502), /matching Mac desktop/);
+	assert.throws(() => plan(report, null), /matching Mac desktop/);
+	assert.throws(() => plan({ ...report, grants: [] }), /Cannot verify/);
+	assert.throws(() => plan({ ...report, program: undefined }), /identify/);
+	const app = { ...report, program: { name: "Terminal", path: "/System/Applications/Utilities/Terminal.app" } };
+	assert.throws(() => plan(app), /SSH access/);
+	assert.equal(permissionPlan("screen-recording", app, 501, 501, {}).ssh, false);
+	assert.match(macPermissionStatus(report), /Screen Recording: off/);
+	report.grants[1].ok = true;
+	assert.equal(plan(report), null);
+	assert.doesNotMatch(macPermissionStatus(report), /computer_request_permission/);
+});
+
 test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions to the GUI console", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "lsu-grant-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -574,6 +613,9 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	const { doctorGrantHint } = (await import(pathToFileURL(doctorFile).href)).default;
 
 	const fakeHelper = "/opt/local-studio/bin/local-studio-computer";
+	for (const args of [["ssh", "--target", "helper"], ["--target", "--no-ui"]]) {
+		assert.ok(planGrantCommand(["grant", ...args], { helperPath: fakeHelper, platform: "darwin" }).error);
+	}
 	assert.equal(
 		resolveGrantTarget("ssh", fakeHelper, "darwin", (p) => p === "/usr/libexec/sshd-session"),
 		"/usr/libexec/sshd-session",
