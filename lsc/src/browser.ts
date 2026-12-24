@@ -512,7 +512,7 @@ export class ZeroExtPage {
 			if (t.startsWith('@e') && !el) return { ok:false, err:'Stale reference. Take a fresh snapshot.' };
 			if (!el) {
 				try {
-					const matches = queryAllDeep(document, t);
+					const matches = queryAllDeep(document, t).filter(e => e.tagName === 'SELECT');
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
 					el = matches[0];
 				} catch {}

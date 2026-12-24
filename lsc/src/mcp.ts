@@ -357,7 +357,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 					case "browse_navigate": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						const nav = await page.goto(String(args.url ?? "about:blank"));
-						return { content: [{ type: "text", text: JSON.stringify({ tab: page.targetId, ...nav }) }] };
+						return { content: [{ type: "text", text: wrapUntrusted(capJson({ tab: page.targetId, ...nav })) }] };
 					}
 					case "browse_snapshot": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
@@ -387,7 +387,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 					case "browse_select": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						const res = await page.select(String(args.target ?? ""), String(args.option ?? ""));
-						return { content: [{ type: "text", text: JSON.stringify({ ok: true, ...res }) }] };
+						return { content: [{ type: "text", text: wrapUntrusted(capJson({ ok: true, ...res })) }] };
 					}
 					case "browse_press": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);

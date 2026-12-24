@@ -86,7 +86,7 @@ function harnessTargets(home = homedir()): { name: string; configPath: string; f
 
 function tomlSectionPattern(name: string): RegExp {
 	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\][\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, "gm");
+	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})(?:\\.[^\\]]+)?\\][\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, "gm");
 }
 
 function tomlHasServer(raw: string, name: string): boolean {
@@ -94,17 +94,79 @@ function tomlHasServer(raw: string, name: string): boolean {
 	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]`, "m").test(raw);
 }
 
-function tomlSectionDisabled(raw: string, name: string): boolean {
+function tomlHasSubtable(raw: string, name: string): boolean {
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\.`, "m").test(raw);
+}
+
+function tomlSectionBody(raw: string, name: string): string | undefined {
 	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	const match = raw.match(new RegExp(`^\\[mcp_servers\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]([\\s\\S]*?)(?=^\\[|$(?![\\s\\S]))`, "m"));
-	if (!match) return false;
-	return /^\s*(?:enabled\s*=\s*false|disabled\s*=\s*true)\b/m.test(match[1]);
+	return match?.[1];
+}
+
+function tomlSectionDisabled(raw: string, name: string): boolean {
+	const body = tomlSectionBody(raw, name);
+	if (!body) return false;
+	return /^\s*(?:enabled\s*=\s*false|disabled\s*=\s*true)\b/m.test(body);
+}
+
+const DEFAULT_LEGACY_BINS = new Set(["lsc", "local-studio-computer-cli", "local-studio-browser"]);
+
+function isDefaultLegacyBinary(cmd: string): boolean {
+	const trimmed = cmd.trim();
+	const base = trimmed.split(/[\\/]/).pop()?.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase() ?? "";
+	return DEFAULT_LEGACY_BINS.has(base);
+}
+
+function tomlIsDefaultLegacy(raw: string, name: string): boolean {
+	if (!tomlHasServer(raw, name) || tomlSectionDisabled(raw, name) || tomlHasSubtable(raw, name)) return false;
+	const body = tomlSectionBody(raw, name);
+	if (!body) return false;
+	let command: string | undefined;
+	let argsOk = false;
+	for (const rawLine of body.split(/\r?\n/)) {
+		const line = rawLine.replace(/#.*$/, "").trim();
+		if (!line) continue;
+		const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+		if (!kv) return false;
+		const [, key, val] = kv;
+		if (key === "command") {
+			const m = val.match(/^"([^"]+)"$|^'([^']+)'$/);
+			if (!m) return false;
+			command = m[1] ?? m[2];
+		} else if (key === "args") {
+			if (!/^\[\s*(?:"mcp"|'mcp')\s*\]$/.test(val)) return false;
+			argsOk = true;
+		} else if (key === "enabled" && val === "true") {
+			continue;
+		} else {
+			return false;
+		}
+	}
+	return Boolean(command && isDefaultLegacyBinary(command) && argsOk);
 }
 
 function jsonEntryDisabled(entry: unknown): boolean {
 	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
 	const rec = entry as Record<string, unknown>;
 	return rec.disabled === true || rec.enabled === false;
+}
+
+function jsonIsDefaultLegacy(entry: unknown, bucketKey: string): boolean {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry) || jsonEntryDisabled(entry)) return false;
+	const rec = entry as Record<string, unknown>;
+	if (bucketKey === "mcp") {
+		const allowedKeys = new Set(["type", "command", "enabled"]);
+		if (Object.keys(rec).some((k) => !allowedKeys.has(k))) return false;
+		if (rec.type !== undefined && rec.type !== "local") return false;
+		if (!Array.isArray(rec.command) || rec.command.length !== 2) return false;
+		return typeof rec.command[0] === "string" && isDefaultLegacyBinary(rec.command[0]) && rec.command[1] === "mcp";
+	}
+	const allowedKeys = new Set(["command", "args", "enabled", "disabled"]);
+	if (Object.keys(rec).some((k) => !allowedKeys.has(k))) return false;
+	if (typeof rec.command !== "string" || !isDefaultLegacyBinary(rec.command)) return false;
+	return Array.isArray(rec.args) && rec.args.length === 1 && rec.args[0] === "mcp";
 }
 
 function inspectHarness(path: string, format: "json" | "toml"): { configured: boolean; legacyConfigured: string[] } {
@@ -230,21 +292,25 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 		if (target.format === "toml") {
 			let raw = existsSync(target.configPath) ? readFileSync(target.configPath, "utf8") : "";
 			const hasCurrent = tomlHasServer(raw, MCP_SERVER_NAME);
-			const activeLegacy = LEGACY_SERVER_NAMES.filter((name) => tomlHasServer(raw, name) && !tomlSectionDisabled(raw, name));
-			const refusedLegacy = LEGACY_SERVER_NAMES.some((name) => tomlHasServer(raw, name) && tomlSectionDisabled(raw, name));
-			if (hasCurrent && !activeLegacy.length) {
+			const presentLegacy = LEGACY_SERVER_NAMES.filter((name) => tomlHasServer(raw, name));
+			const migratableLegacy = presentLegacy.filter((name) => tomlIsDefaultLegacy(raw, name));
+			const preservedLegacy = presentLegacy.filter((name) => !tomlIsDefaultLegacy(raw, name));
+			if (hasCurrent && !migratableLegacy.length) {
 				skipped.push(target.name + " (existing configuration)");
 				continue;
 			}
-			if (!hasCurrent && refusedLegacy) {
-				skipped.push(target.name + " (existing refusal preserved)");
+			if (!hasCurrent && preservedLegacy.length) {
+				skipped.push(target.name + " (existing custom or refused configuration preserved)");
 				continue;
 			}
-			for (const legacy of activeLegacy) {
+			const browserOnly =
+				migratableLegacy.length === 1 && migratableLegacy[0] === "local-studio-browser";
+			for (const legacy of migratableLegacy) {
 				raw = raw.replace(tomlSectionPattern(legacy), "");
 			}
 			if (!hasCurrent) {
-				const block = `\n[mcp_servers.${MCP_SERVER_NAME}]\ncommand = ${JSON.stringify(cmd)}\nargs = ["mcp"]\n`;
+				const args = browserOnly ? `["mcp", "--tools", "browse"]` : `["mcp"]`;
+				const block = `\n[mcp_servers.${MCP_SERVER_NAME}]\ncommand = ${JSON.stringify(cmd)}\nargs = ${args}\n`;
 				raw = raw.trimEnd() + "\n" + block;
 			} else {
 				raw = raw.replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
@@ -273,30 +339,34 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 		}
 		const bucket = (obj[target.key] && typeof obj[target.key] === "object" ? obj[target.key] : {}) as Record<string, unknown>;
 		const hasCurrent = Object.hasOwn(bucket, MCP_SERVER_NAME);
-		const activeLegacy = LEGACY_SERVER_NAMES.filter((name) => Object.hasOwn(bucket, name) && !jsonEntryDisabled(bucket[name]));
-		const refusedLegacy = LEGACY_SERVER_NAMES.some((name) => Object.hasOwn(bucket, name) && jsonEntryDisabled(bucket[name]));
-		if (hasCurrent && !activeLegacy.length) {
+		const presentLegacy = LEGACY_SERVER_NAMES.filter((name) => Object.hasOwn(bucket, name));
+		const migratableLegacy = presentLegacy.filter((name) => jsonIsDefaultLegacy(bucket[name], target.key));
+		const preservedLegacy = presentLegacy.filter((name) => !jsonIsDefaultLegacy(bucket[name], target.key));
+		if (hasCurrent && !migratableLegacy.length) {
 			skipped.push(target.name + " (existing configuration)");
 			continue;
 		}
-		if (!hasCurrent && refusedLegacy) {
-			skipped.push(target.name + " (existing refusal preserved)");
+		if (!hasCurrent && preservedLegacy.length) {
+			skipped.push(target.name + " (existing custom or refused configuration preserved)");
 			continue;
 		}
-		for (const legacy of activeLegacy) {
+		const browserOnly =
+			migratableLegacy.length === 1 && migratableLegacy[0] === "local-studio-browser";
+		for (const legacy of migratableLegacy) {
 			delete bucket[legacy];
 		}
 		if (!hasCurrent) {
+			const mcpArgs = browserOnly ? ["mcp", "--tools", "browse"] : ["mcp"];
 			if (target.key === "mcp") {
 				bucket[MCP_SERVER_NAME] = {
 					type: "local",
-					command: [cmd, "mcp"],
+					command: [cmd, ...mcpArgs],
 					enabled: true,
 				};
 			} else {
 				bucket[MCP_SERVER_NAME] = {
 					command: cmd,
-					args: ["mcp"],
+					args: mcpArgs,
 				};
 			}
 		}

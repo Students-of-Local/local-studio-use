@@ -339,21 +339,40 @@ test("REPL timeout stops pending sleeps and tight scripts",async()=>{
 	}
 });
 
-test("setup preserves existing entries and refusals and migrates active legacy entries",async(t)=>{
+test("setup preserves refusals and custom configs, migrates default legacy entries safely",async(t)=>{
 	const home=mkdtempSync(join(tmpdir(),"lsu-home-"));
 	t.after(()=>rmSync(home,{recursive:true,force:true}));
-	for(const dir of [".codex",".cursor",".pi/agent"]) mkdirSync(join(home,dir), {recursive:true});
+	for(const dir of [".codex",".cursor",".pi/agent",".omp/agent",".gemini"]) mkdirSync(join(home,dir), {recursive:true});
 	const toml=join(home,".codex","config.toml");
 	const json=join(home,".cursor","mcp.json");
 	const pi=join(home,".pi","agent","mcp.json");
-	writeFileSync(toml,"[mcp_servers.local-studio-computer]\nenabled = false\n");
+	const omp=join(home,".omp","agent","mcp.json");
+	const gemini=join(home,".gemini","settings.json");
+	// TOML with sub-table must be preserved untouched (no orphaned sub-table)
+	writeFileSync(toml,"[mcp_servers.local-studio-computer]\ncommand = \"lsc\"\nargs = [\"mcp\"]\n\n[mcp_servers.local-studio-computer.env]\nFOO = \"bar\"\n");
+	// Explicit refusal preserved
 	writeFileSync(json,JSON.stringify({mcpServers:{"local-studio-computer":{disabled:true}}}));
+	// Narrowed custom scope preserved without widening
+	writeFileSync(omp,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp","--tools","computer","--connector"]}}}));
+	// Browser-only legacy entry migrates scoped to --tools browse
+	writeFileSync(gemini,JSON.stringify({mcpServers:{"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
+	// Default legacy pair migrates cleanly to local-studio-use
 	writeFileSync(pi,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp"]},"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
-	const before=[toml,json].map(file=>readFileSync(file,"utf8"));
+	const before=[toml,json,omp].map(file=>readFileSync(file,"utf8"));
 	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
-	assert.deepEqual([toml,json].map(file=>readFileSync(file,"utf8")),before);
-	const migrated = JSON.parse(readFileSync(pi, "utf8"));
-	assert.deepEqual(migrated.mcpServers, { "local-studio-use": { command: "lsu", args: ["mcp"] } });
+	assert.deepEqual([toml,json,omp].map(file=>readFileSync(file,"utf8")),before);
+	assert.deepEqual(JSON.parse(readFileSync(gemini, "utf8")).mcpServers, {
+		"local-studio-use": { command: "lsu", args: ["mcp", "--tools", "browse"] },
+	});
+	assert.deepEqual(JSON.parse(readFileSync(pi, "utf8")).mcpServers, {
+		"local-studio-use": { command: "lsu", args: ["mcp"] },
+	});
+	// Plain default TOML migrates cleanly
+	writeFileSync(toml,"[mcp_servers.local-studio-computer]\ncommand = \"lsc\"\nargs = [\"mcp\"]\n");
+	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
+	const migratedToml = readFileSync(toml, "utf8");
+	assert.match(migratedToml, /\[mcp_servers\.local-studio-use\]/);
+	assert.doesNotMatch(migratedToml, /local-studio-computer/);
 });
 
 test("invalid window ids are rejected with exit code 2 and doctor reports lss", async () => {
@@ -475,7 +494,7 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
 		if (req.url === "/step2") {
 			res.end(`<!doctype html><html><head><title>Step Two</title></head><body>
-				<select aria-label="Plan"><option value="a">Alpha</option><option value="b">Beta</option></select>
+				<select aria-label="Title"><option value="a">Alpha</option><option value="b">Beta</option></select>
 				<input id="box" aria-label="Prompt" onkeydown="if(event.key==='Enter'){setTimeout(()=>{const p=document.createElement('p');p.id='done';p.textContent='Entered: '+this.value+' / '+document.querySelector('select').value;document.body.appendChild(p);},40)}" />
 			</body></html>`);
 			return;
@@ -522,13 +541,15 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	assert.equal(stale.isError, true);
 
 	const nav = await call(5, "browse_navigate", { tab, url: `${base}/step2` });
-	assert.equal(JSON.parse(nav.content[0].text).title, "Step Two");
+	assert.match(nav.content[0].text, /^<page-data nonce="[a-f0-9]+">\n/);
+	assert.match(nav.content[0].text, /"title":\s*"Step Two"/);
 
 	const snap1 = await call(6, "browse_snapshot", { tab });
 	assert.match(snap1.content[0].text, /Step Two/);
 
-	const sel = await call(7, "browse_select", { tab, target: "Plan", option: "Beta" });
-	assert.equal(JSON.parse(sel.content[0].text).selected, "Beta");
+	const sel = await call(7, "browse_select", { tab, target: "Title", option: "Beta" });
+	assert.match(sel.content[0].text, /^<page-data nonce="[a-f0-9]+">\n/);
+	assert.match(sel.content[0].text, /"selected":\s*"Beta"/);
 
 	await call(8, "browse_fill", { tab, target: "Prompt", value: "go" });
 	await call(9, "browse_press", { tab, key: "Enter" });
