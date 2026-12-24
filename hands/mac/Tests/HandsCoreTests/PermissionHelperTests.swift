@@ -232,6 +232,14 @@ final class PermissionHelperTests: XCTestCase {
     }
 
     func testGrantTargetAliasesAndFallbackFrame() {
+        for path in ["/usr/libexec/sshd-session", "/usr/sbin/sshd"] {
+            XCTAssertEqual(PermissionHelper.resolveTargetPath("ssh", helperPath: "/bin/h", responsiblePath: path,
+                                                              sshSession: true, fileExists: { _ in true }), path)
+        }
+        XCTAssertNil(PermissionHelper.resolveTargetPath("ssh", helperPath: "/bin/h", responsiblePath: "/bin/other",
+                                                       sshSession: true, fileExists: { _ in true }))
+        XCTAssertEqual(PermissionHelper.resolveTargetPath("MyApp.app", helperPath: "/bin/h", currentDirectory: "/tmp/test",
+                                                         fileExists: { _ in true }), "/tmp/test/MyApp.app")
         XCTAssertEqual(PermissionHelper.resolveTargetPath("/tmp/target ", helperPath: "/bin/h"), "/tmp/target ")
         XCTAssertEqual(
             try? PermissionHelper.parseGrantArgs(["screen-recording", "ssh"]).get(),

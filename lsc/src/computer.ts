@@ -220,6 +220,7 @@ export function resolveGrantTarget(
 	platform: NodeJS.Platform = process.platform,
 	available: (p: string) => boolean = existsSync,
 	home = homedir(),
+	cwd = process.cwd(),
 ): string {
 	if (platform === "darwin" && raw.startsWith("/")) return raw;
 	const trimmed = raw.trim();
@@ -237,6 +238,8 @@ export function resolveGrantTarget(
 		return posix.join(home, trimmed.slice(2));
 	}
 	if (platform === "darwin" && !trimmed.includes("/") && !trimmed.startsWith("~")) {
+		const relative = posix.resolve(cwd, trimmed);
+		if (available(relative)) return relative;
 		const appName = trimmed.endsWith(".app") ? trimmed : `${trimmed}.app`;
 		for (const dir of ["/Applications", posix.join(home, "Applications"), "/System/Applications", "/System/Applications/Utilities"]) {
 			const candidate = posix.join(dir, appName);
@@ -367,7 +370,7 @@ export function planGrantCommand(
 	const inSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT || (current && isSshGrantAlias(current)));
 	const local = { command: opts.helperPath, viaConsoleSession: false };
 	const explicit = targetRaw && !(inSsh && !targetRaw.startsWith("/") && isSshGrantAlias(targetRaw));
-	let target = explicit && targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home) : undefined;
+	let target = explicit && targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home, opts.cwd) : undefined;
 	if (target) {
 		const absolute = posix.resolve(opts.cwd ?? process.cwd(), target);
 		if (!available(absolute)) return { ...local, args: [], error: `Target not found: ${target}. Pass ssh, helper, an installed Mac app name, or an existing path.` };
@@ -755,6 +758,15 @@ export class LocalComputer {
 			});
 	}
 
+	async macGrantReports() {
+		await this.ready();
+		const client = this.client;
+		if (!client || client.isStopped || this.connector) throw new Error("No active local Mac helper.");
+		const [fresh, active] = await Promise.all([computerReport(), client.grantReport()]);
+		if (!fresh.answered || this.client !== client || client.isStopped) throw new Error("Could not verify the active Mac helper.");
+		return { fresh, active };
+	}
+
 	async status(): Promise<string> {
 		await this.ready();
 		const helper = this.find();
@@ -763,13 +775,12 @@ export class LocalComputer {
 			try {
 				// Screen capture access can be cached for the lifetime of a Mac helper.
 				if (process.platform === "darwin" && !this.connector) {
-					const [fresh, active] = await Promise.all([computerReport(), this.client.grantReport()]);
-					if (!fresh.answered) throw new Error("Permission check failed");
+					const { fresh, active } = await this.macGrantReports();
 					return macPermissionStatus(fresh, active);
 				}
 				report = await this.client.grantReport();
 			} catch {
-				return `${this.client.isStopped ? "The computer-use helper stopped." : "The computer-use helper isn't answering."} Run '${COMMAND_NAME} doctor' to diagnose.`;
+				return `${this.client?.isStopped ? "The computer-use helper stopped." : "The computer-use helper isn't answering."} Run '${COMMAND_NAME} doctor' to diagnose.`;
 			}
 			const blocked = grantsText(report.missing);
 			if (blocked) return blocked;
@@ -843,10 +854,17 @@ function grantState(report: GrantReport, name: string): boolean | undefined {
 	return matches.length === 1 && typeof matches[0].ok === "boolean" ? matches[0].ok : undefined;
 }
 
+function sameProgram(report: GrantReport, active: GrantReport): boolean {
+	return Boolean(report.program?.name && active.program?.name && report.program.path.startsWith("/") && report.program.path === active.program.path);
+}
+
+const UNVERIFIED_PROGRAM = "Mac access unknown. Cannot confirm the same program in both helpers. Check lsu doctor and reconnect LSU after current work finishes.";
+
 export function macPermissionStatus(report: GrantReport, active: GrantReport = report): string {
+	if (!sameProgram(report, active)) return UNVERIFIED_PROGRAM;
 	const lines = Object.entries(MAC_PERMISSIONS).map(([key, { name, purpose }]) => {
 		const ok = grantState(report, name);
-		if (ok === true && (grantState(active, name) !== true || active.program?.path !== report.program?.path)) {
+		if (ok === true && grantState(active, name) !== true) {
 			return `${name}: enabled in macOS but unavailable in the active helper. Finish current work, reconnect LSU and recheck computer_status.`;
 		}
 		if (ok === true) return `${name}: granted.`;
@@ -877,13 +895,15 @@ export function permissionPlan(permission: MacPermission | "all", report: Comput
 }
 
 // The tool can only guide the current session. No caller-supplied app, path, flags or "all".
-export async function requestPermission(args: Record<string, unknown>): Promise<CallResult> {
+export async function requestPermission(computer: LocalComputer, args: Record<string, unknown>): Promise<CallResult> {
 	try {
 		const key = args.permission;
 		if (Object.keys(args).length !== 1 || (key !== "accessibility" && key !== "screen-recording")) {
 			throw new Error("Choose one permission: accessibility or screen-recording.");
 		}
-		const plan = permissionPlan(key, await computerReport(), process.getuid?.(), macConsoleUid());
+		const { fresh, active } = await computer.macGrantReports();
+		if (!sameProgram(fresh, active)) throw new Error(UNVERIFIED_PROGRAM);
+		const plan = permissionPlan(key, fresh, process.getuid?.(), macConsoleUid());
 		const { name, purpose } = MAC_PERMISSIONS[key];
 		if (!plan) return { content: [{ type: "text", text: `${name} is already granted. No settings opened.` }] };
 		if (plan.ssh) {

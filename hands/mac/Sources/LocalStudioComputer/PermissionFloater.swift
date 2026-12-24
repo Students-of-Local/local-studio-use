@@ -22,8 +22,15 @@ enum PermissionGrantCLI {
         }
 
         let responsible = AccessibilityGrant.responsibleProgram()
-        let resolvedTargetPath = options.targetPath.map {
-            PermissionHelper.resolveTargetPath($0, helperPath: AccessibilityGrant.ownPath)
+        let env = ProcessInfo.processInfo.environment
+        let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].contains { env[$0]?.isEmpty == false }
+        let resolvedTargetPath = options.targetPath.flatMap {
+            PermissionHelper.resolveTargetPath($0, helperPath: AccessibilityGrant.ownPath,
+                                               responsiblePath: responsible.path, sshSession: ssh)
+        }
+        if options.targetPath != nil && resolvedTargetPath == nil {
+            FileHandle.standardError.write(Data("Cannot verify the SSH program. Check lsu doctor.\n".utf8))
+            return 1
         }
         let explicitTarget = resolvedTargetPath.map { AccessibilityGrant.program(at: $0) }
         let program = explicitTarget ?? responsible
@@ -51,7 +58,11 @@ enum PermissionGrantCLI {
         }
 
         // Only one guide can point at the active Settings pane. The OS releases the lock on exit.
-        let lock = open(AccessibilityGrant.ownPath, O_RDONLY | O_CLOEXEC)
+        var directory = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = confstr(_CS_DARWIN_USER_TEMP_DIR, &directory, directory.count)
+        guard length > 0 && length <= directory.count else { return 1 }
+        let lockPath = (String(cString: directory) as NSString).appendingPathComponent("com.localstudio.use.grant.lock")
+        let lock = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             if lock >= 0 { close(lock) }
             FileHandle.standardError.write(Data("A permission guide may already be open. Finish or close it first.\n".utf8))

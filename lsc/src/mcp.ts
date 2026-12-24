@@ -316,7 +316,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			return { content: [{ type: "text", text: await computer.status() }] };
 		}
 		if (name === "computer_request_permission") {
-			if (permissionGuide && computer?.present) return requestPermission(args);
+			if (permissionGuide && computer?.present) return requestPermission(computer, args);
 			return { isError: true, content: [{ type: "text", text: "Permission guidance requires a local Mac computer session." }] };
 		}
 		if (computer && name === COMPUTER_STOP_TOOL) {

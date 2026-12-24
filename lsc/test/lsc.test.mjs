@@ -583,21 +583,28 @@ test("computer_status probes a fresh Mac helper and reports stale access without
 		import { existsSync } from "node:fs";
 		import { createInterface } from "node:readline";
 		const enabled = existsSync(${JSON.stringify(flag)});
+		const program = {name:"Mac", path:existsSync(${JSON.stringify(flag + ".other")}) ? "/other" : "/original"};
 		for await (const line of createInterface({input:process.stdin})) {
 			const {id,method} = JSON.parse(line);
 			const result = method === "tools/list" ? {tools:[{ name:"shot" }]} :
-				method === "hands/grants" ? {grants:[{name:"Screen Recording",ok:enabled}],missing:[]} : {};
+				method === "hands/grants" ? {program,grants:[{name:"Screen Recording",ok:enabled}],missing:[]} : {};
 			console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
 		}
 	`);
 	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true,
 		outfile: file, define: { "process.platform": '"darwin"' } });
-	const { LocalComputer } = (await import(pathToFileURL(file).href)).default;
+	const { LocalComputer, requestPermission } = (await import(pathToFileURL(file).href)).default;
 	const previous = process.env.LSU_HELPER_BIN;
 	process.env.LSU_HELPER_BIN = helper;
 	const computer = new LocalComputer();
 	try {
 		assert.match(await computer.status(), /Screen Recording: off/);
+		writeFileSync(flag + ".other", "");
+		assert.match(await computer.status(), /Cannot confirm the same program/);
+		const refused = await requestPermission(computer, { permission: "screen-recording" });
+		assert.equal(refused.isError, true);
+		assert.match(refused.content[0].text, /Cannot confirm the same program/);
+		rmSync(flag + ".other");
 		writeFileSync(flag, "");
 		assert.match(await computer.status(), /unavailable in the active helper.*reconnect LSU/);
 	} finally {
@@ -634,6 +641,7 @@ test("Mac permission guidance rechecks the caller and only targets the requested
 	report.grants[1].ok = true;
 	assert.equal(plan(report), null);
 	assert.doesNotMatch(macPermissionStatus(report), /computer_request_permission/);
+	assert.match(macPermissionStatus({ ...report, program: undefined }), /unknown/);
 	const stale = { ...report, grants: [report.grants[0], { name: "Screen Recording", ok: false }] };
 	assert.match(macPermissionStatus(report, stale), /Screen Recording: enabled in macOS but unavailable.*reconnect LSU/);
 	assert.doesNotMatch(macPermissionStatus(report, stale), /Screen Recording: granted|computer_request_permission/);
@@ -706,6 +714,7 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 		}
 	}
 	const custom = planGrantCommand(["grant", "accessibility", "--target", "./MyApp.app"], session);
+	assert.deepEqual(planGrantCommand(["grant", "accessibility", "--target", "MyApp.app"], session).args, custom.args);
 	assert.deepEqual(custom.args, ["grant", "accessibility", "--target", "/tmp/lsu-agent/MyApp.app"]);
 	assert.match(buildLaunchAgentPlist("guide", [fakeHelper, ...custom.args], "/dev/null"), /<string>\/tmp\/lsu-agent\/MyApp.app<\/string>/);
 
@@ -734,18 +743,13 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--no-ui"]);
 
 	// `--status` / `--no-ui` is never narrowed or short-circuited by grants inspection.
-	const statusPlan = planGrantCommand(["grant", "--status"], {
-		helperPath: fakeHelper,
-		platform: "darwin",
-		env: {},
-		available: () => true,
-		grants: [
-			{ name: "Accessibility", ok: true, text: "ok" },
-			{ name: "Screen Recording", ok: true, text: "ok" },
-		],
-	});
-	assert.equal(statusPlan.alreadyGranted, undefined);
-	assert.deepEqual(statusPlan.args, ["grant", "--no-ui"]);
+	for (const flag of ["--status", "--no-ui"]) {
+		const report = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: true })) };
+		const statusPlan = planGrantCommand(["grant", "accessibility", "--target", caller.program.path, flag], { ...session, report });
+		assert.equal(statusPlan.alreadyGranted, undefined);
+		assert.equal(statusPlan.viaConsoleSession, false);
+		assert.deepEqual(statusPlan.args, ["grant", "accessibility", "--target", caller.program.path, "--no-ui"]);
+	}
 
 	// Unknown options and missing explicit targets fail fast with an error instead of spawning GUI launchd jobs.
 	const bogusFlag = planGrantCommand(["grant", "--bogus"], {

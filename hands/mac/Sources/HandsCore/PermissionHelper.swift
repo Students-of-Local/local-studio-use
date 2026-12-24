@@ -138,8 +138,11 @@ public enum PermissionHelper {
         _ raw: String,
         helperPath: String,
         homeDirectory: String = NSHomeDirectory(),
+        currentDirectory: String = FileManager.default.currentDirectoryPath,
+        responsiblePath: String? = nil,
+        sshSession: Bool = false,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
-    ) -> String {
+    ) -> String? {
         // A verified executable path may contain leading or trailing spaces in a filename.
         if raw.hasPrefix("/") { return raw }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -148,12 +151,19 @@ public enum PermissionHelper {
             return helperPath
         }
         if lower == "ssh" || lower == "sshd" || lower == "sshd-session" {
-            for candidate in ["/usr/libexec/sshd-session", "/usr/sbin/sshd"] where fileExists(candidate) {
+            let paths = ["/usr/libexec/sshd-session", "/usr/sbin/sshd"]
+            if let responsiblePath, paths.contains(responsiblePath) {
+                return fileExists(responsiblePath) ? responsiblePath : nil
+            }
+            if sshSession { return nil }
+            for candidate in paths where fileExists(candidate) {
                 return candidate
             }
             return "/usr/libexec/sshd-session"
         }
         if !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.hasPrefix("~") {
+            let relative = (currentDirectory as NSString).appendingPathComponent(trimmed)
+            if fileExists(relative) { return relative }
             let appName = trimmed.lowercased().hasSuffix(".app") ? trimmed : "\(trimmed).app"
             let roots = [
                 "/Applications",
