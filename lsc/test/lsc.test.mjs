@@ -573,6 +573,40 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });
 
+test("computer_status probes a fresh Mac helper and reports stale access without restarting the active helper", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-stale-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const helper = join(dir, "probe.mjs");
+	const flag = join(dir, "enabled");
+	const file = join(dir, "computer.cjs");
+	writeFileSync(helper, `
+		import { existsSync } from "node:fs";
+		import { createInterface } from "node:readline";
+		const enabled = existsSync(${JSON.stringify(flag)});
+		for await (const line of createInterface({input:process.stdin})) {
+			const {id,method} = JSON.parse(line);
+			const result = method === "tools/list" ? {tools:[{ name:"shot" }]} :
+				method === "hands/grants" ? {grants:[{name:"Screen Recording",ok:enabled}],missing:[]} : {};
+			console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+		}
+	`);
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true,
+		outfile: file, define: { "process.platform": '"darwin"' } });
+	const { LocalComputer } = (await import(pathToFileURL(file).href)).default;
+	const previous = process.env.LSU_HELPER_BIN;
+	process.env.LSU_HELPER_BIN = helper;
+	const computer = new LocalComputer();
+	try {
+		assert.match(await computer.status(), /Screen Recording: off/);
+		writeFileSync(flag, "");
+		assert.match(await computer.status(), /unavailable in the active helper.*reconnect LSU/);
+	} finally {
+		computer.close();
+		if (previous === undefined) delete process.env.LSU_HELPER_BIN;
+		else process.env.LSU_HELPER_BIN = previous;
+	}
+});
+
 test("Mac permission guidance rechecks the caller and only targets the requested missing grant", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "lsu-guide-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -600,6 +634,9 @@ test("Mac permission guidance rechecks the caller and only targets the requested
 	report.grants[1].ok = true;
 	assert.equal(plan(report), null);
 	assert.doesNotMatch(macPermissionStatus(report), /computer_request_permission/);
+	const stale = { ...report, grants: [report.grants[0], { name: "Screen Recording", ok: false }] };
+	assert.match(macPermissionStatus(report, stale), /Screen Recording: enabled in macOS but unavailable.*reconnect LSU/);
+	assert.doesNotMatch(macPermissionStatus(report, stale), /Screen Recording: granted|computer_request_permission/);
 });
 
 test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions to the GUI console", async (t) => {
@@ -633,39 +670,44 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 		"/tmp/test-home/Applications/Custom.app",
 	);
 
-	// SSH session on Mac with matching non-root GUI console user bridges via launchctl bootstrap gui/<uid> and picks only missing Screen Recording.
-	const sshPlan = planGrantCommand(["grant"], {
-		helperPath: fakeHelper,
-		platform: "darwin",
-		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
-		uid: 501,
-		consoleUid: 501,
-		available: (p) => p === "/usr/libexec/sshd-session",
-		grants: [
-			{ name: "Accessibility", ok: true, text: "ok" },
-			{ name: "Screen Recording", ok: false, text: "missing" },
-		],
-	});
-	assert.equal(sshPlan.viaConsoleSession, true);
-	assert.equal(sshPlan.consoleUid, 501);
-	assert.equal(sshPlan.command, fakeHelper);
-	assert.deepEqual(sshPlan.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session"]);
-
-	// Explicit `lsu grant ssh` over SSH narrows to missing Accessibility when Screen Recording is granted.
-	const sshA11y = planGrantCommand(["grant", "ssh"], {
-		helperPath: fakeHelper,
-		platform: "darwin",
-		env: { SSH_CLIENT: "192.0.2.1 50000 22" },
-		uid: 501,
-		consoleUid: 501,
-		available: (p) => p === "/usr/libexec/sshd-session",
-		grants: [
-			{ name: "Accessibility", ok: false, text: "missing" },
-			{ name: "Screen Recording", ok: true, text: "ok" },
-		],
-	});
-	assert.equal(sshA11y.viaConsoleSession, true);
-	assert.deepEqual(sshA11y.args, ["grant", "accessibility", "--target", "/usr/libexec/sshd-session"]);
+	const caller = {
+		helper: fakeHelper, answered: true, missing: [],
+		program: { name: "sshd", path: "/usr/sbin/sshd" },
+		grants: [{ name: "Accessibility", ok: true }, { name: "Screen Recording", ok: false }],
+	};
+	const session = {
+		helperPath: fakeHelper, platform: "darwin", env: { SSH_CLIENT: "test" }, uid: 501, consoleUid: 501,
+		report: caller, available: () => true, cwd: "/tmp/lsu-agent",
+	};
+	// Both executables exist. Use the caller even when the alias would choose sshd-session.
+	for (const args of [[], ["ssh"], ["all"], ["screen-recording"]]) {
+		const plan = planGrantCommand(["grant", ...args], session);
+		assert.equal(plan.viaConsoleSession, true);
+		assert.equal(plan.consoleUid, 501);
+		assert.equal(plan.command, fakeHelper);
+		assert.deepEqual(plan.args, ["grant", "screen-recording", "--target", "/usr/sbin/sshd"]);
+	}
+	for (const key of ["accessibility", "screen-recording"]) {
+		const args = ["grant", key];
+		for (const report of [undefined, { ...caller, answered: false }, { ...caller, grants: [] },
+			{ ...caller, program: { name: "Terminal", path: "/Applications/Terminal.app" } }]) {
+			const refused = planGrantCommand(args, { ...session, report });
+			assert.ok(refused.error);
+			assert.equal(refused.viaConsoleSession, false);
+		}
+		const granted = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: true })) };
+		assert.equal(planGrantCommand(args, { ...session, report: granted }).alreadyGranted, true);
+		const denied = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: false })) };
+		assert.deepEqual(planGrantCommand(args, { ...session, report: denied }).args, ["grant", key, "--target", "/usr/sbin/sshd"]);
+		for (const consoleUid of [null, 0, 502]) {
+			const headless = planGrantCommand(args, { ...session, env: {}, consoleUid, report: { ...denied, program: { name: "Terminal", path: "/Applications/Terminal.app" } } });
+			assert.deepEqual(headless.args, [...args, "--no-ui"]);
+			assert.equal(headless.viaConsoleSession, false);
+		}
+	}
+	const custom = planGrantCommand(["grant", "accessibility", "--target", "./MyApp.app"], session);
+	assert.deepEqual(custom.args, ["grant", "accessibility", "--target", "/tmp/lsu-agent/MyApp.app"]);
+	assert.match(buildLaunchAgentPlist("guide", [fakeHelper, ...custom.args], "/dev/null"), /<string>\/tmp\/lsu-agent\/MyApp.app<\/string>/);
 
 	// Root / LoginWindow UID 0 never bridges to a GUI Aqua session.
 	const rootSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
@@ -677,7 +719,7 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 		available: (p) => p === "/usr/libexec/sshd-session",
 	});
 	assert.equal(rootSsh.viaConsoleSession, false);
-	assert.deepEqual(rootSsh.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session", "--no-ui"]);
+	assert.deepEqual(rootSsh.args, ["grant", "screen-recording", "--no-ui"]);
 
 	// SSH session without a matching local GUI console falls back cleanly to --no-ui.
 	const headlessSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
@@ -689,7 +731,7 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 		available: (p) => p === "/usr/libexec/sshd-session",
 	});
 	assert.equal(headlessSsh.viaConsoleSession, false);
-	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session", "--no-ui"]);
+	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--no-ui"]);
 
 	// `--status` / `--no-ui` is never narrowed or short-circuited by grants inspection.
 	const statusPlan = planGrantCommand(["grant", "--status"], {
@@ -732,6 +774,7 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 
 	// Local Mac session with shorthand `lsu grant ssh`.
 	const localSsh = planGrantCommand(["grant", "ssh"], {
+		uid: 501, consoleUid: 501,
 		helperPath: fakeHelper,
 		platform: "darwin",
 		env: {},

@@ -232,6 +232,7 @@ final class PermissionHelperTests: XCTestCase {
     }
 
     func testGrantTargetAliasesAndFallbackFrame() {
+        XCTAssertEqual(PermissionHelper.resolveTargetPath("/tmp/target ", helperPath: "/bin/h"), "/tmp/target ")
         XCTAssertEqual(
             try? PermissionHelper.parseGrantArgs(["screen-recording", "ssh"]).get(),
             PermissionHelper.GrantOptions(scope: .screenRecording, noUI: false, targetPath: "ssh")

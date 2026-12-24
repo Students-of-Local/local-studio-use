@@ -221,6 +221,7 @@ export function resolveGrantTarget(
 	available: (p: string) => boolean = existsSync,
 	home = homedir(),
 ): string {
+	if (platform === "darwin" && raw.startsWith("/")) return raw;
 	const trimmed = raw.trim();
 	const lower = trimmed.toLowerCase();
 	if (lower === "helper" || lower === "lsu" || lower === "local-studio-use" || lower === "local-studio-computer") {
@@ -305,7 +306,8 @@ export function planGrantCommand(
 		consoleUid?: number | null;
 		available?: (p: string) => boolean;
 		home?: string;
-		grants?: Grant[];
+		report?: ComputerReport;
+		cwd?: string;
 	},
 ): GrantCommandPlan {
 	const platform = opts.platform ?? process.platform;
@@ -360,69 +362,31 @@ export function planGrantCommand(
 		}
 	}
 
-	const inSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
-	const canNarrowFromGrants = !scope && !noUI && Boolean(opts.grants) && (!targetRaw || (inSsh && isSshGrantAlias(targetRaw)));
-	if (canNarrowFromGrants && opts.grants) {
-		const missingA11y = opts.grants.some((g) => g.name.toLowerCase().includes("accessibility") && !g.ok);
-		const missingScreen = opts.grants.some((g) => g.name.toLowerCase().includes("screen") && !g.ok);
-		if (!missingA11y && !missingScreen && opts.grants.some(g => g.name === "Accessibility" && g.ok)
-			&& opts.grants.some(g => g.name === "Screen Recording" && g.ok)) {
-			return { command: opts.helperPath, args: ["grant", "all", "--no-ui"], viaConsoleSession: false, alreadyGranted: true };
+	const { uid, consoleUid, report } = opts;
+	const current = report?.program?.path;
+	const inSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT || (current && isSshGrantAlias(current)));
+	const local = { command: opts.helperPath, viaConsoleSession: false };
+	const explicit = targetRaw && !(inSsh && !targetRaw.startsWith("/") && isSshGrantAlias(targetRaw));
+	let target = explicit && targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home) : undefined;
+	if (target) {
+		const absolute = posix.resolve(opts.cwd ?? process.cwd(), target);
+		if (!available(absolute)) return { ...local, args: [], error: `Target not found: ${target}. Pass ssh, helper, an installed Mac app name, or an existing path.` };
+		target = absolute;
+	}
+	const argsForTarget = ["grant", ...(scope ? [scope] : []), ...(target ? ["--target", target] : [])];
+	// Read status in the original caller, never open Settings in someone else's desktop.
+	if (noUI || !uid || uid < 0 || uid !== consoleUid) return { ...local, args: [...argsForTarget, "--no-ui"] };
+	if (!target || target === current) {
+		if (!report) return { ...local, args: [], error: "Cannot verify permissions. Run lsu doctor." };
+		try {
+			const plan = permissionPlan((scope ?? "all") as MacPermission | "all", report, uid, consoleUid, env);
+			if (!plan) return { ...local, args: [], alreadyGranted: true };
+			return { ...local, args: plan.args, displayTarget: current, viaConsoleSession: plan.ssh, consoleUid: uid };
+		} catch (error) {
+			return { ...local, args: [], error: error instanceof Error ? error.message : String(error) };
 		}
-		if (missingScreen && !missingA11y) scope = "screen-recording";
-		else if (missingA11y && !missingScreen) scope = "accessibility";
-		else scope = "all";
 	}
-	if (!targetRaw && inSsh) {
-		targetRaw = "ssh";
-	}
-
-	const resolvedTarget = targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home) : undefined;
-	if (resolvedTarget && resolvedTarget !== opts.helperPath && !available(resolvedTarget)) {
-		return {
-			command: opts.helperPath,
-			args: [],
-			viaConsoleSession: false,
-			error: `Target not found: ${resolvedTarget}. Pass ssh, helper, an installed Mac app name, or an existing path.`,
-		};
-	}
-
-	const helperArgs = ["grant"];
-	if (scope) helperArgs.push(scope);
-	if (resolvedTarget) helperArgs.push("--target", resolvedTarget);
-	if (noUI) helperArgs.push("--no-ui");
-
-	if (inSsh && !noUI) {
-		if (
-			typeof opts.uid === "number" &&
-			opts.uid > 0 &&
-			typeof opts.consoleUid === "number" &&
-			opts.consoleUid > 0 &&
-			opts.uid === opts.consoleUid
-		) {
-			return {
-				command: opts.helperPath,
-				args: helperArgs,
-				displayTarget: resolvedTarget,
-				viaConsoleSession: true,
-				consoleUid: opts.uid,
-			};
-		}
-		// No matching local GUI session on this Mac: degrade cleanly to --no-ui status instructions.
-		return {
-			command: opts.helperPath,
-			args: [...helperArgs, "--no-ui"],
-			displayTarget: resolvedTarget,
-			viaConsoleSession: false,
-		};
-	}
-
-	return {
-		command: opts.helperPath,
-		args: helperArgs,
-		displayTarget: resolvedTarget,
-		viaConsoleSession: false,
-	};
+	return { ...local, args: argsForTarget, displayTarget: target, viaConsoleSession: inSsh, consoleUid: uid };
 }
 
 function macConsoleUid(): number | null {
@@ -469,10 +433,9 @@ export async function runNativeGrant(args: string[]): Promise<number> {
 		console.error(`${HANDS_COMMAND} is not installed. ${handsHowTo()}`);
 		return 1;
 	}
-	let grants: Grant[] | undefined;
+	let report: ComputerReport | undefined;
 	if (process.platform === "darwin" && args[0] !== "grants" && !args.includes("--help") && !args.includes("-h") && !args.includes("--render-preview")) {
-		const report = await computerReport(2_000).catch(() => undefined);
-		if (report?.answered) grants = report.grants;
+		report = await computerReport().catch(() => undefined);
 	}
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
 	const plan = planGrantCommand(args, {
@@ -480,8 +443,8 @@ export async function runNativeGrant(args: string[]): Promise<number> {
 		platform: process.platform,
 		env: process.env,
 		uid,
-		consoleUid: process.platform === "darwin" && Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.SSH_CLIENT) ? macConsoleUid() : null,
-		grants,
+		consoleUid: macConsoleUid(),
+		report,
 	});
 	if (plan.help) {
 		process.stdout.write(
@@ -501,7 +464,7 @@ export async function runNativeGrant(args: string[]): Promise<number> {
 		return 2;
 	}
 	if (plan.alreadyGranted) {
-		process.stdout.write("All Local Studio Use OS permissions are already granted.\n");
+		process.stdout.write("The requested access is already granted. No settings opened.\n");
 		return 0;
 	}
 	if (plan.viaConsoleSession && plan.consoleUid) {
@@ -800,9 +763,9 @@ export class LocalComputer {
 			try {
 				// Screen capture access can be cached for the lifetime of a Mac helper.
 				if (process.platform === "darwin" && !this.connector) {
-					const fresh = await computerReport();
+					const [fresh, active] = await Promise.all([computerReport(), this.client.grantReport()]);
 					if (!fresh.answered) throw new Error("Permission check failed");
-					return macPermissionStatus(fresh);
+					return macPermissionStatus(fresh, active);
 				}
 				report = await this.client.grantReport();
 			} catch {
@@ -875,9 +838,17 @@ const MAC_PERMISSIONS = {
 } as const;
 type MacPermission = keyof typeof MAC_PERMISSIONS;
 
-export function macPermissionStatus(report: GrantReport): string {
+function grantState(report: GrantReport, name: string): boolean | undefined {
+	const matches = report.grants.filter(g => g.name === name);
+	return matches.length === 1 && typeof matches[0].ok === "boolean" ? matches[0].ok : undefined;
+}
+
+export function macPermissionStatus(report: GrantReport, active: GrantReport = report): string {
 	const lines = Object.entries(MAC_PERMISSIONS).map(([key, { name, purpose }]) => {
-		const ok = report.grants.find(g => g.name === name)?.ok;
+		const ok = grantState(report, name);
+		if (ok === true && (grantState(active, name) !== true || active.program?.path !== report.program?.path)) {
+			return `${name}: enabled in macOS but unavailable in the active helper. Finish current work, reconnect LSU and recheck computer_status.`;
+		}
 		if (ok === true) return `${name}: granted.`;
 		if (ok !== false) return `${name}: unknown. Check lsu doctor.`;
 		return `${name}: off. Only needed to ${purpose}. If the user wants help, call computer_request_permission with permission "${key}".`;
@@ -888,17 +859,21 @@ export function macPermissionStatus(report: GrantReport): string {
 	return [target ? `macOS checks ${target}.` : "Mac permissions for this session.", who, ...lines].filter(Boolean).join("\n");
 }
 
-export function permissionPlan(permission: MacPermission, report: ComputerReport, uid?: number, consoleUid?: number | null, env = process.env) {
-	const { name } = MAC_PERMISSIONS[permission];
-	const grant = report.grants.find(g => g.name === name);
-	if (!report.answered || !report.helper || typeof grant?.ok !== "boolean") throw new Error("Cannot verify this permission. Run lsu doctor.");
-	if (grant.ok) return null;
-	if (!uid || uid !== consoleUid) throw new Error("No matching Mac desktop. Sign in to this account at the Mac, then retry.");
+export function permissionPlan(permission: MacPermission | "all", report: ComputerReport, uid?: number, consoleUid?: number | null, env = process.env) {
 	const path = report.program?.path;
-	if (!path?.startsWith("/") || !report.program?.name) throw new Error(`Cannot identify the program. Run lsu grant ${permission} in this session.`);
+	if (!report.answered || !report.helper) throw new Error("Cannot verify this permission. Run lsu doctor.");
+	if (!path?.startsWith("/") || !report.program?.name) throw new Error("Cannot identify the program. Check lsu doctor and update the Mac helper.");
 	const ssh = isSshGrantAlias(path);
 	if (!ssh && (env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT)) throw new Error("Cannot confirm which program owns SSH access. Check lsu doctor.");
-	return { helper: report.helper, args: ["grant", permission, "--target", path], ssh, uid, target: report.program.name };
+	const keys = permission === "all" ? Object.keys(MAC_PERMISSIONS) as MacPermission[] : [permission];
+	const missing = keys.filter(key => {
+		const state = grantState(report, MAC_PERMISSIONS[key].name);
+		if (state === undefined) throw new Error("Cannot verify this permission. Run lsu doctor.");
+		return !state;
+	});
+	if (!missing.length) return null;
+	if (!uid || uid < 0 || uid !== consoleUid) throw new Error("No matching Mac desktop. Sign in to this account at the Mac, then retry.");
+	return { helper: report.helper, args: ["grant", missing.length > 1 ? "all" : missing[0], "--target", path], ssh, uid, target: report.program.name };
 }
 
 // The tool can only guide the current session. No caller-supplied app, path, flags or "all".

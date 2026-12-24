@@ -140,6 +140,8 @@ public enum PermissionHelper {
         homeDirectory: String = NSHomeDirectory(),
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> String {
+        // A verified executable path may contain leading or trailing spaces in a filename.
+        if raw.hasPrefix("/") { return raw }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if lower == "helper" || lower == "lsu" || lower == "local-studio-use" || lower == "local-studio-computer" {
