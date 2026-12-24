@@ -754,13 +754,10 @@ export class ZeroExtBrowser {
 				await close();
 			});
 			await page.init();
-			const isArdia = Boolean(this.spawned?.spawnfile && (this.spawned.spawnfile.endsWith(MAC_ARDIA) || this.spawned.spawnfile === LINUX_ARDIA));
-			if (isArdia) {
-				// Give the hidden view a stable desktop surface before navigation on both macOS and Linux Ardia.
-				await session.send("Emulation.setDeviceMetricsOverride", {
-					width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
-				});
-			}
+			// Give every private headless tab a deterministic desktop viewport without window activation.
+			await session.send("Emulation.setDeviceMetricsOverride", {
+				width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
+			});
 			if (targetUrl !== "about:blank") await page.goto(targetUrl);
 			if (this.closed) throw new Error("Browser session closed");
 			signal?.throwIfAborted();
