@@ -341,6 +341,11 @@ private final class DraggableTargetTileView: NSView, NSDraggingSource {
         addSubview(subtitleLabel)
         addSubview(gripView)
 
+        let settingsWidth = settingsButton.widthAnchor.constraint(equalToConstant: 60)
+        let revealGap = revealButton.leadingAnchor.constraint(equalTo: settingsButton.trailingAnchor, constant: 5)
+        self.settingsWidthConstraint = settingsWidth
+        self.revealGapConstraint = revealGap
+
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -494,6 +499,8 @@ private final class PermissionFloaterPanel: NSPanel {
     private let onClose: () -> Void
     private let onNext: () -> Void
     private let onOpenSettings: () -> Void
+    private var settingsWidthConstraint: NSLayoutConstraint?
+    private var revealGapConstraint: NSLayoutConstraint?
     private var copyResetTimer: Timer?
     private var manualAdvance = false
     private var hasNextStep = false
@@ -627,6 +634,11 @@ private final class PermissionFloaterPanel: NSPanel {
             doneContainer.addSubview(sub)
         }
 
+        let settingsWidth = settingsButton.widthAnchor.constraint(equalToConstant: 60)
+        let revealGap = revealButton.leadingAnchor.constraint(equalTo: settingsButton.trailingAnchor, constant: 5)
+        self.settingsWidthConstraint = settingsWidth
+        self.revealGapConstraint = revealGap
+
         NSLayoutConstraint.activate([
             tintView.topAnchor.constraint(equalTo: effectView.topAnchor),
             tintView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
@@ -672,10 +684,10 @@ private final class PermissionFloaterPanel: NSPanel {
 
             settingsButton.leadingAnchor.constraint(equalTo: activeContainer.leadingAnchor, constant: 12),
             settingsButton.bottomAnchor.constraint(equalTo: activeContainer.bottomAnchor, constant: -10),
-            settingsButton.widthAnchor.constraint(equalToConstant: 60),
+            settingsWidth,
             settingsButton.heightAnchor.constraint(equalToConstant: 22),
 
-            revealButton.leadingAnchor.constraint(equalTo: settingsButton.trailingAnchor, constant: 5),
+            revealGap,
             revealButton.centerYAnchor.constraint(equalTo: settingsButton.centerYAnchor),
             revealButton.widthAnchor.constraint(equalToConstant: 52),
             revealButton.heightAnchor.constraint(equalToConstant: 22),
@@ -768,6 +780,9 @@ private final class PermissionFloaterPanel: NSPanel {
 
     func updateFooterVisibility(width: CGFloat) {
         let compact = width < 240
+        settingsButton.isHidden = compact
+        settingsWidthConstraint?.constant = compact ? 0 : 60
+        revealGapConstraint?.constant = compact ? 0 : 5
         if manualAdvance {
             statusDot.isHidden = true
             statusLabel.isHidden = true
@@ -830,7 +845,12 @@ private final class PermissionFloaterController {
         let initialCheck: (PermissionHelper.PermissionKind) -> Bool = { kind in
             externalTarget ? false : PermissionGrantCLI.isGranted(kind)
         }
-        self.flow = PermissionHelper.Flow(kinds: kinds, isGranted: initialCheck, now: ProcessInfo.processInfo.systemUptime)
+        self.flow = PermissionHelper.Flow(
+            kinds: kinds,
+            isGranted: initialCheck,
+            now: ProcessInfo.processInfo.systemUptime,
+            waitTimeout: 300
+        )
     }
 
     private func liveIsGranted(_ kind: PermissionHelper.PermissionKind) -> Bool {
@@ -901,6 +921,7 @@ private final class PermissionFloaterController {
             },
             onOpenSettings: { [weak self] in
                 guard let self, let current = self.flow.current else { return }
+                self.flow.resetWait(now: ProcessInfo.processInfo.systemUptime)
                 self.openPane(current)
             }
         )

@@ -3,9 +3,9 @@
  * Wire protocol: docs/hands-protocol.md. Cancellation via `notifications/cancelled` and `hands/stop`.
  */
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, posix } from "node:path";
 import { createInterface } from "node:readline";
 import { z, type ZodTypeAny } from "zod";
 
@@ -203,6 +203,17 @@ function toComputerTool(tool: HelperTool, readOnly: boolean): ComputerTool {
 	return { name: PREFIX + tool.name, description: tool.description ?? "", shape, inputSchema, readOnly };
 }
 
+function isSshGrantAlias(raw: string): boolean {
+	const lower = raw.trim().toLowerCase();
+	return (
+		lower === "ssh" ||
+		lower === "sshd" ||
+		lower === "sshd-session" ||
+		lower === "/usr/libexec/sshd-session" ||
+		lower === "/usr/sbin/sshd"
+	);
+}
+
 export function resolveGrantTarget(
 	raw: string,
 	helperPath: string,
@@ -221,14 +232,54 @@ export function resolveGrantTarget(
 		}
 		return "/usr/libexec/sshd-session";
 	}
+	if (platform === "darwin" && trimmed.startsWith("~/")) {
+		return posix.join(home, trimmed.slice(2));
+	}
 	if (platform === "darwin" && !trimmed.includes("/") && !trimmed.startsWith("~")) {
 		const appName = trimmed.endsWith(".app") ? trimmed : `${trimmed}.app`;
-		for (const dir of ["/Applications", join(home, "Applications"), "/System/Applications", "/System/Applications/Utilities"]) {
-			const candidate = join(dir, appName);
+		for (const dir of ["/Applications", posix.join(home, "Applications"), "/System/Applications", "/System/Applications/Utilities"]) {
+			const candidate = posix.join(dir, appName);
 			if (available(candidate)) return candidate;
 		}
 	}
 	return trimmed;
+}
+
+function escapeXml(value: string): string {
+	return value
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&apos;");
+}
+
+export function buildLaunchAgentPlist(label: string, programArgs: string[], errLogPath: string): string {
+	const argsXml = programArgs.map((arg) => `\t\t<string>${escapeXml(arg)}</string>`).join("\n");
+	return (
+		`<?xml version="1.0" encoding="UTF-8"?>\n` +
+		`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n` +
+		`<plist version="1.0">\n` +
+		`<dict>\n` +
+		`\t<key>Label</key>\n` +
+		`\t<string>${escapeXml(label)}</string>\n` +
+		`\t<key>ProgramArguments</key>\n` +
+		`\t<array>\n` +
+		`${argsXml}\n` +
+		`\t</array>\n` +
+		`\t<key>RunAtLoad</key>\n` +
+		`\t<true/>\n` +
+		`\t<key>LaunchOnlyOnce</key>\n` +
+		`\t<true/>\n` +
+		`\t<key>LimitLoadToSessionType</key>\n` +
+		`\t<string>Aqua</string>\n` +
+		`\t<key>StandardOutPath</key>\n` +
+		`\t<string>/dev/null</string>\n` +
+		`\t<key>StandardErrorPath</key>\n` +
+		`\t<string>${escapeXml(errLogPath)}</string>\n` +
+		`</dict>\n` +
+		`</plist>\n`
+	);
 }
 
 export interface GrantCommandPlan {
@@ -236,6 +287,7 @@ export interface GrantCommandPlan {
 	args: string[];
 	displayTarget?: string;
 	viaConsoleSession: boolean;
+	consoleUid?: number;
 	alreadyGranted?: boolean;
 	help?: boolean;
 	error?: string;
@@ -275,7 +327,6 @@ export function planGrantCommand(
 	let scope: string | undefined;
 	let targetRaw: string | undefined;
 	let noUI = false;
-	const passthrough: string[] = [];
 
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
@@ -295,7 +346,7 @@ export function planGrantCommand(
 			}
 			return { command: opts.helperPath, args: ["grant", "--render-preview", next], viaConsoleSession: false };
 		} else if (a.startsWith("-")) {
-			passthrough.push(a);
+			return { command: opts.helperPath, args: [], viaConsoleSession: false, error: `Unknown grant option: ${a}` };
 		} else if (GRANT_SCOPES.has(a.toLowerCase())) {
 			if (scope) {
 				return { command: opts.helperPath, args: [], viaConsoleSession: false, error: `Multiple permission scopes given: ${a}` };
@@ -304,15 +355,16 @@ export function planGrantCommand(
 		} else if (!targetRaw) {
 			targetRaw = a;
 		} else {
-			passthrough.push(a);
+			return { command: opts.helperPath, args: [], viaConsoleSession: false, error: `Unexpected grant argument: ${a}` };
 		}
 	}
 
 	const inSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
-	if (!scope && opts.grants && !targetRaw) {
+	const canNarrowFromGrants = !scope && !noUI && Boolean(opts.grants) && (!targetRaw || (inSsh && isSshGrantAlias(targetRaw)));
+	if (canNarrowFromGrants && opts.grants) {
 		const missingA11y = opts.grants.some((g) => g.name.toLowerCase().includes("accessibility") && !g.ok);
 		const missingScreen = opts.grants.some((g) => g.name.toLowerCase().includes("screen") && !g.ok);
-		if (!missingA11y && !missingScreen && opts.grants.length > 0) {
+		if (!missingA11y && !missingScreen && opts.grants.length > 0 && !targetRaw) {
 			return { command: opts.helperPath, args: ["grant", "all", "--no-ui"], viaConsoleSession: false, alreadyGranted: true };
 		}
 		if (missingScreen && !missingA11y) scope = "screen-recording";
@@ -324,19 +376,34 @@ export function planGrantCommand(
 	}
 
 	const resolvedTarget = targetRaw ? resolveGrantTarget(targetRaw, opts.helperPath, platform, available, home) : undefined;
+	if (resolvedTarget && resolvedTarget !== opts.helperPath && !available(resolvedTarget)) {
+		return {
+			command: opts.helperPath,
+			args: [],
+			viaConsoleSession: false,
+			error: `Target not found: ${resolvedTarget}. Pass ssh, helper, an installed Mac app name, or an existing path.`,
+		};
+	}
+
 	const helperArgs = ["grant"];
 	if (scope) helperArgs.push(scope);
 	if (resolvedTarget) helperArgs.push("--target", resolvedTarget);
 	if (noUI) helperArgs.push("--no-ui");
-	helperArgs.push(...passthrough);
 
 	if (inSsh && !noUI) {
-		if (opts.uid !== undefined && opts.consoleUid !== null && opts.consoleUid !== undefined && opts.uid === opts.consoleUid) {
+		if (
+			typeof opts.uid === "number" &&
+			opts.uid > 0 &&
+			typeof opts.consoleUid === "number" &&
+			opts.consoleUid > 0 &&
+			opts.uid === opts.consoleUid
+		) {
 			return {
-				command: "/bin/launchctl",
-				args: ["asuser", String(opts.uid), opts.helperPath, ...helperArgs],
+				command: opts.helperPath,
+				args: helperArgs,
 				displayTarget: resolvedTarget,
 				viaConsoleSession: true,
+				consoleUid: opts.uid,
 			};
 		}
 		// No matching local GUI session on this Mac: degrade cleanly to --no-ui status instructions.
@@ -360,8 +427,54 @@ function macConsoleUid(): number | null {
 	if (process.platform !== "darwin") return null;
 	const res = spawnSync("/usr/bin/stat", ["-f", "%u", "/dev/console"], { encoding: "utf8", timeout: 1_500 });
 	if (res.status !== 0 || !res.stdout) return null;
-	const n = Number(res.stdout.trim());
-	return Number.isInteger(n) ? n : null;
+	const trimmed = res.stdout.trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	const n = Number(trimmed);
+	return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+async function launchInMacGuiSession(uid: number, helperPath: string, helperArgs: string[], displayTarget?: string): Promise<number> {
+	const label = "com.localstudio.use.grant";
+	const domain = `gui/${uid}`;
+	const plistPath = join(tmpdir(), `lsu-grant-${uid}.plist`);
+	const errLogPath = join(tmpdir(), `lsu-grant-${uid}.err`);
+	rmSync(errLogPath, { force: true });
+	writeFileSync(plistPath, buildLaunchAgentPlist(label, [helperPath, ...helperArgs], errLogPath), { mode: 0o600 });
+
+	// Clear any prior drag-and-drop floater job for this user before bootstrapping the new one.
+	spawnSync("/bin/launchctl", ["bootout", `${domain}/${label}`], { stdio: "ignore", timeout: 3_000 });
+	const boot = spawnSync("/bin/launchctl", ["bootstrap", domain, plistPath], { encoding: "utf8", timeout: 5_000 });
+	rmSync(plistPath, { force: true });
+
+	if (boot.error || boot.status !== 0) {
+		const why = boot.error?.message || (boot.stderr || boot.stdout || "").trim() || `exit ${boot.status ?? 1}`;
+		console.error(`${COMMAND_NAME} grant: could not open the GUI floater in ${domain} (${why}); falling back to --no-ui.`);
+		const fallback = spawnSync(helperPath, [...helperArgs, "--no-ui"], { stdio: "inherit" });
+		return fallback.status && fallback.status !== 0 ? fallback.status : 1;
+	}
+
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	const inspect = spawnSync("/bin/launchctl", ["print", `${domain}/${label}`], { encoding: "utf8", timeout: 2_000 });
+	const printOut = inspect.stdout || "";
+	const exitMatch = /last exit code\s*=\s*(\d+)/.exec(printOut);
+	const notRunning = /state\s*=\s*not running/i.test(printOut);
+	let errText = "";
+	try {
+		errText = readFileSync(errLogPath, "utf8").trim();
+	} catch {
+		// No stderr file yet means the helper launched cleanly.
+	}
+	if (notRunning && exitMatch && Number(exitMatch[1]) !== 0) {
+		console.error(errText || `${COMMAND_NAME} grant: GUI helper exited immediately with code ${exitMatch[1]}.`);
+		return Number(exitMatch[1]) || 1;
+	}
+
+	const targetLabel = displayTarget ? ` for ${displayTarget}` : "";
+	process.stdout.write(
+		`Opened System Settings and the Local Studio Use drag-and-drop icon on this Mac's screen${targetLabel}.\n` +
+			`Drag the icon tile into the Privacy list and switch it on.\n`,
+	);
+	return 0;
 }
 
 /** Runs the native helper's interactive `grant` or `grants` command (macOS drag-and-drop floater, Linux/Windows check). */
@@ -406,15 +519,8 @@ export async function runNativeGrant(args: string[]): Promise<number> {
 		process.stdout.write("All Local Studio Use OS permissions are already granted.\n");
 		return 0;
 	}
-	if (plan.viaConsoleSession) {
-		const child = spawn(plan.command, plan.args, { detached: true, stdio: "ignore" });
-		child.unref();
-		const targetLabel = plan.displayTarget ? ` for ${plan.displayTarget}` : "";
-		process.stdout.write(
-			`Opened System Settings and the Local Studio Use drag-and-drop icon on this Mac's screen${targetLabel}.\n` +
-				`Drag the icon tile into the Privacy list and switch it on.\n`,
-		);
-		return 0;
+	if (plan.viaConsoleSession && plan.consoleUid) {
+		return launchInMacGuiSession(plan.consoleUid, plan.command, plan.args, plan.displayTarget);
 	}
 	const res = spawnSync(plan.command, plan.args, { stdio: "inherit" });
 	return res.status ?? 1;

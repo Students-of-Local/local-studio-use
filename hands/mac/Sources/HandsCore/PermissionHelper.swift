@@ -304,13 +304,19 @@ public enum PermissionHelper {
     }
 
     /// One look at the world: System Settings' frame if it is on screen, and whether the permission is on now.
-    public static func step(_ phase: Phase, now: TimeInterval, settings: CGRect?, granted: Bool) -> Phase {
+    public static func step(
+        _ phase: Phase,
+        now: TimeInterval,
+        settings: CGRect?,
+        granted: Bool,
+        waitTimeout: TimeInterval = waitForSettings
+    ) -> Phase {
         switch phase {
         case .waiting(let since):
             // Already on, or System Settings never came: there's nothing to help with.
             if granted { return .closed }
             if settings != nil { return .showing(missingSince: nil) }
-            return now - since > waitForSettings ? .closed : phase
+            return now - since > waitTimeout ? .closed : phase
         case .showing(let missingSince):
             if granted { return .done(since: now) }
             if settings != nil { return .showing(missingSince: nil) }
@@ -345,6 +351,7 @@ public enum PermissionHelper {
         public private(set) var queue: [PermissionKind]
         public private(set) var index: Int
         public private(set) var phase: Phase
+        public let waitTimeout: TimeInterval
 
         public var current: PermissionKind? {
             index < queue.count && phase != .closed ? queue[index] : nil
@@ -359,20 +366,26 @@ public enum PermissionHelper {
         public var totalSteps: Int { queue.count }
         public var isFinished: Bool { current == nil }
 
-        public init(kinds: [PermissionKind], isGranted: (PermissionKind) -> Bool, now: TimeInterval) {
+        public init(
+            kinds: [PermissionKind],
+            isGranted: (PermissionKind) -> Bool,
+            now: TimeInterval,
+            waitTimeout: TimeInterval = PermissionHelper.waitForSettings
+        ) {
             var pending: [PermissionKind] = []
             for kind in kinds where !isGranted(kind) && !pending.contains(kind) {
                 pending.append(kind)
             }
             self.queue = pending
             self.index = 0
+            self.waitTimeout = waitTimeout
             self.phase = pending.isEmpty ? .closed : .waiting(since: now)
         }
 
         public mutating func step(now: TimeInterval, settings: CGRect?, isGranted: (PermissionKind) -> Bool) -> Transition {
             guard let kind = current else { return .finished(allGranted: queue.allSatisfy(isGranted)) }
             let grantedNow = isGranted(kind)
-            let nextPhase = PermissionHelper.step(phase, now: now, settings: settings, granted: grantedNow)
+            let nextPhase = PermissionHelper.step(phase, now: now, settings: settings, granted: grantedNow, waitTimeout: waitTimeout)
             phase = nextPhase
             guard nextPhase == .closed else { return .none }
             if grantedNow {
@@ -390,6 +403,13 @@ public enum PermissionHelper {
             }
             index = queue.count
             return .finished(allGranted: false)
+        }
+
+        /// Resets the `.waiting` deadline when the user explicitly re-opens System Settings.
+        public mutating func resetWait(now: TimeInterval) {
+            if case .waiting = phase {
+                phase = .waiting(since: now)
+            }
         }
 
         /// Manually advances to the next pending pane (used when helping grant an external `--target` app whose TCC

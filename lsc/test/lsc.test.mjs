@@ -566,28 +566,36 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions to the GUI console", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "lsu-grant-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const file = join(dir, "computer.cjs");
-	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: file });
-	const { planGrantCommand, resolveGrantTarget } = (await import(pathToFileURL(file).href)).default;
+	const computerFile = join(dir, "computer.cjs");
+	const doctorFile = join(dir, "doctor.cjs");
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: computerFile });
+	buildSync({ entryPoints: [join(here, "../src/doctor.ts")], platform: "node", bundle: true, outfile: doctorFile });
+	const { buildLaunchAgentPlist, planGrantCommand, resolveGrantTarget } = (await import(pathToFileURL(computerFile).href)).default;
+	const { doctorGrantHint } = (await import(pathToFileURL(doctorFile).href)).default;
 
+	const fakeHelper = "/opt/local-studio/bin/local-studio-computer";
 	assert.equal(
-		resolveGrantTarget("ssh", "/Users/a/.local/bin/local-studio-computer", "darwin", (p) => p === "/usr/libexec/sshd-session"),
+		resolveGrantTarget("ssh", fakeHelper, "darwin", (p) => p === "/usr/libexec/sshd-session"),
 		"/usr/libexec/sshd-session",
 	);
 	assert.equal(
-		resolveGrantTarget("helper", "/Users/a/.local/bin/local-studio-computer", "darwin", () => false),
-		"/Users/a/.local/bin/local-studio-computer",
+		resolveGrantTarget("helper", fakeHelper, "darwin", () => false),
+		fakeHelper,
 	);
 	assert.equal(
-		resolveGrantTarget("T3 Code", "/bin/h", "darwin", (p) => p === "/Applications/T3 Code.app", "/Users/a"),
+		resolveGrantTarget("T3 Code", "/bin/h", "darwin", (p) => p === "/Applications/T3 Code.app", "/tmp/test-home"),
 		"/Applications/T3 Code.app",
 	);
+	assert.equal(
+		resolveGrantTarget("~/Applications/Custom.app", "/bin/h", "darwin", () => false, "/tmp/test-home"),
+		"/tmp/test-home/Applications/Custom.app",
+	);
 
-	// SSH session on Mac with matching GUI console user bridges via launchctl asuser and picks only missing Screen Recording.
+	// SSH session on Mac with matching non-root GUI console user bridges via launchctl bootstrap gui/<uid> and picks only missing Screen Recording.
 	const sshPlan = planGrantCommand(["grant"], {
-		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		helperPath: fakeHelper,
 		platform: "darwin",
-		env: { SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22" },
+		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
 		uid: 501,
 		consoleUid: 501,
 		available: (p) => p === "/usr/libexec/sshd-session",
@@ -597,20 +605,41 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 		],
 	});
 	assert.equal(sshPlan.viaConsoleSession, true);
-	assert.equal(sshPlan.command, "/bin/launchctl");
-	assert.deepEqual(sshPlan.args, [
-		"asuser",
-		"501",
-		"/Users/a/.local/bin/local-studio-computer",
-		"grant",
-		"screen-recording",
-		"--target",
-		"/usr/libexec/sshd-session",
-	]);
+	assert.equal(sshPlan.consoleUid, 501);
+	assert.equal(sshPlan.command, fakeHelper);
+	assert.deepEqual(sshPlan.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session"]);
+
+	// Explicit `lsu grant ssh` over SSH narrows to missing Accessibility when Screen Recording is granted.
+	const sshA11y = planGrantCommand(["grant", "ssh"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_CLIENT: "192.0.2.1 50000 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: (p) => p === "/usr/libexec/sshd-session",
+		grants: [
+			{ name: "Accessibility", ok: false, text: "missing" },
+			{ name: "Screen Recording", ok: true, text: "ok" },
+		],
+	});
+	assert.equal(sshA11y.viaConsoleSession, true);
+	assert.deepEqual(sshA11y.args, ["grant", "accessibility", "--target", "/usr/libexec/sshd-session"]);
+
+	// Root / LoginWindow UID 0 never bridges to a GUI Aqua session.
+	const rootSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_TTY: "/dev/ttys001" },
+		uid: 0,
+		consoleUid: 0,
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(rootSsh.viaConsoleSession, false);
+	assert.deepEqual(rootSsh.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session", "--no-ui"]);
 
 	// SSH session without a matching local GUI console falls back cleanly to --no-ui.
 	const headlessSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
-		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		helperPath: fakeHelper,
 		platform: "darwin",
 		env: { SSH_TTY: "/dev/ttys001" },
 		uid: 501,
@@ -620,16 +649,78 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	assert.equal(headlessSsh.viaConsoleSession, false);
 	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--target", "/usr/libexec/sshd-session", "--no-ui"]);
 
+	// `--status` / `--no-ui` is never narrowed or short-circuited by grants inspection.
+	const statusPlan = planGrantCommand(["grant", "--status"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: {},
+		available: () => true,
+		grants: [
+			{ name: "Accessibility", ok: true, text: "ok" },
+			{ name: "Screen Recording", ok: true, text: "ok" },
+		],
+	});
+	assert.equal(statusPlan.alreadyGranted, undefined);
+	assert.deepEqual(statusPlan.args, ["grant", "--no-ui"]);
+
+	// Unknown options and missing explicit targets fail fast with an error instead of spawning GUI launchd jobs.
+	const bogusFlag = planGrantCommand(["grant", "--bogus"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: () => true,
+		grants: [
+			{ name: "Accessibility", ok: true, text: "ok" },
+			{ name: "Screen Recording", ok: true, text: "ok" },
+		],
+	});
+	assert.match(bogusFlag.error ?? "", /Unknown grant option/);
+
+	const typoTarget = planGrantCommand(["grant", "TypoApp"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: () => false,
+	});
+	assert.match(typoTarget.error ?? "", /Target not found: TypoApp/);
+
 	// Local Mac session with shorthand `lsu grant ssh`.
 	const localSsh = planGrantCommand(["grant", "ssh"], {
-		helperPath: "/Users/a/.local/bin/local-studio-computer",
+		helperPath: fakeHelper,
 		platform: "darwin",
 		env: {},
 		available: (p) => p === "/usr/libexec/sshd-session",
 	});
 	assert.equal(localSsh.viaConsoleSession, false);
-	assert.equal(localSsh.command, "/Users/a/.local/bin/local-studio-computer");
+	assert.equal(localSsh.command, fakeHelper);
 	assert.deepEqual(localSsh.args, ["grant", "--target", "/usr/libexec/sshd-session"]);
+
+	// LaunchAgent plist XML escapes special characters cleanly.
+	const plist = buildLaunchAgentPlist("com.localstudio.use.grant", [fakeHelper, "grant", "--target", "/Applications/A & <B>.app"], "/tmp/err.log");
+	assert.match(plist, /<string>\/Applications\/A &amp; &lt;B&gt;\.app<\/string>/);
+	assert.match(plist, /<key>LimitLoadToSessionType<\/key>\s*<string>Aqua<\/string>/);
+
+	// Doctor grant hint picks exact 1-line commands for macOS SSH/local and Linux.
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: true, text: "ok" }, { name: "Screen Recording", ok: false, text: "missing" }], missing: ["screen"] }, { SSH_CLIENT: "192.0.2.1 50000 22" }) ?? "",
+		/lsu grant screen-recording ssh/,
+	);
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: false, text: "missing" }, { name: "Screen Recording", ok: true, text: "ok" }], missing: ["a11y"] }, { SSH_CONNECTION: "192.0.2.1 1 192.0.2.2 22" }) ?? "",
+		/lsu grant accessibility ssh/,
+	);
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: false, text: "missing" }, { name: "Screen Recording", ok: false, text: "missing" }], missing: ["a11y", "screen"] }, {}) ?? "",
+		/'lsu grant'/,
+	);
+	assert.match(
+		doctorGrantHint("linux", { grants: [{ name: "Apps", ok: false, text: "off" }], missing: [] }, {}) ?? "",
+		/lsu grant --apply/,
+	);
 
 	// `lsu grant --help` exits 0 with examples.
 	const help = await runCli(["grant", "--help"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands });

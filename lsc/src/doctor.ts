@@ -191,6 +191,33 @@ function inspectHarness(path: string, format: "json" | "toml"): { configured: bo
 	}
 }
 
+export function doctorGrantHint(
+	platform: NodeJS.Platform,
+	computer: Pick<ComputerReport, "grants" | "missing">,
+	env: NodeJS.ProcessEnv = process.env,
+): string | null {
+	const failedGrants = computer.grants.filter((g) => !g.ok);
+	if (!computer.missing.length && !failedGrants.length) return null;
+	if (platform === "darwin") {
+		const forSsh =
+			failedGrants.some((g) => /sshd/i.test(g.text)) || Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
+		const onlyScreen = failedGrants.length === 1 && failedGrants[0].name.toLowerCase().includes("screen");
+		const onlyA11y = failedGrants.length === 1 && failedGrants[0].name.toLowerCase().includes("accessibility");
+		const scope = onlyScreen ? "screen-recording" : onlyA11y ? "accessibility" : "";
+		const parts = [COMMAND_NAME, "grant"];
+		if (scope) parts.push(scope);
+		if (forSsh) parts.push("ssh");
+		return `Run '${parts.join(" ")}' to pop up the drag-and-drop icon beside System Settings.`;
+	}
+	if (platform === "linux" && failedGrants.some((g) => g.name === "Apps")) {
+		return `Run '${COMMAND_NAME} grant --apply' to check and enable desktop accessibility.`;
+	}
+	if (computer.missing.length) {
+		return `Run '${COMMAND_NAME} grant' to grant OS permissions.`;
+	}
+	return null;
+}
+
 export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> {
 	const [computer, browsers, lss] = await Promise.all([computerReport(), Promise.resolve(findChromiumBinaries()), lssReport()]);
 	const harnesses: HarnessEntry[] = harnessTargets().map((t) => {
@@ -237,25 +264,9 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 			const why = g.text ? c.dim(` (${g.text})`) : "";
 			process.stdout.write(`    ${icon} ${g.name}${why}\n`);
 		}
-		const failedGrants = computer.grants.filter((g) => !g.ok);
-		if (computer.missing.length || failedGrants.length) {
-			if (report.platform === "darwin") {
-				const forSsh = failedGrants.some((g) => /sshd/i.test(g.text)) || Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
-				const onlyScreen =
-					failedGrants.length === 1 && failedGrants[0].name.toLowerCase().includes("screen");
-				const cmd = onlyScreen
-					? forSsh
-						? `${COMMAND_NAME} grant screen-recording ssh`
-						: `${COMMAND_NAME} grant screen-recording`
-					: forSsh
-						? `${COMMAND_NAME} grant ssh`
-						: `${COMMAND_NAME} grant`;
-				process.stdout.write(`    ${c.cobalt(`Run '${cmd}' to pop up the drag-and-drop icon beside System Settings.`)}\n`);
-			} else if (report.platform === "linux" && failedGrants.some((g) => g.name === "Apps")) {
-				process.stdout.write(`    ${c.cobalt(`Run '${COMMAND_NAME} grant --apply' to check and enable desktop accessibility.`)}\n`);
-			} else if (computer.missing.length) {
-				process.stdout.write(`    ${c.cobalt(`Run '${COMMAND_NAME} grant' to grant OS permissions.`)}\n`);
-			}
+		const hint = doctorGrantHint(report.platform, computer, process.env);
+		if (hint) {
+			process.stdout.write(`    ${c.cobalt(hint)}\n`);
 		}
 	}
 

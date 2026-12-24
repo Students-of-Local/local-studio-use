@@ -244,16 +244,22 @@ final class PermissionHelperTests: XCTestCase {
             "/usr/sbin/sshd"
         )
         XCTAssertEqual(
-            PermissionHelper.resolveTargetPath("helper", helperPath: "/Users/alice/.local/bin/local-studio-computer", fileExists: { _ in false }),
-            "/Users/alice/.local/bin/local-studio-computer"
+            PermissionHelper.resolveTargetPath("helper", helperPath: "/opt/local-studio/bin/local-studio-computer", fileExists: { _ in false }),
+            "/opt/local-studio/bin/local-studio-computer"
         )
         XCTAssertEqual(
-            PermissionHelper.resolveTargetPath("T3 Code", helperPath: "/bin/h", homeDirectory: "/Users/alice", fileExists: { $0 == "/Applications/T3 Code.app" }),
+            PermissionHelper.resolveTargetPath("T3 Code", helperPath: "/bin/h", homeDirectory: "/tmp/test-home", fileExists: { $0 == "/Applications/T3 Code.app" }),
             "/Applications/T3 Code.app"
         )
         let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let fb = PermissionHelper.fallbackFrame(screens: [screen], size: PermissionHelper.floaterSize)
         XCTAssertTrue(screen.contains(fb))
         XCTAssertEqual(fb.size, PermissionHelper.floaterSize)
+
+        var slowFlow = PermissionHelper.Flow(kinds: [.screenRecording], isGranted: { _ in false }, now: 0, waitTimeout: 300)
+        XCTAssertEqual(slowFlow.step(now: 20, settings: nil, isGranted: { _ in false }), .none)
+        XCTAssertEqual(slowFlow.phase, .waiting(since: 0))
+        slowFlow.resetWait(now: 25)
+        XCTAssertEqual(slowFlow.phase, .waiting(since: 25))
     }
 }
