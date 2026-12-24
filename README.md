@@ -3,7 +3,7 @@
 [![CI](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml/badge.svg?branch=main)](https://github.com/Students-of-Local/local-studio-use/actions/workflows/browser-ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-Local Studio Use (`lsu`) is a single command line tool and MCP server for background desktop work and private browser sessions. Use [`lsu`](lsc/README.md) for both. It launches Ardia or Chromium with a temporary profile and needs no browser extension. Desktop work uses the native helper in [`hands/`](hands/). For search, crawl, and archive work, use Local Studio Search (`lss`, also known as Magnus).
+Local Studio Use (`lsu`) is a single command line tool and MCP server for background desktop work and private browser sessions. Use [`lsu`](lsc/README.md) for both. It launches Ardia or Chromium with a temporary profile and needs no browser extension. Desktop work uses the native helper in [`hands/`](hands/). For search, crawl, and archive work, use Local Studio Search (`lss`).
 
 ## Start from source
 

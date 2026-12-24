@@ -194,9 +194,9 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 				: lss.serviceReachable
 					? `, service reachable at ${lss.serviceUrl}`
 					: `, service unreachable at ${lss.serviceUrl}`;
-		process.stdout.write(`  ${sym.ok} Local Studio Search (LSS / Magnus): ${lss.path}${ver}${svc}\n`);
+		process.stdout.write(`  ${sym.ok} Local Studio Search (LSS): ${lss.path}${ver}${svc}\n`);
 	} else {
-		process.stdout.write(`  ${sym.dot} Local Studio Search (LSS / Magnus): not found on PATH\n`);
+		process.stdout.write(`  ${sym.dot} Local Studio Search (LSS): not found on PATH\n`);
 	}
 
 	const configured = harnesses.filter((h) => h.configured).map((h) => h.name);
