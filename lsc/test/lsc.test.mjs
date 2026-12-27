@@ -815,3 +815,77 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	const help = await runCli(["grant", "--help"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands });
 	assert.match(help.stdout, /lsu grant screen-recording ssh/);
 });
+
+test("ARIA names work across snapshots, forms and actions without crossing shadow roots", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	const markup = `
+		<span id="when" hidden>date</span><span id="first"> Booking </span>
+		<input id="pin" type="password" value="private-fixture" aria-label="PIN" aria-labelledby="missing">
+		<input id="date" aria-label="Fallback" aria-labelledby="first missing pin when first">
+		<span id="seat"> Seat   class </span>
+		<select aria-labelledby="seat"><option>Economy</option><option>Business</option></select>
+		<label id="action" for="submit">Confirm trip</label><button id="submit" aria-labelledby="action">Go</button>
+		<span id="terms" hidden>Accept terms<textarea>private-fixture</textarea></span>
+		<input id="consent" type="checkbox" aria-labelledby="terms">
+		<li role="button" value="2" aria-label="Previous"></li><div id="host"></div>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(markup)};
+		const root = document.getElementById('host').attachShadow({mode: 'open'});
+		root.innerHTML = '<span id="first">Return date</span><input aria-labelledby="first"><button aria-label="Accept terms">Proceed</button>';
+		for (const scope of [document, root]) {
+			scope.querySelector('button').onclick = () => document.title += scope === document ? 'main' : 'shadow';
+		}
+	`);
+	const snapshot = await page.snapshot();
+	const fields = await page.form();
+	assert.deepEqual(snapshot.refs.map(r => r.name), ["PIN", "Booking date", "Seat class", "Confirm trip", "Accept terms", "Previous", "Return date", "Accept terms"]);
+	assert.deepEqual(fields.map(f => f.label), ["PIN", "Booking date", "Seat class", "Accept terms", "Return date"]);
+	assert.doesNotMatch(JSON.stringify([snapshot, fields]), /private-fixture/);
+	await assert.rejects(page.fill("private-fixture", "unexpected"), /Field not found/);
+	await assert.rejects(page.click("Accept termsprivate-fixture"), /Element not found/);
+	await assert.rejects(page.click("Accept terms"), /Ambiguous label/);
+	assert.equal(await page.eval("document.getElementById('consent').checked"), false);
+	assert.equal(await page.title(), "");
+	await page.eval("document.getElementById('host').shadowRoot.querySelector('button').remove()");
+	await page.click("Accept terms");
+	assert.equal(await page.eval("document.getElementById('consent').checked"), true);
+	await page.fill("booking DATE", "Tuesday");
+	await page.fill("Return date", "Friday");
+	await page.select("Seat class", "Business");
+	await page.click("Confirm trip");
+	assert.equal(await page.title(), "main");
+	assert.deepEqual(await page.eval(`[document.querySelector('#date').value, document.querySelector('select').value,
+		document.querySelector('#host').shadowRoot.querySelector('input').value]`), ["Tuesday", "Business", "Friday"]);
+
+	const buttons = `<form><label id="mail">E<strong>mail</strong><input aria-labelledby="mail"></label>
+		<span id="clear">Clear form</span><input type="reset" aria-labelledby="clear">
+		<span id="send">Send form</span><input type="image" alt="Send" aria-labelledby="send">
+		<label id="save" for="submit">Save changes</label><button type="button" disabled id="submit" aria-labelledby="save">Go</button>
+		<div id="host"></div></form>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(buttons)};
+		document.title = '';
+		document.querySelector('form').onsubmit = e => { e.preventDefault(); document.title += 'sent'; };
+		document.querySelector('button').onclick = () => document.title += 'saved';
+		const shadow = document.getElementById('host').attachShadow({mode: 'open'});
+		shadow.innerHTML = '<button aria-label="Clear form"></button>';
+		shadow.querySelector('button').onclick = () => document.title += 'shadow';
+	`);
+	assert.equal((await page.form())[0].label, "Email");
+	await page.fill("Email", "test");
+	await assert.rejects(page.click("Clear form"), /Ambiguous label/);
+	assert.equal((await page.form())[0].value, "test");
+	await page.eval("document.getElementById('host').remove()");
+	await page.click("Clear form");
+	assert.equal((await page.form())[0].value, "");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	await page.eval("document.querySelector('button').disabled=false; document.querySelector('button').setAttribute('aria-disabled','true')");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	assert.equal(await page.title(), "");
+	await page.click("Send form");
+	assert.equal(await page.title(), "sent");
+});

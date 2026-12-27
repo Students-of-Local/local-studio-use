@@ -225,6 +225,7 @@ export interface FormField {
 }
 
 const DEEP_DOM_HELPERS = `
+const interactiveSelector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]';
 const queryAllDeep = (root, sel) => {
 	const out = [];
 	const visit = (node) => {
@@ -236,6 +237,27 @@ const queryAllDeep = (root, sel) => {
 	};
 	visit(root);
 	return out;
+};
+const labelledBy = (el) => {
+	const ids = el.getAttribute('aria-labelledby')?.trim();
+	if (!ids) return '';
+	const root = el.getRootNode();
+	const parts = [];
+	for (const id of new Set(ids.split(/\\s+/))) {
+		const label = root.getElementById(id);
+		const omit = 'input, textarea, select, script, style';
+		if (!label || label.closest(omit)) continue;
+		if (!label.querySelector(omit)) parts.push(label.innerText ?? label.textContent ?? '');
+		else {
+			const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+			let text = '';
+			while (walker.nextNode()) {
+				if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
+			}
+			parts.push(text);
+		}
+	}
+	return parts.join(' ').replace(/\\s+/g, ' ').trim();
 };
 const findLabel = (el) => {
 	const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
@@ -331,7 +353,7 @@ export class ZeroExtPage {
 		const res = await this.eval<{ url: string; title: string; refs: { ref: string; role: string; name: string; value?: string }[] }>(`(() => {
 			${DEEP_DOM_HELPERS}
 			const sel = ${interactiveOnly}
-				? 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]'
+				? interactiveSelector
 				: 'h1, h2, h3, a[href], button, input, textarea, select, label, [role]';
 			const els = queryAllDeep(document, sel);
 			const refs = [];
@@ -349,7 +371,7 @@ export class ZeroExtPage {
 				el.setAttribute('data-lsu-ref', ref);
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
 				const labelEl = findLabel(el);
-				const name = (el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+				const name = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 				const val = (el.type !== 'password' && 'value' in el && typeof el.value === 'string' && el.value) ? el.value.slice(0, 120) : undefined;
 				refs.push({ ref, role, name, value: val });
 			}
@@ -378,7 +400,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				const ref = el.getAttribute('data-lsu-ref') || '';
 				const labelEl = findLabel(el);
-				const label = (el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
+				const label = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
 				const options = el.tagName === 'SELECT' ? [...el.options].map(o => o.textContent.trim()) : undefined;
 				out.push({
 					ref,
@@ -431,15 +453,25 @@ export class ZeroExtPage {
 					el = matches[0];
 				} catch {}
 			}
+			const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+			const control = e => (e.tagName === 'LABEL' && e.control) || e;
 			if (!el) {
 				const needle = t.toLowerCase();
-				const cands = queryAllDeep(document, 'button, a, [role="button"], [role="link"], [role="tab"], input[type="submit"], input[type="button"], label');
-				const matching = cands.filter(e => (e.innerText || e.getAttribute('aria-label') || e.value || '').trim().toLowerCase() === needle);
-				if (matching.length > 1) return {ok:false, err:'Ambiguous label'};
-				el = matching[0];
+				const cands = queryAllDeep(document, interactiveSelector + ', a, label');
+				const matching = cands.filter(e => {
+					const aria = e.getAttribute('aria-label');
+					const value = e.matches('input[type="submit"], input[type="button"], input[type="reset"], button') ? e.value : '';
+					const text = e.matches('input, textarea, select') ? '' : e.innerText;
+					return [labelledBy(e), aria, text || aria || value]
+						.some(name => typeof name === 'string' && name.trim().toLowerCase() === needle);
+				});
+				const controls = new Set(matching.map(control));
+				if (controls.size > 1) return {ok:false, err:'Ambiguous label'};
+				el = matching.find(e => e === control(e) && visible(e)) || matching.find(visible) || matching[0];
 			}
 			if (!el) return { ok: false, err: 'Element not found: ' + t };
-			if (el.matches(':disabled, [aria-disabled=true]') || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return {ok:false,err:'Control is unavailable'};
+			const disabled = ':disabled, [aria-disabled=true]';
+			if (!visible(el) || el.matches(disabled) || control(el).matches(disabled)) return {ok:false,err:'Control is unavailable'};
 			el.scrollIntoView({ block: 'center', inline: 'center' });
 			el.click();
 			return { ok: true, desc: (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };
@@ -469,7 +501,7 @@ export class ZeroExtPage {
 				const needle = t.toLowerCase();
 				for (const inp of queryAllDeep(document, 'input, textarea, [contenteditable="true"]')) {
 					const lbl = findLabel(inp)?.innerText;
-					const hay = [lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					const hay = [labelledBy(inp), lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous field'}; el = inp; }
 				}
 			}
@@ -521,7 +553,7 @@ export class ZeroExtPage {
 				const needle = t.toLowerCase();
 				for (const sel of queryAllDeep(document, 'select')) {
 					const lbl = findLabel(sel)?.innerText;
-					const hay = [lbl, sel.getAttribute('aria-label'), sel.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					const hay = [labelledBy(sel), lbl, sel.getAttribute('aria-label'), sel.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous select'}; el = sel; }
 				}
 			}
