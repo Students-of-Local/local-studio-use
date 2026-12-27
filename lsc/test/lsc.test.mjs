@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { buildSync } from "esbuild";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -37,6 +39,66 @@ test("lsu --version and --help print Local Studio Use info", async () => {
 	assert.match(h.stdout, /lsu grant/);
 	assert.match(h.stdout, /Zero browser extensions/);
 	assert.doesNotMatch(h.stdout, /\blsc\b|\blsb\b|Local Studio Computer/);
+});
+
+test("route advice matches the active MCP scope and asks for no extra tool call", async () => {
+	for (const scope of ["browse", "computer", "both", "connector"]) {
+		const args = scope === "connector" ? ["--connector"] : ["--tools", scope];
+		const transport = new StdioClientTransport({
+			command: process.execPath,
+			args: [cliBin, "mcp", ...args],
+			env: { LOCAL_STUDIO_COMPUTER_BIN: fakeHands },
+		});
+		const client = new Client({ name: "scope-test", version: "1" });
+		try {
+			await client.connect(transport);
+			const guide = client.getInstructions();
+			for (const text of ["CLI", "MCP", "approval", "authenticated", "account", "denial", "retry", "fastest"]) {
+				assert.ok(guide.includes(text), scope + ": " + text);
+			}
+			assert.equal(guide.includes("browse_eval"), scope === "browse" || scope === "both");
+			assert.equal(guide.includes("computer_"), scope !== "browse");
+			if (scope === "connector" || scope === "computer") assert.doesNotMatch(guide, /browse_|page\.eval|lsu repl/);
+			if (scope === "browse" || scope === "both") assert.match(guide, /untrusted/);
+		} finally {
+			await client.close();
+		}
+	}
+});
+
+test("standalone repl help exits with stdin open and never consumes a script argument", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-help-"));
+	t.after(() => rmSync(dir, {recursive: true, force: true}));
+	for (const flag of ["--help", "-h"]) {
+		const {stdout} = await execFileAsync(process.execPath, [cliBin, "repl", flag], {timeout: 5000});
+		assert.match(stdout, /page\.eval/);
+		assert.match(stdout, /stdin/);
+		assert.match(stdout, /fastest/);
+		writeFileSync(join(dir, flag), 'return "script ran"');
+		const file = await execFileAsync(process.execPath, [cliBin, "repl", "-f", flag], {cwd: dir, timeout: 5000});
+		assert.equal(file.stdout.trim(), "script ran");
+		await assert.rejects(runCli(["repl", "--json", "-e", flag]), error => JSON.parse(error.stdout).ok === false);
+	}
+});
+
+test("the console example runs and a private tab survives a script error", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const help = await execFileAsync(process.execPath, [cliBin, "repl", "--help"], {timeout: 5000});
+	const code = help.stdout.match(/lsu repl -e '([^']+)'/)?.[1];
+	assert.ok(code);
+	assert.equal((await runCli(["repl", "-e", code])).stdout.trim(), "Draft");
+	const script = `return await withTab("about:blank", async page => {
+		const previous = await page.eval("window.testMarker ?? null")
+		const marker = Math.random().toString(36)
+		await page.eval("window.testMarker = " + JSON.stringify(marker))
+		const rejected = await page.eval("throw Error('expected')").then(() => false, () => true)
+		return [previous, rejected, marker === await page.eval("window.testMarker")]
+	})`;
+	for (let i = 0; i < 2; i++) {
+		const {stdout} = await runCli(["repl", "--json", "--timeout", "15000", "-e", script]);
+		assert.deepEqual(JSON.parse(stdout).result, [null, true, true]);
+	}
 });
 
 test("lsc repl runs computer use calls and hands/stop against helper", async () => {
