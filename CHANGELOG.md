@@ -3,11 +3,13 @@
 ## [Unreleased]
 
 ### Added
+- In the LSU console, `win(id).steps()` fills in missing window IDs and exposes per-step results. Pass `{requireComplete: true}` to stop a script when a batch cannot be confirmed.
 - Run `lsu repl --help` for a console example. CLI help and MCP sessions explain how to choose a fast, approved route.
 - On Windows, browser discovery also checks per-user Chrome and Edge installs and 64-bit Edge.
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
 ### Changed
+- Timed console scripts resume when an app replies, avoiding a timer delay on every native call.
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
 
 ### Fixed

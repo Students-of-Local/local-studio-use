@@ -10,33 +10,133 @@ export interface ReplOptions {
 	json?: boolean;
 }
 
-function parseResult(res: CallResult): unknown {
+type Args = Record<string, unknown>;
+type NativeCall = (verb: string, args?: Args) => Promise<unknown>;
+
+function record(value: unknown): value is Args {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function decode(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return text;
+	}
+}
+
+// A JSON field called "rows" cannot substitute for a separate closing read.
+const receivedRows = new WeakSet<object>();
+
+function parseResult(res: CallResult, batch: boolean): unknown {
+	if (batch && (!Array.isArray(res?.content) || res.content.some(part =>
+		!record(part) || (part.type === "text" ? typeof part.text !== "string" :
+			part.type !== "image" || typeof part.data !== "string" || typeof part.mimeType !== "string")))) {
+		throw Object.assign(new Error("Malformed batch response. Inspect the window before retrying."), { result: res });
+	}
 	const texts = res.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
 		.map((c) => c.text);
-	if (res.isError) {
-		const msg = texts.filter(Boolean).join("\n") || "computer tool failed";
-		throw new Error(msg);
-	}
 	const images = res.content.filter((c) => c.type === "image");
-	if (images.length && !texts.length) return { images };
-	if (texts.length === 1 && !images.length) {
-		try {
-			return JSON.parse(texts[0]);
-		} catch {
-			return texts[0];
-		}
+	const text = texts.join("\n");
+	// Only the first part can be a helper envelope. Rows belong to the app, even if they look like JSON.
+	const first = res.content[0];
+	const envelope = first?.type === "text" && typeof first.text === "string" ? decode(first.text) : undefined;
+	let result: unknown = { text, ...(images.length ? { images } : {}) };
+	if (images.length && !texts.length) result = { images };
+	else if (texts.length === 1 && !images.length) result = envelope;
+	else if (batch && record(envelope)) {
+		const parts = { ...envelope, text, images: images.length ? images : undefined, rows: texts.length > 1 ? texts.slice(1).join("\n") : undefined };
+		if (texts.length > 1) receivedRows.add(parts);
+		result = parts;
 	}
-	return { text: texts.join("\n"), ...(images.length ? { images } : {}) };
+	if (res.isError) {
+		const failure = new Error(text || "computer tool failed");
+		throw batch ? Object.assign(failure, { result: result ?? res }) : failure;
+	}
+	return result;
+}
+
+function stepName(name: string) {
+	return name.replace(/^computer_/, "").replaceAll("-", "_");
+}
+
+function completed(result: unknown, tools: string[], window: number): boolean {
+	if (!record(result) || result.ok !== true || result.error != null || !record(result.data)) return false;
+	const data = result.data;
+	if (data.complete !== true || data.stopped != null || data.read_error != null ||
+		data.done !== tools.length || data.of !== tools.length || !Array.isArray(data.steps) || data.steps.length !== tools.length) return false;
+	if ("read" in data) {
+		if (!record(data.read) || data.read.error != null || ("ok" in data.read && data.read.ok !== true) ||
+			("window" in data.read && data.read.window !== window)) return false;
+		if ("text_below" in data.read && (typeof data.read.text_below !== "boolean" ||
+			data.read.text_below !== receivedRows.has(result))) return false;
+	}
+	return data.steps.every((line: unknown, i: number) => record(line) && line.step === i + 1 &&
+		typeof line.tool === "string" && stepName(line.tool) === tools[i] && line.ok === true &&
+		(!("window" in line) || line.window === window) &&
+		line.error == null && line.opened == null && line.may_land == null &&
+		// The Mac helper also reports how it confirmed a row selection.
+		(!("landed" in line) || line.landed === true || (tools[i] === "click" &&
+			(line.landed === "press" || line.landed === "selection_write" || line.landed === "already_selected"))) &&
+		(line.verified === true || (tools[i] === "wait_for" && line.verified === undefined)));
+}
+
+async function windowSteps(call: NativeCall, window: number, list: Args[], opts: Args = {}) {
+	if (!Number.isSafeInteger(window) || !Array.isArray(list) || !record(opts)) {
+		throw new Error("Use a safe integer window ID, a step list and an options object.");
+	}
+	const { requireComplete, wait } = opts;
+	if (Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait") ||
+		(requireComplete !== undefined && typeof requireComplete !== "boolean") ||
+		(wait !== undefined && !(typeof wait === "number" && Number.isInteger(wait) && wait >= 0 && wait <= 120))) {
+		throw new Error("Use requireComplete (boolean) and wait (0 to 120 seconds) as step options.");
+	}
+	// Construct the wire list ourselves. A custom toJSON or a hidden target must
+	// never turn an explicit window or ref into an implicit one.
+	const steps = Array.from({length: list.length}, (_, i) => {
+		const step = list[i];
+		const tool = step?.tool, input = step?.args;
+		if (!record(step) || typeof tool !== "string" || !record(input) ||
+			Object.keys(step).some(key => key !== "tool" && key !== "args")) {
+			throw new Error(`Step ${i + 1} needs {tool, args}.`);
+		}
+		const fields = Object.getOwnPropertyDescriptors(input);
+		for (const key of ["window", "ref"]) {
+			if (key in input && !Object.hasOwn(fields, key)) {
+				throw new Error(`Step ${i + 1} has an inherited ${key}. Nothing ran.`);
+			}
+		}
+		const args: Args = Object.create(null);
+		for (const [key, field] of Object.entries(fields)) {
+			if (!field.enumerable || !("value" in field) || field.value === undefined ||
+				(typeof field.value === "number" && !Number.isFinite(field.value)) || key === "toJSON") {
+				throw new Error(`Step ${i + 1} needs plain JSON arguments. Nothing ran.`);
+			}
+			args[key] = field.value;
+		}
+		if (("window" in args && !Number.isSafeInteger(args.window)) ||
+			("ref" in args && typeof args.ref !== "string")) throw new Error("Invalid step target. Nothing ran.");
+		if (requireComplete && ("ref" in args || ("window" in args && args.window !== window))) {
+			throw new Error(`Step ${i + 1} must target window ${window} without a ref. Nothing ran.`);
+		}
+		if (!("ref" in args) && !("window" in args)) args.window = window;
+		return { tool, args: structuredClone(args) };
+	});
+	const result = await call("run_steps", { steps, ...(wait !== undefined ? { wait } : {}) });
+	if (requireComplete && !completed(result, steps.map(s => stepName(s.tool)), window)) {
+		throw Object.assign(new Error("Batch not confirmed. Inspect the window before retrying. Earlier actions may have landed."), { result });
+	}
+	return result;
 }
 
 function toWinId(windowId: number | string): number {
-	const n = typeof windowId === "number" ? windowId : Number(windowId);
+	const n = typeof windowId === "number" ? windowId : typeof windowId === "string" && windowId.trim() ? Number(windowId) : NaN;
 	if (!Number.isInteger(n)) throw new Error(`window id must be an integer, got: ${windowId}`);
 	return n;
 }
 
-function createWindowHandle(call: (verb: string, args: Record<string, unknown>) => Promise<unknown>, windowId: number | string) {
+function createWindowHandle(call: NativeCall, windowId: number | string) {
 	const wid = toWinId(windowId);
 	return {
 		id: wid,
@@ -87,7 +187,7 @@ function createWindowHandle(call: (verb: string, args: Record<string, unknown>) 
 		waitFor: (opts: string | Record<string, unknown>) =>
 			typeof opts === "string" ? call("wait_for", { window: wid, text: opts }) : call("wait_for", { window: wid, ...opts }),
 		shot: (opts: Record<string, unknown> = {}) => call("shot", { window: wid, ...opts }),
-		steps: (list: Record<string, unknown>[], opts: Record<string, unknown> = {}) => call("run_steps", { steps: list, ...opts }),
+		steps: (list: Args[], opts?: Args) => windowSteps(call, wid, list, opts),
 		close: () => call("close", { window: wid }),
 	};
 }
@@ -134,10 +234,15 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		return computerClient;
 	};
 
-	const callComputer = async (verb: string, args: Record<string, unknown> = {}): Promise<unknown> => {
-		const client = await ensureComputer();
-		const res = await client.call(verb, args, abort.signal);
-		return parseResult(res);
+	const callComputer: NativeCall = async (verb, args = {}) => {
+		try {
+			const client = await ensureComputer();
+			const res = await client.call(verb, args, abort.signal);
+			return parseResult(res, verb === "run_steps" || verb === "computer_run_steps");
+		} finally {
+			// After the host promise settles, resume the VM without waiting a full timer tick.
+			if (deadline && !closed && !wake) wake = setImmediate(resume);
+		}
 	};
 
 	const browser = new ZeroExtBrowser();
@@ -246,9 +351,15 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 	}, deadline ? { microtaskMode: "afterEvaluate" } : {});
 	// Promise continuations in the private VM queue must also run under the remaining
 	// deadline. Host IO settles between evaluations, including native and browser calls.
-	if (deadline) timers.add(setInterval(() => {
+	let closed = false;
+	let wake: NodeJS.Immediate | undefined;
+	function resume() {
+		if (wake) clearImmediate(wake);
+		wake = undefined;
+		if (closed || abort.signal.aborted) return;
 		try { evaluate(""); } catch (error) { abort.abort(error); }
-	}, 10));
+	}
+	if (deadline) timers.add(setInterval(resume, 10));
 
 	try {
 		const result = await Promise.race([cancelled, evaluate(`(async () => {\n${source}\n})()`) as Promise<unknown>]);
@@ -271,6 +382,8 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		}
 		return 1;
 	} finally {
+		closed = true;
+		if (wake) clearImmediate(wake);
 		if (timer) clearTimeout(timer);
 		process.off("SIGINT", onSigInt);
 		process.off("SIGTERM", onSigInt);

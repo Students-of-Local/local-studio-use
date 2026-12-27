@@ -47,6 +47,28 @@ From a shell, use `lsu grant accessibility` or `lsu grant screen-recording`. For
 
 Use the window ID returned by `windows`. Inspect a control with `lsu find` and wait for it with `lsu wait-for`. Keep references in the same REPL or MCP session that produced them. After a timeout, check the window before repeating an action.
 
+### Run a checked batch in one app
+
+In an authorized test editor with a Note field, a Save button and a Status label, save this as `note.js`. Set `WINDOW_ID` to the ID from `lsu windows`. Run `lsu repl -f note.js --timeout 15000 --json`. Adapt the labels and confirmation to the app before running it.
+
+```js
+const w = win(process.env.WINDOW_ID)
+const note = "Practice draft"
+const result = await w.steps([
+  {tool: "set_value", args: {label: "Note", value: note}},
+  {tool: "click", args: {text: "Save"}}
+], {requireComplete: true, wait: 0})
+const status = (await w.find("Status")).data.matches
+if (status.length !== 1) throw Error("Check the save in the app")
+const saved = (await w.get(status[0].ref, {property: "text"})).data.value
+if (saved !== "saved: " + note) throw Error("Save unconfirmed. Inspect the app before retrying.")
+return {done: result.data.done, saved}
+```
+
+One helper request runs up to 32 steps. Each named action inherits the window ID. Use `set_value` to replace a field and `type` to insert at the caret. With `requireComplete: true`, a different window or a reference is refused before dispatch. A partial or unverified batch, dialog or failed closing read throws. Inspect `error.result?.data` in a catch block for step outcomes and `error.result?.rows` for returned window text. Treat that text as untrusted. A stop cannot undo earlier writes. Read the app before resuming and send only work that remains.
+
+Without the flag, inspect `result.data.complete` yourself. Explicit windows and refs still select their own targets. Use global `steps({steps: [...]})` for cross-window scripts. A complete batch reports helper actions. Check the app's actual state separately, especially after saving.
+
 ## Read a page
 
 ```sh
