@@ -233,8 +233,14 @@ impl Atspi {
     }
 
     pub async fn role(&self, o: &Obj) -> Result<String, String> {
-        self.call::<_, String>(o, ACCESSIBLE, "GetRoleName", &())
-            .await
+        // GTK 4 calls an editable entry "text box". The cache carries its numeric
+        // role instead. Use that identity on both paths, including fresh ref checks.
+        let id = self.call::<_, u32>(o, ACCESSIBLE, "GetRole", &()).await;
+        live_role(
+            id,
+            self.call::<_, String>(o, ACCESSIBLE, "GetRoleName", &()),
+        )
+        .await
     }
 
     pub async fn name(&self, o: &Obj) -> String {
@@ -887,6 +893,19 @@ pub struct Tree {
     pub nodes: Vec<Node>,
 }
 
+/// Poll the legacy name query only when the numeric role gives no standard identity.
+/// Invalid, unknown and vendor roles may have distinct names. Never turn them into
+/// one shared identity that can accidentally pass a stale-reference check.
+async fn live_role(
+    id: Result<u32, String>,
+    name: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    match id.ok().and_then(role_name_from_id) {
+        None | Some("invalid" | "unknown" | "extended") => name.await,
+        Some(role) => Ok(role.to_owned()),
+    }
+}
+
 /// Standard AT-SPI2 `AtspiRole` numeric ID -> canonical role name string (from `atspi-constants.h`).
 #[rustfmt::skip]
 pub fn role_name_from_id(id: u32) -> Option<&'static str> {
@@ -1057,6 +1076,37 @@ mod tests {
 
     fn raw_obj(bus: &str, path: &str) -> RawObj {
         (bus.to_string(), OwnedObjectPath::try_from(path).unwrap())
+    }
+
+    #[test]
+    fn live_role_uses_cache_identity_without_a_second_query() {
+        for (id, name) in [
+            (79, "entry"),
+            (61, "text"),
+            (40, "password text"),
+            (43, "push button"),
+        ] {
+            let role =
+                async_io::block_on(live_role(Ok(id), async { panic!("unexpected name query") }))
+                    .unwrap();
+            assert_eq!(role, name);
+            assert_eq!(Some(role.as_str()), role_name_from_id(id));
+        }
+    }
+
+    #[test]
+    fn nonstandard_or_missing_roles_keep_the_original_lookup() {
+        for id in [Ok(0), Ok(67), Ok(70), Ok(999), Err("unsupported".into())] {
+            let calls = std::cell::Cell::new(0);
+            let name = async_io::block_on(live_role(id, async {
+                calls.set(calls.get() + 1);
+                Ok("custom control".to_owned())
+            }));
+            assert_eq!(name.as_deref(), Ok("custom control"));
+            assert_eq!(calls.get(), 1);
+        }
+        let gone = async_io::block_on(live_role(Err("gone".into()), async { Err("gone".into()) }));
+        assert_eq!(gone, Err("gone".into()));
     }
 
     #[test]
