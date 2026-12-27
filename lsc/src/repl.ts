@@ -29,6 +29,11 @@ function decode(text: string): unknown {
 const receivedRows = new WeakSet<object>();
 
 function parseResult(res: CallResult, batch: boolean): unknown {
+	if (batch && (!Array.isArray(res?.content) || res.content.some(part =>
+		!record(part) || (part.type === "text" ? typeof part.text !== "string" :
+			part.type !== "image" || typeof part.data !== "string" || typeof part.mimeType !== "string")))) {
+		throw Object.assign(new Error("Malformed batch response. Inspect the window before retrying."), { result: res });
+	}
 	const texts = res.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
 		.map((c) => c.text);
@@ -62,12 +67,14 @@ function completed(result: unknown, tools: string[], window: number): boolean {
 	if (data.complete !== true || data.stopped != null || data.read_error != null ||
 		data.done !== tools.length || data.of !== tools.length || !Array.isArray(data.steps) || data.steps.length !== tools.length) return false;
 	if ("read" in data) {
-		if (!record(data.read) || ("window" in data.read && data.read.window !== window)) return false;
+		if (!record(data.read) || data.read.error != null || ("ok" in data.read && data.read.ok !== true) ||
+			("window" in data.read && data.read.window !== window)) return false;
 		if ("text_below" in data.read && (typeof data.read.text_below !== "boolean" ||
 			data.read.text_below !== receivedRows.has(result))) return false;
 	}
 	return data.steps.every((line: unknown, i: number) => record(line) && line.step === i + 1 &&
 		typeof line.tool === "string" && stepName(line.tool) === tools[i] && line.ok === true &&
+		(!("window" in line) || line.window === window) &&
 		line.error == null && line.opened == null && line.may_land == null &&
 		// The Mac helper also reports how it confirmed a row selection.
 		(!("landed" in line) || line.landed === true || (tools[i] === "click" &&

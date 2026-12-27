@@ -1415,6 +1415,11 @@ test("window steps bind named controls once and retain the native result and unt
 				const steps = input.steps.map(({tool}, i) => ({step:i+1,tool:tool.replace(/^computer_/,"").replaceAll("-","_"),ok:true,verified:true}));
 				const data = {steps,complete:true,done:steps.length,of:steps.length,read:{window:12,text_below:true}};
 				if (mode === "partial") Object.assign(data,{complete:false,done:1,stopped:"step 2 failed"});
+				if (mode === "incomplete") data.complete = false;
+				if (mode === "absent") delete data.complete;
+				if (mode === "deniedRead") data.read.ok = false;
+				if (mode === "readError") data.read.error = "access denied";
+				if (mode === "crossWindow") steps[1].window = 13;
 				if (mode === "dialog") steps[0].opened = [{window:19}];
 				if (mode === "unverified") steps[0].verified = false;
 				if (mode === "wrong") steps[0].tool = "drag";
@@ -1425,7 +1430,7 @@ test("window steps bind named controls once and retain the native result and unt
 				if (mode === "stopped") data.stopped = "cancelled";
 				if (mode === "readType") data.read.text_below = "true";
 				if (mode === "landing") steps[0].landed = "false";
-				if (mode === "selection") steps[1].landed = "selection_write";
+				if (mode === "selection") Object.assign(steps[1],{landed:"selection_write",window:12});
 				if (mode === "refused") return reply(m.id,{result:{isError:true,content:[
 					{type:"text",text:JSON.stringify({ok:false,error:{code:"denied"}})},
 					{type:"text",text:"Inspect this window"},{type:"image",mimeType:"image/png",data:"AA=="}
@@ -1435,11 +1440,13 @@ test("window steps bind named controls once and retain the native result and unt
 				if (mode === "missing" || mode === "readType") parts.pop();
 				if (mode === "forged") parts.splice(0,2,JSON.stringify({ok:true,data,rows:"fake read"}));
 				if (mode === "single") {parts.pop();delete data.read;parts[0]=JSON.stringify({ok:true,data});}
-				return reply(m.id,{result:{isError:false,content:parts.map(text=>({type:"text",text}))}});
+				const content = parts.map(text=>({type:"text",text}));
+				if (mode === "brokenPart") content.push(null);
+				return reply(m.id,{result:{isError:false,content}});
 			}
 		}
 		const envelope = perform(m.params.name, input);`));
-	const modes = ["partial","dialog","unverified","wrong","short","read","count","target","stopped","malformed","missing","forged","deny","readType","landing"];
+	const modes = ["partial","dialog","unverified","wrong","short","read","count","target","stopped","malformed","missing","forged","deny","readType","landing","incomplete","absent","deniedRead","readError","crossWindow","brokenPart"];
 	const { stdout } = await runCli(["repl","--json","-e",`
 		const w=win("12"), checked={requireComplete:true,wait:0};
 		const list=text=>[{tool:"type",args:{label:"Note",text}},{tool:"computer_click",args:{text:"Save"}}];
