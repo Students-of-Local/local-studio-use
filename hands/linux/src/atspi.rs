@@ -61,6 +61,7 @@ pub struct Obj {
 
 #[derive(Clone, Debug, Default)]
 pub struct Info {
+    pub nonstandard_role: bool,
     pub role: String,
     pub name: String,
     pub description: String,
@@ -145,6 +146,16 @@ impl Atspi {
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
         R: for<'d> serde::de::Deserialize<'d> + zbus::zvariant::Type,
     {
+        self.bus_call(o, iface, method, body)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn bus_call<B, R>(&self, o: &Obj, iface: &str, method: &str, body: &B) -> zbus::Result<R>
+    where
+        B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+        R: for<'d> serde::de::Deserialize<'d> + zbus::zvariant::Type,
+    {
         let reply = self
             .conn
             .call_method(
@@ -154,9 +165,8 @@ impl Atspi {
                 method,
                 body,
             )
-            .await
-            .map_err(|e| e.to_string())?;
-        reply.body().deserialize::<R>().map_err(|e| e.to_string())
+            .await?;
+        reply.body().deserialize::<R>()
     }
 
     async fn prop(&self, o: &Obj, iface: &str, name: &str) -> Result<OwnedValue, String> {
@@ -233,8 +243,18 @@ impl Atspi {
     }
 
     pub async fn role(&self, o: &Obj) -> Result<String, String> {
-        self.call::<_, String>(o, ACCESSIBLE, "GetRoleName", &())
-            .await
+        Ok(self.role_info(o).await?.name)
+    }
+
+    async fn role_info(&self, o: &Obj) -> Result<Role, String> {
+        // GTK 4 calls an editable entry "text box". The cache carries its numeric
+        // role instead. Use that identity on both paths, including fresh ref checks.
+        let id = self.bus_call::<_, u32>(o, ACCESSIBLE, "GetRole", &()).await;
+        live_role(
+            id,
+            self.call::<_, String>(o, ACCESSIBLE, "GetRoleName", &()),
+        )
+        .await
     }
 
     pub async fn name(&self, o: &Obj) -> String {
@@ -280,7 +300,7 @@ impl Atspi {
     }
 
     async fn info_inner(&self, o: &Obj, children: bool, is_root: bool) -> Result<Info, String> {
-        let role_f = self.role(o);
+        let role_f = self.role_info(o);
         let all_f = self.props_all(o, ACCESSIBLE);
         let states_f = self.states(o);
         let ifaces_f = self.ifaces(o);
@@ -315,7 +335,8 @@ impl Atspi {
             }
         };
         let mut info = Info {
-            role,
+            role: role.name,
+            nonstandard_role: role.nonstandard,
             name,
             description,
             states,
@@ -395,6 +416,10 @@ impl Atspi {
 
     /// The text an editable or text element holds, or a Value's number; None for anything else.
     pub async fn value_of(&self, o: &Obj, info: &Info) -> Option<String> {
+        guarded_value(info, self.read_value(o, info)).await
+    }
+
+    async fn read_value(&self, o: &Obj, info: &Info) -> Option<String> {
         if info.role == "combo box" && !info.iface(EDITABLE) && info.iface(SELECTION) {
             let item = self.selected_child(o).await?;
             return Some(self.name(&item).await);
@@ -409,9 +434,6 @@ impl Atspi {
                 "text" | "entry" | "password text" | "spin button" | "paragraph" | "terminal"
             );
         if info.iface(TEXT) && texty {
-            if info.role == "password text" {
-                return Some(String::new());
-            }
             return self.text(o).await.ok();
         }
         None
@@ -887,6 +909,70 @@ pub struct Tree {
     pub nodes: Vec<Node>,
 }
 
+// Vendor-defined roles can report the same display name as a standard control.
+// Keep their numeric identity distinct on both paths. A cache with no vendor
+// name cannot confirm a live vendor reference, so that comparison stays stale.
+#[derive(Debug, PartialEq)]
+struct Role {
+    name: String,
+    nonstandard: bool,
+}
+
+fn cache_role(id: u32) -> Role {
+    match role_name_from_id(id) {
+        None | Some("invalid" | "unknown" | "extended") => Role {
+            name: format!("atspi-role-{id}"),
+            nonstandard: true,
+        },
+        Some(role) => Role {
+            name: role.to_owned(),
+            nonstandard: false,
+        },
+    }
+}
+
+async fn live_role(
+    id: zbus::Result<u32>,
+    name: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<Role, String> {
+    let mut role = match id {
+        Ok(id) => cache_role(id),
+        // Only an explicit unsupported-method reply permits a legacy name.
+        // A timeout or a malformed reply cannot confirm a cached identity.
+        Err(zbus::Error::MethodError(kind, _, _))
+            if matches!(
+                kind.as_str(),
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.NotSupported"
+            ) =>
+        {
+            return Ok(Role {
+                name: name.await?,
+                nonstandard: false,
+            });
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if role.nonstandard {
+        role.name.push(':');
+        role.name.push_str(&name.await?);
+    }
+    Ok(role)
+}
+
+async fn guarded_value(
+    info: &Info,
+    read: impl std::future::Future<Output = Option<String>>,
+) -> Option<String> {
+    if info.nonstandard_role {
+        None
+    } else if info.role == "password text" {
+        info.iface(TEXT).then(String::new)
+    } else {
+        read.await
+    }
+}
+
 /// Standard AT-SPI2 `AtspiRole` numeric ID -> canonical role name string (from `atspi-constants.h`).
 #[rustfmt::skip]
 pub fn role_name_from_id(id: u32) -> Option<&'static str> {
@@ -967,11 +1053,12 @@ fn build_cache_map_legacy(items: Vec<LegacyCacheItem>) -> HashMap<Obj, Info> {
             bus: obj_raw.0,
             path: obj_raw.1.as_str().to_string(),
         };
-        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        let role = cache_role(role_id);
         by_obj.insert(
             obj,
             Info {
-                role,
+                role: role.name,
+                nonstandard_role: role.nonstandard,
                 name,
                 description,
                 states: states_from_words(&states_raw),
@@ -1016,11 +1103,12 @@ fn build_cache_map_modern(items: Vec<ModernCacheItem>) -> (HashMap<Obj, Info>, H
             by_parent.entry(parent).or_default().push((index_in_parent, obj.clone()));
         }
         expected_counts.insert(obj.clone(), child_count);
-        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        let role = cache_role(role_id);
         by_obj.insert(
             obj,
             Info {
-                role,
+                role: role.name,
+                nonstandard_role: role.nonstandard,
                 name,
                 description,
                 states: states_from_words(&states_raw),
@@ -1057,6 +1145,105 @@ mod tests {
 
     fn raw_obj(bus: &str, path: &str) -> RawObj {
         (bus.to_string(), OwnedObjectPath::try_from(path).unwrap())
+    }
+
+    #[test]
+    fn live_role_uses_cache_identity_without_a_second_query() {
+        for (id, name) in [
+            (79, "entry"),
+            (61, "text"),
+            (40, "password text"),
+            (43, "push button"),
+        ] {
+            let role =
+                async_io::block_on(live_role(Ok(id), async { panic!("unexpected name query") }))
+                    .unwrap();
+            assert_eq!(role.name, name);
+            assert_eq!(Some(role.name.as_str()), role_name_from_id(id));
+        }
+    }
+
+    #[test]
+    fn unknown_ids_never_match_a_standard_role_or_each_other_by_name() {
+        let role = |id| async_io::block_on(live_role(Ok(id), async { Ok("text".into()) })).unwrap();
+        assert_ne!(role(61), role(70));
+        assert_ne!(role(999), role(1000));
+        assert_ne!(role(0), role(67));
+        assert_ne!(role(40), role(999));
+        assert_ne!(cache_role(999), cache_role(1000));
+        assert_ne!(cache_role(70), role(70));
+        assert_eq!(cache_role(61), role(61));
+    }
+
+    fn method_error(kind: &str) -> zbus::Error {
+        let msg = zbus::Message::method_call("/test", "GetRole")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::Error::MethodError(kind.to_owned().try_into().unwrap(), None, msg)
+    }
+
+    #[test]
+    fn transient_role_errors_cannot_match_a_cached_text_field() {
+        for error in [
+            method_error("org.freedesktop.DBus.Error.NoReply"),
+            method_error("org.freedesktop.DBus.Error.AccessDenied"),
+            zbus::Error::Failure("org.freedesktop.DBus.Error.UnknownMethod".into()),
+            zbus::Error::IncorrectEndian,
+        ] {
+            let result = async_io::block_on(live_role(Err(error), async {
+                panic!("a name could falsely confirm a cached field")
+            }));
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_name_lookup_only_when_numeric_lookup_is_unavailable() {
+        for kind in ["UnknownMethod", "NotSupported"] {
+            let error = method_error(&format!("org.freedesktop.DBus.Error.{kind}"));
+            let role = async_io::block_on(live_role(Err(error), async {
+                Ok("atspi-role-editor".to_owned())
+            }))
+            .unwrap();
+            assert_eq!(role.name, "atspi-role-editor");
+            assert!(!role.nonstandard);
+        }
+    }
+
+    #[test]
+    fn protected_and_unclassified_fields_skip_the_value_query() {
+        for id in [40, 67, 70, 999] {
+            let role = cache_role(id);
+            let info = Info {
+                role: role.name,
+                nonstandard_role: role.nonstandard,
+                ifaces: vec![EDITABLE.to_owned(), TEXT.to_owned()],
+                ..Default::default()
+            };
+            let value =
+                async_io::block_on(guarded_value(&info, async { panic!("unexpected GetText") }));
+            assert_eq!(value, (id == 40).then(String::new));
+        }
+    }
+
+    #[test]
+    fn both_cache_formats_match_the_live_gtk_text_field() {
+        let mut modern: ModernCacheItem = Default::default();
+        let mut legacy: LegacyCacheItem = Default::default();
+        modern.0 = raw_obj(":1.1", "/field");
+        legacy.0 = modern.0.clone();
+        modern.7 = 61;
+        legacy.6 = 61;
+        let live = async_io::block_on(live_role(Ok(61), async { Ok("text box".into()) })).unwrap();
+        for map in [
+            build_cache_map_modern(vec![modern]).0,
+            build_cache_map_legacy(vec![legacy]),
+        ] {
+            let field = map.values().next().unwrap();
+            assert_eq!(field.role, live.name);
+            assert!(!field.nonstandard_role);
+        }
     }
 
     #[test]

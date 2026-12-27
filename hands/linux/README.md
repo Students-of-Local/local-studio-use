@@ -93,6 +93,9 @@ display server's, window manager's and registry's logs.
 
 ```sh
 cargo test
+# GTK 4 field identity through cache and live reads. Requires Sway, /usr/bin/zenity and Node.js 22.
+cargo build --locked
+LOCAL_STUDIO_COMPUTER_LIVE_BIN="$PWD/target/debug/local-studio-computer" sh test/role-smoke.sh
 # Every verb on the GTK fixture (test/fixture.py), and end to end through `local-studio-browser mcp` (build cli/ first):
 test/headless-session.sh x11 -- env LOCAL_STUDIO_COMPUTER_LIVE_BIN=$PWD/target/x86_64-unknown-linux-musl/release/local-studio-computer \
   node --test ../../cli/test/hands-linux-live.test.mjs

@@ -13,6 +13,7 @@
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
 
 ### Fixed
+- On Linux, a GTK field can keep the same reference across a cached snapshot and a live read even when the toolkit gives its role a different display name.
 - Browser forms and scripts can find and edit plain-text and rich-text fields, including a field labeled Body. Canceled edits now report an error.
 - Fast browser sessions retry cleanup when a late browser process is still writing to the temporary profile.
 - Browser tools can now find and use controls named by other text on the page with aria-labelledby.
