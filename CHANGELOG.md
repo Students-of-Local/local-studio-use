@@ -11,6 +11,7 @@
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
 
 ### Fixed
+- Browser forms and scripts can find and edit plain-text and rich-text fields, including a field labeled Body. Canceled edits now report an error.
 - Fast browser sessions retry cleanup when a late browser process is still writing to the temporary profile.
 - Browser tools can now find and use controls named by other text on the page with aria-labelledby.
 
