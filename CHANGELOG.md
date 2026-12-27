@@ -3,9 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- On Windows, browser discovery also checks per-user Chrome and Edge installs and 64-bit Edge.
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
+### Changed
+- Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
+
 ### Fixed
+- Fast browser sessions retry cleanup when a late browser process is still writing to the temporary profile.
 - Browser tools can now find and use controls named by other text on the page with aria-labelledby.
 
 ## [1.4.2] - 2026-12-12
