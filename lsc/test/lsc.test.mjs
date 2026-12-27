@@ -1236,7 +1236,22 @@ test("editing respects explicit targets, shadow controls, modal dialogs and repl
 	}
 });
 
-test("the documented repl file saves a draft once and verifies persistence after a failed save", async t => {
+test("fill distinguishes non-field tag collisions from duplicate normalized field names", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	await page.eval(`document.body.innerHTML = '<section></section><section></section><div contenteditable aria-label="Section">Old</div>'`);
+	assert.equal((await page.fill("Section", "New")).value, "New");
+	await page.eval(`document.body.innerHTML = '<div contenteditable aria-label="Draft  Body">One</div><div contenteditable aria-label="Draft Body">Two</div>'`);
+	await assert.rejects(page.fill("Draft Body", "wrong"), /Ambiguous field/);
+	await assert.rejects(page.fill("  draft   body ", "wrong"), /Ambiguous field/);
+	await assert.rejects(page.fill("div", "wrong"), /Ambiguous selector/);
+	assert.deepEqual((await page.form()).map(f => f.value), ["One", "Two"]);
+});
+
+test("the documented repl file verifies drafts after a failed save", async t => {
 	const { findChromiumBinaries } = await browserModule(t);
 	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
 	const dir = mkdtempSync(join(tmpdir(), "lsu-edit-"));
@@ -1261,6 +1276,7 @@ test("the documented repl file saves a draft once and verifies persistence after
 			<script>
 			const editor = document.querySelector("div");
 			editor.innerText = ${JSON.stringify(saved).replaceAll("<", "\\u003c")};
+			if (location.hash === "#limited") editor.oninput = () => editor.textContent = editor.textContent.slice(0, 5);
 			document.querySelector("button").onclick = async () => {
 				const response = await fetch("/draft", {method:"POST", body:editor.innerText});
 				document.body.dataset.status = response.ok ? "saved" : "error";
@@ -1271,10 +1287,20 @@ test("the documented repl file saves a draft once and verifies persistence after
 	t.after(() => server.close());
 	const env = { DRAFT_URL: `http://127.0.0.1:${server.address().port}/draft`, DRAFT_TEXT: "It's <b>plain</b> text.\nSecond line." };
 	const run = async () => JSON.parse((await runCli(["repl", "--json", "--timeout", "15000", "-f", file], env)).stdout).result;
+	const url = env.DRAFT_URL;
+	await t.test("a truncated edit makes no save request", async () => {
+		env.DRAFT_URL = url + "#limited";
+		await assert.rejects(run(), /Edit changed/);
+		assert.equal(attempts, 0);
+		assert.equal(saved, "Draft");
+	});
+	env.DRAFT_URL = url + "#editor";
 	await assert.rejects(run(), /Save failed/);
 	assert.equal(saved, "Draft");
-	await assert.rejects(run(), /Saved text did not match/);
-	assert.equal(saved, "Draft");
+	await t.test("a fragment cannot verify a false success against its own DOM", async () => {
+		await assert.rejects(run(), /Saved text did not match/);
+		assert.equal(saved, "Draft");
+	});
 	assert.equal(await run(), "Saved and verified");
 	assert.equal(saved, env.DRAFT_TEXT);
 	assert.equal(await run(), "Already saved");

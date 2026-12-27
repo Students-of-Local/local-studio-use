@@ -636,16 +636,20 @@ export class ZeroExtPage {
 			if (!el && !t.startsWith('@e')) {
 				try {
 					const matches = queryAllDeep(document, t);
-					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
-					if (matches[0]?.matches(fieldSelector)) el = matches[0];
-					else if (matches.length && !/^[a-z][a-z0-9-]*$/i.test(t)) return {ok:false, err:'Field is unavailable'};
+					const tagCollision = /^[a-z][a-z0-9-]*$/i.test(t.trim()) && matches.every(node => !node.matches(fieldSelector));
+					if (matches.length && !tagCollision) {
+						if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
+						if (!matches[0].matches(fieldSelector)) return {ok:false, err:'Field is unavailable'};
+						el = matches[0];
+					}
 				} catch {}
 			}
 			if (!el) {
-				const needle = t.toLowerCase();
+				const normalize = value => value.replace(/\\s+/g, ' ').trim().toLowerCase();
+				const needle = normalize(t);
 				for (const inp of queryAllDeep(document, fieldSelector)) {
 					const lbl = findLabel(inp)?.innerText;
-					const hay = [labelledBy(inp), lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					const hay = [labelledBy(inp), lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(normalize);
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous field'}; el = inp; }
 				}
 			}
