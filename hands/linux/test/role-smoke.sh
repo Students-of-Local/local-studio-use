@@ -62,11 +62,15 @@ try {
   await untilTick(true);
   await s.initialize();
   const {window, scope, title} = await ok("open", {app:"lsu-form.desktop"});
-  assert.equal(scope, "agent_workspace");
-  assert.equal(title, "LocalFormCheck");
   try {
+    assert.equal(scope, "agent_workspace");
+    assert.equal(title, "LocalFormCheck");
     const fields = [["Title", "Inventory 24"], ["Summary", "Review 7 rows"]];
     const role = "textfield";
+    for (const [name] of fields) {
+      const {matches} = await ok("find", {window, name});
+      assert.deepEqual(matches.map(m => m.role).sort(), ["statictext", role]);
+    }
     const steps = fields.map(([label, value]) => ({tool:"set_value", args:{window, label, role, value}}));
     const batch = await ok("run_steps", {steps, wait:0});
     assert.equal(batch.complete, true, JSON.stringify(batch));

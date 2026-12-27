@@ -401,6 +401,10 @@ impl Atspi {
 
     /// The text an editable or text element holds, or a Value's number; None for anything else.
     pub async fn value_of(&self, o: &Obj, info: &Info) -> Option<String> {
+        // An unclassified control could hold protected text.
+        if info.role.starts_with(NONSTANDARD) {
+            return None;
+        }
         if info.role == "combo box" && !info.iface(EDITABLE) && info.iface(SELECTION) {
             let item = self.selected_child(o).await?;
             return Some(self.name(&item).await);
@@ -893,16 +897,28 @@ pub struct Tree {
     pub nodes: Vec<Node>,
 }
 
-/// Poll the legacy name query only when the numeric role gives no standard identity.
-/// Invalid, unknown and vendor roles may have distinct names. Never turn them into
-/// one shared identity that can accidentally pass a stale-reference check.
+// Vendor-defined roles can report the same display name as a standard control.
+// Keep their numeric identity distinct on both paths. A cache with no vendor
+// name cannot confirm a live vendor reference, so that comparison stays stale.
+const NONSTANDARD: &str = "atspi-role-";
+
+fn cache_role(id: u32) -> String {
+    match role_name_from_id(id) {
+        None | Some("invalid" | "unknown" | "extended") => format!("{NONSTANDARD}{id}"),
+        Some(role) => role.to_owned(),
+    }
+}
+
 async fn live_role(
     id: Result<u32, String>,
     name: impl std::future::Future<Output = Result<String, String>>,
 ) -> Result<String, String> {
-    match id.ok().and_then(role_name_from_id) {
-        None | Some("invalid" | "unknown" | "extended") => name.await,
-        Some(role) => Ok(role.to_owned()),
+    let Ok(id) = id else { return name.await };
+    let role = cache_role(id);
+    if role.starts_with(NONSTANDARD) {
+        Ok(format!("{role}:{}", name.await?))
+    } else {
+        Ok(role)
     }
 }
 
@@ -986,7 +1002,7 @@ fn build_cache_map_legacy(items: Vec<LegacyCacheItem>) -> HashMap<Obj, Info> {
             bus: obj_raw.0,
             path: obj_raw.1.as_str().to_string(),
         };
-        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        let role = cache_role(role_id);
         by_obj.insert(
             obj,
             Info {
@@ -1035,7 +1051,7 @@ fn build_cache_map_modern(items: Vec<ModernCacheItem>) -> (HashMap<Obj, Info>, H
             by_parent.entry(parent).or_default().push((index_in_parent, obj.clone()));
         }
         expected_counts.insert(obj.clone(), child_count);
-        let role = role_name_from_id(role_id).unwrap_or("unknown").to_string();
+        let role = cache_role(role_id);
         by_obj.insert(
             obj,
             Info {
@@ -1095,16 +1111,26 @@ mod tests {
     }
 
     #[test]
-    fn nonstandard_or_missing_roles_keep_the_original_lookup() {
-        for id in [Ok(0), Ok(67), Ok(70), Ok(999), Err("unsupported".into())] {
-            let calls = std::cell::Cell::new(0);
-            let name = async_io::block_on(live_role(id, async {
-                calls.set(calls.get() + 1);
-                Ok("custom control".to_owned())
-            }));
-            assert_eq!(name.as_deref(), Ok("custom control"));
-            assert_eq!(calls.get(), 1);
-        }
+    fn unknown_ids_never_match_a_standard_role_or_each_other_by_name() {
+        let role = |id| async_io::block_on(live_role(Ok(id), async { Ok("text".into()) })).unwrap();
+        assert_ne!(role(61), role(70));
+        assert_ne!(role(999), role(1000));
+        assert_ne!(role(0), role(67));
+        assert_ne!(role(40), role(999));
+        assert_ne!(cache_role(999), cache_role(1000));
+        assert_ne!(cache_role(70), role(70));
+        assert_eq!(cache_role(61), role(61));
+    }
+
+    #[test]
+    fn legacy_name_lookup_only_when_numeric_lookup_is_unavailable() {
+        let calls = std::cell::Cell::new(0);
+        let name = async_io::block_on(live_role(Err("unsupported".into()), async {
+            calls.set(calls.get() + 1);
+            Ok("custom control".to_owned())
+        }));
+        assert_eq!(name.as_deref(), Ok("custom control"));
+        assert_eq!(calls.get(), 1);
         let gone = async_io::block_on(live_role(Err("gone".into()), async { Err("gone".into()) }));
         assert_eq!(gone, Err("gone".into()));
     }
