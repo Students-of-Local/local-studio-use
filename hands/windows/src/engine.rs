@@ -337,7 +337,7 @@ impl<B: Backend> Engine<B> {
                 ));
             }
             waited = true;
-            std::thread::sleep(Duration::from_millis(200));
+            cancel::pause(Duration::from_millis(200));
         }
     }
 
@@ -1128,7 +1128,7 @@ impl<B: Backend> Engine<B> {
                     .next("snapshot", json!({"window": win_id})));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(Duration::from_millis(step_ms).min(left));
+            cancel::pause(Duration::from_millis(step_ms).min(left));
             step_ms = (step_ms * 2).min(100);
         }
     }
@@ -2024,17 +2024,16 @@ impl<B: Backend> Engine<B> {
         self.backend.close_window(id)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut closed = false;
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !cancel::is_current_cancelled() {
             let exists = self
                 .backend
                 .list_windows()
-                .map(|ws| ws.iter().any(|x| x.hwnd == id && x.pid == w.win.pid))
-                .unwrap_or(false);
-            if !exists {
+                .map(|ws| ws.iter().any(|x| x.hwnd == id && x.pid == w.win.pid));
+            if matches!(exists, Ok(false)) {
                 closed = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            cancel::pause(Duration::from_millis(80));
         }
         if closed {
             self.opened
@@ -2336,6 +2335,11 @@ mod tests {
         }
 
         fn list_windows(&self) -> HResult<Vec<WinInfo>> {
+            assert_ne!(
+                &*self.last_action.borrow(),
+                "close",
+                "polled after cancellation"
+            );
             Ok(self.windows.borrow().clone())
         }
 
@@ -2550,6 +2554,11 @@ mod tests {
         }
 
         fn close_window(&self, hwnd: i64) -> HResult<()> {
+            if self.during_lookup == Some("stop_on_close") {
+                assert_ne!(self.last_action.replace("close".into()), "close");
+                cancel::stop_all();
+                return Ok(());
+            }
             self.windows.borrow_mut().retain(|w| w.hwnd != hwnd);
             Ok(())
         }
@@ -2792,7 +2801,8 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let token = cancel::begin(Some("s:lookup".into()), None);
+        let token = cancel::register(&json!("lookup"));
+        token.begin();
         let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
         eng.backend.during_lookup = Some("stop");
         let err = eng
@@ -2803,7 +2813,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, Code::Timeout);
         assert_eq!(*eng.backend.value.borrow(), "hello");
-        cancel::end(&token);
+        drop(token);
+
+        // A stop after WM_CLOSE was posted must not poll, retry, or claim verification.
+        let mut eng = Engine::new(false, MockBackend::new()).with_mode_override(Mode::Full);
+        let opened = eng
+            .run("open", &map(json!({"app": "notepad"})))
+            .unwrap()
+            .data
+            .unwrap();
+        let close = cancel::register(&json!("close"));
+        close.begin();
+        eng.backend.during_lookup = Some("stop_on_close");
+        let result = eng
+            .run("close", &map(json!({"window": opened["window"]})))
+            .unwrap();
+        assert_eq!(result.data.unwrap()["verified"], false);
+        assert_eq!(&*eng.backend.last_action.borrow(), "close");
+        assert!(cancel::is_current_cancelled());
     }
 
     #[test]

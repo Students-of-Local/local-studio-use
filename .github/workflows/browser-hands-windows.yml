@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - "hands/windows/**"
+      - "hands/linux/src/cancel.rs"
       - "cli/src/computer.ts"
       - "cli/test/hands-*.mjs"
       - "cli/test/helpers/hands-conformance.mjs"
@@ -16,6 +17,7 @@ on:
     branches: [main]
     paths:
       - "hands/windows/**"
+      - "hands/linux/src/cancel.rs"
       - "cli/src/computer.ts"
       - "cli/test/hands-*.mjs"
       - "cli/test/helpers/hands-conformance.mjs"

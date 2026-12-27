@@ -1967,7 +1967,8 @@ impl Backend for Win32Backend {
         };
         let select = || {
             if expanded_here {
-                std::thread::sleep(Duration::from_millis(60));
+                crate::cancel::pause(Duration::from_millis(60));
+                check()?;
             }
             const DEPTH: usize = 30;
             const LIMIT: usize = 6000;
@@ -2444,7 +2445,7 @@ impl Backend for Win32Backend {
                     break;
                 }
             }
-            std::thread::sleep(
+            crate::cancel::pause(
                 Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now())),
             );
         }

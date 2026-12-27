@@ -3,6 +3,8 @@
 //! PrintWindow background capture.
 
 mod access;
+// Both Rust helpers must agree on which queued calls a stop can revoke.
+#[path = "../../linux/src/cancel.rs"]
 mod cancel;
 mod cli;
 mod engine;
