@@ -37,16 +37,18 @@ function parseResult(res: CallResult, batch: boolean): unknown {
 	// Only the first part can be a helper envelope. Rows belong to the app, even if they look like JSON.
 	const first = res.content[0];
 	const envelope = first?.type === "text" && typeof first.text === "string" ? decode(first.text) : undefined;
+	let result: unknown = { text, ...(images.length ? { images } : {}) };
+	if (images.length && !texts.length) result = { images };
+	else if (texts.length === 1 && !images.length) result = envelope;
+	else if (batch && record(envelope)) {
+		const parts = { ...envelope, text, images: images.length ? images : undefined, rows: texts.length > 1 ? texts.slice(1).join("\n") : undefined };
+		if (texts.length > 1) receivedRows.add(parts);
+		result = parts;
+	}
 	if (res.isError) {
 		const failure = new Error(text || "computer tool failed");
-		throw batch ? Object.assign(failure, { result: envelope ?? res }) : failure;
+		throw batch ? Object.assign(failure, { result: result ?? res }) : failure;
 	}
-	if (images.length && !texts.length) return { images };
-	if (texts.length === 1 && !images.length) return envelope;
-	const raw = { text, ...(images.length ? { images } : {}) };
-	if (!batch || !record(envelope)) return raw;
-	const result = { ...raw, ok: envelope.ok, data: envelope.data, error: envelope.error, rows: texts.length > 1 ? texts.slice(1).join("\n") : undefined };
-	if (texts.length > 1) receivedRows.add(result);
 	return result;
 }
 
@@ -59,46 +61,60 @@ function completed(result: unknown, tools: string[], window: number): boolean {
 	const data = result.data;
 	if (data.complete !== true || data.stopped != null || data.read_error != null ||
 		data.done !== tools.length || data.of !== tools.length || !Array.isArray(data.steps) || data.steps.length !== tools.length) return false;
-	if (data.read != null) {
-		if (!record(data.read) || (data.read.window != null && data.read.window !== window)) return false;
-		if (data.read.text_below === true && !receivedRows.has(result)) return false;
+	if ("read" in data) {
+		if (!record(data.read) || ("window" in data.read && data.read.window !== window)) return false;
+		if ("text_below" in data.read && (typeof data.read.text_below !== "boolean" ||
+			data.read.text_below !== receivedRows.has(result))) return false;
 	}
 	return data.steps.every((line: unknown, i: number) => record(line) && line.step === i + 1 &&
 		typeof line.tool === "string" && stepName(line.tool) === tools[i] && line.ok === true &&
-		line.error == null && line.opened == null && line.may_land == null && line.landed !== false &&
+		line.error == null && line.opened == null && line.may_land == null &&
+		// The Mac helper also reports how it confirmed a row selection.
+		(!("landed" in line) || line.landed === true || (tools[i] === "click" &&
+			(line.landed === "press" || line.landed === "selection_write" || line.landed === "already_selected"))) &&
 		(line.verified === true || (tools[i] === "wait_for" && line.verified === undefined)));
 }
 
 async function windowSteps(call: NativeCall, window: number, list: Args[], opts: Args = {}) {
-	if (!Number.isSafeInteger(window) || !Array.isArray(list) || !list.length || list.length > 32) {
-		throw new Error("Use a safe integer window ID and 1 to 32 steps.");
-	}
-	if (!record(opts) || Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait") ||
-		(opts.requireComplete !== undefined && typeof opts.requireComplete !== "boolean") ||
-		(opts.wait !== undefined && !(typeof opts.wait === "number" && Number.isInteger(opts.wait) && opts.wait >= 0 && opts.wait <= 120))) {
-		throw new Error("Use requireComplete (boolean) and wait (0 to 120 seconds) as step options.");
+	if (!Number.isSafeInteger(window) || !Array.isArray(list) || !record(opts)) {
+		throw new Error("Use a safe integer window ID, a step list and an options object.");
 	}
 	const { requireComplete, wait } = opts;
-	// Validate the same plain values that go over stdio, before awaiting helper startup.
-	const plan: unknown = JSON.parse(JSON.stringify(list, (_key, value) => {
-		if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
-			(typeof value === "number" && !Number.isFinite(value))) {
-			throw new Error("Use JSON values for every step and target. Nothing ran.");
-		}
-		return value;
-	}));
-	if (!Array.isArray(plan) || plan.length !== list.length) throw new Error("Invalid step list.");
-	const steps = plan.map((step: unknown, i: number) => {
-		if (!record(step) || typeof step.tool !== "string" || !record(step.args) ||
+	if (Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait") ||
+		(requireComplete !== undefined && typeof requireComplete !== "boolean") ||
+		(wait !== undefined && !(typeof wait === "number" && Number.isInteger(wait) && wait >= 0 && wait <= 120))) {
+		throw new Error("Use requireComplete (boolean) and wait (0 to 120 seconds) as step options.");
+	}
+	// Construct the wire list ourselves. A custom toJSON or a hidden target must
+	// never turn an explicit window or ref into an implicit one.
+	const steps = Array.from({length: list.length}, (_, i) => {
+		const step = list[i];
+		const tool = step?.tool, input = step?.args;
+		if (!record(step) || typeof tool !== "string" || !record(input) ||
 			Object.keys(step).some(key => key !== "tool" && key !== "args")) {
 			throw new Error(`Step ${i + 1} needs {tool, args}.`);
 		}
-		const args = step.args;
+		const fields = Object.getOwnPropertyDescriptors(input);
+		for (const key of ["window", "ref"]) {
+			if (key in input && !Object.hasOwn(fields, key)) {
+				throw new Error(`Step ${i + 1} has an inherited ${key}. Nothing ran.`);
+			}
+		}
+		const args: Args = Object.create(null);
+		for (const [key, field] of Object.entries(fields)) {
+			if (!field.enumerable || !("value" in field) || field.value === undefined ||
+				(typeof field.value === "number" && !Number.isFinite(field.value)) || key === "toJSON") {
+				throw new Error(`Step ${i + 1} needs plain JSON arguments. Nothing ran.`);
+			}
+			args[key] = field.value;
+		}
+		if (("window" in args && !Number.isSafeInteger(args.window)) ||
+			("ref" in args && typeof args.ref !== "string")) throw new Error("Invalid step target. Nothing ran.");
 		if (requireComplete && ("ref" in args || ("window" in args && args.window !== window))) {
 			throw new Error(`Step ${i + 1} must target window ${window} without a ref. Nothing ran.`);
 		}
 		if (!("ref" in args) && !("window" in args)) args.window = window;
-		return { tool: step.tool, args };
+		return { tool, args: structuredClone(args) };
 	});
 	const result = await call("run_steps", { steps, ...(wait !== undefined ? { wait } : {}) });
 	if (requireComplete && !completed(result, steps.map(s => stepName(s.tool)), window)) {

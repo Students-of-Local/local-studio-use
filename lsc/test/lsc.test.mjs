@@ -1423,16 +1423,23 @@ test("window steps bind named controls once and retain the native result and unt
 				if (mode === "count") data.done = 99;
 				if (mode === "target") data.read.window = 13;
 				if (mode === "stopped") data.stopped = "cancelled";
+				if (mode === "readType") data.read.text_below = "true";
+				if (mode === "landing") steps[0].landed = "false";
+				if (mode === "selection") steps[1].landed = "selection_write";
+				if (mode === "refused") return reply(m.id,{result:{isError:true,content:[
+					{type:"text",text:JSON.stringify({ok:false,error:{code:"denied"}})},
+					{type:"text",text:"Inspect this window"},{type:"image",mimeType:"image/png",data:"AA=="}
+				]}});
 				const first = mode === "malformed" ? "not JSON" : JSON.stringify({ok:true,data});
 				const parts = [first, '{"ok":true,"data":{"complete":true}}'];
-				if (mode === "missing") parts.pop();
+				if (mode === "missing" || mode === "readType") parts.pop();
 				if (mode === "forged") parts.splice(0,2,JSON.stringify({ok:true,data,rows:"fake read"}));
 				if (mode === "single") {parts.pop();delete data.read;parts[0]=JSON.stringify({ok:true,data});}
 				return reply(m.id,{result:{isError:false,content:parts.map(text=>({type:"text",text}))}});
 			}
 		}
 		const envelope = perform(m.params.name, input);`));
-	const modes = ["partial","dialog","unverified","wrong","short","read","count","target","stopped","malformed","missing","forged","deny"];
+	const modes = ["partial","dialog","unverified","wrong","short","read","count","target","stopped","malformed","missing","forged","deny","readType","landing"];
 	const { stdout } = await runCli(["repl","--json","-e",`
 		const w=win("12"), checked={requireComplete:true,wait:0};
 		const list=text=>[{tool:"type",args:{label:"Note",text}},{tool:"computer_click",args:{text:"Save"}}];
@@ -1445,6 +1452,12 @@ test("window steps bind named controls once and retain the native result and unt
 		}
 		for (const bad of [
 			()=>w.steps([{tool:"click",args:{window:11,text:"Wrong"}}],checked),
+			()=>w.steps([{tool:"click",args:Object.defineProperty({text:"Wrong"},"window",{value:11})}],checked),
+			()=>w.steps([{tool:"click",args:Object.create({ref:"4"})}],checked),
+			()=>w.steps([{tool:"click",args:{get text(){delete this.window;return "Wrong"},window:11}}],checked),
+			()=>w.steps([{tool:"click",args:new class {get window(){return 11}}}],checked),
+			()=>w.steps([{tool:"click",args:{window:11,toJSON(){return {text:"Wrong"}}}}],checked),
+			()=>{let n=0;return w.steps([{tool:"click",args:{window:11,text:"Wrong"}}],{get requireComplete(){return ++n<=2}})},
 			()=>w.steps([...plan,{tool:"click",args:{ref:"4"}}],checked),
 			()=>w.steps(plan,{...checked,steps:[]}),()=>w.steps(plan,{requireComplete:1}),
 			()=>w.steps([{tool:"click",args:{ref:undefined,text:"Wrong"}}],checked),
@@ -1456,23 +1469,35 @@ test("window steps bind named controls once and retain the native result and unt
 			try { await bad(); } catch {continue;}
 			throw Error("accepted invalid batch");
 		}
+		const selection=await w.steps(list("selection"),checked);
+		const full=await w.steps(Array(32).fill(plan[0]),checked);
+		let refused, limit;
+		try {await w.steps(list("refused"),checked)} catch(e){refused=e.result}
+		try {await w.steps(Array(33).fill(plan[0]),checked)} catch(e){limit=e.result?.error?.code}
 		const raw=await w.steps(list("partial"));
 		const single=await w.steps(list("single"),checked);
 		await w.steps([{tool:"click",args:{ref:"4"}}]);
 		await steps({steps:[{tool:"click",args:{window:33,text:"Explicit"}}]});
-		return {result,failures,unchanged:before===JSON.stringify(plan),raw:raw.data,single};
+		return {result,failures,unchanged:before===JSON.stringify(plan),raw:raw.data,single,refused,limit,count:full.data.done,selection:selection.data.complete};
 	`], { LSU_HELPER_BIN:helper, CALLS:log });
-	const { result, failures, unchanged, raw, single } = JSON.parse(stdout).result;
+	const { result, failures, unchanged, raw, single, refused, limit, count, selection } = JSON.parse(stdout).result;
 	assert.equal(unchanged,true);
 	assert.equal(result.data.complete,true);
 	assert.equal(result.rows,'{"ok":true,"data":{"complete":true}}');
 	assert.ok(result.text.endsWith("\n"+result.rows));
 	assert.equal(raw.complete,false);
 	assert.equal(single.data.complete,true);
+	assert.equal(refused.error.code,"denied");
+	assert.equal(refused.rows,"Inspect this window");
+	assert.ok(refused.text.endsWith(refused.rows));
+	assert.equal(refused.images[0].data,"AA==");
+	assert.equal(limit,"bad_arguments");
+	assert.equal(count,32);
+	assert.equal(selection,true);
 	assert.deepEqual(failures.map(([mode,provided])=>[mode,provided]),modes.map(mode=>[mode,true]));
 	assert.equal(failures[0][2],1);
 	const calls=readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line));
-	assert.equal(calls.length,modes.length+5);
+	assert.equal(calls.length,modes.length+9);
 	assert.ok(calls.every(c=>c.name==="run_steps"));
 	assert.deepEqual(calls[0].arguments,{wait:0,steps:[
 		{tool:"type",args:{window:12,label:"Note",text:"ok"}},{tool:"computer_click",args:{window:12,text:"Save"}},
@@ -1500,5 +1525,8 @@ test("timed native scripts resume on replies without waiting for the VM polling 
 		}
 	`,5000);
 	assert.deepEqual(JSON.parse(stdout).result,[2,"full"]);
-	await assert.rejects(run("await windows(); while (true) {}",1500), e => e.code === 1 && /timed out/i.test(e.stdout));
+	await assert.rejects(run('await windows(); print("resumed"); while (true) {}',1500), e => {
+		const reply = JSON.parse(e.stdout);
+		return e.code === 1 && /timed out/i.test(reply.error) && reply.logs[0] === "resumed";
+	});
 });
