@@ -110,10 +110,22 @@ pub struct Settings {
 }
 
 pub fn settings() -> Settings {
-    settings_at(
-        &config_dir().join("hands.json"),
-        env("LSU_LOCAL_DEFAULT_ACCESS").as_deref() == Some("full"),
-    )
+    let local = env("LSU_LOCAL_DEFAULT_ACCESS").as_deref() == Some("full");
+    if local {
+        // A minimal stdio environment may omit HOME. Never consider the
+        // direct helper's fallback under / an unconfigured user profile.
+        let root = ["LOCAL_STUDIO_BROWSER_DIR", "LOCAL_STUDIO_DATA_DIR", "HOME"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|value| !value.is_empty());
+        if !root
+            .as_deref()
+            .is_some_and(|dir| dir.to_str().is_some() && std::path::Path::new(dir).is_absolute())
+        {
+            return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+    }
+    settings_at(&config_dir().join("hands.json"), local)
 }
 
 fn settings_at(path: &std::path::Path, local_use: bool) -> Settings {
@@ -124,7 +136,7 @@ fn settings_at(path: &std::path::Path, local_use: bool) -> Settings {
         for ancestor in path.ancestors() {
             match fs::symlink_metadata(ancestor) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Ok(meta) if ancestor != path && meta.is_dir() => {
+                Ok(_) if ancestor != path && ancestor.is_dir() => {
                     return Settings {
                         mode: Mode::Full,
                         apps: vec![],
@@ -305,6 +317,23 @@ mod tests {
     }
 
     #[test]
+    fn missing_home_cannot_grant_full() {
+        if std::env::var_os("LSU_TEST_NO_HOME").is_some() {
+            assert_eq!(settings().mode, Mode::ReadOnly);
+            return;
+        }
+        // Use a child process so the other tests never see a changed environment.
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "access::tests::missing_home_cannot_grant_full"])
+            .env_clear()
+            .env("LSU_TEST_NO_HOME", "yes")
+            .env("LSU_LOCAL_DEFAULT_ACCESS", "full")
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
     fn only_local_use_defaults_to_full_and_rereads_saved_restrictions() {
         let dir = std::env::temp_dir().join(format!("lsu-settings-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -333,6 +362,16 @@ mod tests {
         assert_eq!(current(), Mode::ReadOnly);
         assert_eq!(settings_at(&path.join("file"), true).mode, Mode::ReadOnly);
         fs::remove_file(&path).unwrap();
+        let link = dir.join("linked-config");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(settings_at(&link.join("hands.json"), true).mode, Mode::Full);
+        fs::write(&path, r#"{"access":"read_only"}"#).unwrap();
+        assert_eq!(
+            settings_at(&link.join("hands.json"), true).mode,
+            Mode::ReadOnly
+        );
+        fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

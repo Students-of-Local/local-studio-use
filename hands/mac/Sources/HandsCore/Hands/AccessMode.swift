@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// "Turn on everything": one decision for all of what agents may do here, so a person who wants that doesn't hunt for three switches.
@@ -36,6 +37,32 @@ public enum HandsCaller {
 /// Standalone LSU requests Full for unconfigured local sessions. The router applies the
 /// connector cap separately. Direct helper launches keep their original ceiling.
 public struct SavedAccessMode {
+    /// UserDefaults can return nil for both missing and damaged preferences.
+    /// Confirm the on-disk domain too, taking the narrower mode during a live update.
+    public static func preference(at file: URL, current: Any?) -> String? {
+        func mode(_ value: Any) -> AgentAccessMode {
+            guard let text = value as? String else { return .readOnly }
+            return AgentAccessMode(saved: text)
+        }
+        let live = current.map(mode)
+        var info = stat()
+        if lstat(file.path, &info) != 0 {
+            var directory: ObjCBool = false
+            guard errno == ENOENT,
+                  FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path, isDirectory: &directory),
+                  directory.boolValue else { return "read_only" }
+            return live?.rawValue
+        }
+        guard info.st_mode & S_IFMT == S_IFREG,
+              let bytes = try? Data(contentsOf: file),
+              let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]
+        else { return "read_only" }
+        guard let value = plist[AgentAccessMode.defaultsKey] else { return live?.rawValue }
+        let disk = mode(value)
+        if let live, live.rank < disk.rank { return live.rawValue }
+        return disk.rawValue
+    }
+
     private let localUse: Bool
     private let read: () -> String?
     public init(localUse: Bool = false, _ read: @escaping () -> String?) {

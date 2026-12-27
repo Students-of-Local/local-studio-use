@@ -57,8 +57,9 @@ carries it in the darwin archive as `bin/local-studio-computer`, and `local-stud
 Developer ID yet. macOS matches a program signed ad hoc by its hash, so a person who allowed the helper itself in
 Accessibility allows it again after each update; a grant to the app it runs under (Terminal, say) is unaffected.
 Without the grant it answers `hands/grants` (below) and every window verb with the program macOS checks and where to
-allow it. Access is Default, or Read Only (`defaults write local-studio-computer agentAccessMode read_only`); there are no
-consent sheets yet, so nothing widens it. Details: `hands/mac/README.md`.
+allow it. A fresh local LSU session starts in Full Access. Direct launches and connectors are capped at Default.
+Run `defaults write local-studio-computer agentAccessMode read_only` to prevent desktop edits.
+See `hands/mac/README.md` for other modes.
 
 ## Transport
 

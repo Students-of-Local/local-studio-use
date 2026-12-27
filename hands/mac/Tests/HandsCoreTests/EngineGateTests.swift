@@ -33,6 +33,40 @@ final class EngineGateTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testLocalPreferencesRequireConfirmedAbsenceAndRereadBothSources() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("local-studio-computer.plist")
+        var live: Any?
+        let mode = SavedAccessMode(localUse: true) { SavedAccessMode.preference(at: file, current: live) }
+        XCTAssertEqual(mode.current, .full)
+        try Data("broken".utf8).write(to: file)
+        XCTAssertEqual(mode.current, .readOnly)
+        func write(_ value: Any) throws {
+            try PropertyListSerialization.data(fromPropertyList: [AgentAccessMode.defaultsKey: value],
+                                               format: .binary, options: 0).write(to: file, options: .atomic)
+        }
+        try write("read_only")
+        XCTAssertEqual(mode.current, .readOnly)
+        live = "full"
+        XCTAssertEqual(mode.current, .readOnly)
+        try write("full")
+        XCTAssertEqual(mode.current, .full)
+        live = "default"
+        XCTAssertEqual(mode.current, .standard)
+        live = nil
+        try write(false)
+        XCTAssertEqual(mode.current, .readOnly)
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: dir.appendingPathComponent("missing"))
+        XCTAssertEqual(mode.current, .readOnly)
+        try fm.removeItem(at: file)
+        try fm.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertEqual(mode.current, .readOnly)
+    }
+
     func testLocalUseDefaultsToFullButHonorsSavedModesAndConnectorCap() {
         var saved: String?
         let local = SavedAccessMode(localUse: true) { saved }
