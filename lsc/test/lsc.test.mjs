@@ -461,7 +461,8 @@ test("tab order, cancellation and failed closes preserve ownership", async t => 
 			if(close==="yes") closed.push(params.targetId);
 			return {success:close==="yes"};
 		},
-		session(which) { return {close(){},async send(method){
+		session(which) { return {close(){},onEvent(){return () => {};},async send(method){
+			if(method==="Page.getFrameTree") return {frameTree:{frame:{id:which,loaderId:"blank"}}};
 			if(method==="Page.enable" && which==="1") { ready(); await pause; }
 			if(method==="Page.navigate") { abortReady(); await delayed; throw Error("Page closed"); }
 			return {};
@@ -906,12 +907,14 @@ test("Windows discovers local Chrome and Edge after system installs and an expli
 
 test("navigation waits for the requested loader and only settles dynamic pages or explicit delays", async t => {
 	const { ZeroExtPage } = await browserModule(t);
-	let latest, pending, entered;
+	let latest, pending, entered, parser;
 	const ready = new Promise(resolve => { entered = resolve; });
 	const first = new Promise(resolve => { pending = resolve; });
 	const timers = [];
 	let attempts = 0, reads = 0, isStatic = true;
-	const page = new ZeroExtPage("owned", { async send(method, args) {
+	const page = new ZeroExtPage("owned", { onEvent() { return () => {}; }, async send(method, args) {
+		if (method === "Page.enable" || method === "Runtime.enable") return {};
+		if (method === "Page.addScriptToEvaluateOnNewDocument") { parser = args.source; return {}; }
 		if (method === "Page.navigate") {
 			latest = args.url;
 			if (latest.endsWith("/first")) { entered(); await first; }
@@ -919,10 +922,10 @@ test("navigation waits for the requested loader and only settles dynamic pages o
 			return {frameId: "top", loaderId: "new"};
 		}
 		if (method === "Page.getFrameTree") {
-			return {frameTree: {frame: {id: "top", loaderId: ++attempts === 1 ? "old" : "new"}}};
+			return {frameTree: {frame: {id: "top", loaderId: ++attempts <= 3 ? "old" : "new"}}};
 		}
 		if (method === "Page.createIsolatedWorld") {
-			assert.ok(attempts >= 2);
+			assert.ok(attempts >= 4);
 			return {executionContextId: 77};
 		}
 		assert.equal(method, "Runtime.evaluate");
@@ -930,14 +933,25 @@ test("navigation waits for the requested loader and only settles dynamic pages o
 		assert.equal(args.awaitPromise, true);
 		reads++;
 		let timer;
-		const reading = runInNewContext(args.expression, {
-			document: { readyState: "complete", title: "New" }, location: { href: latest }, staticDocument: isStatic,
+		const listeners = new Map();
+		const world = {
+			window: null, top: null, location: { href: latest }, performance,
+			document: {readyState: "interactive", title: "New", querySelector: () => !isStatic, getElementsByTagName: () => []},
+			MutationObserver: class { observe() {} disconnect() {} },
+			addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name),
 			setTimeout: (fn, ms) => { timer = {fn, ms}; return 1; }, clearTimeout: () => { timer = undefined; },
-			removeEventListener() {},
-		});
+		};
+		runInNewContext(parser, world);
+		listeners.get("DOMContentLoaded")({isTrusted: false});
+		listeners.get("DOMContentLoaded")({isTrusted: true});
+		const reading = runInNewContext(args.expression, world);
+		assert.ok(timer || !listeners.has("load"));
+		world.document.readyState = "complete";
+		listeners.get("load")?.();
 		if (timer) { timers.push(timer.ms); timer.fn(); }
 		return {result: {value: await reading}};
 	} }, async () => {});
+	await page.init();
 	const stale = page.goto("https://example.org/first");
 	await ready;
 	const nav = await page.goto("https://example.org/second");
@@ -954,6 +968,40 @@ test("navigation waits for the requested loader and only settles dynamic pages o
 	assert.deepEqual(timers, [125, 400, 400]);
 	await assert.rejects(page.goto("https://example.org/download"), /download/);
 	assert.equal(reads, 5);
+});
+
+test("a redirect before the first sample succeeds, but a previous loader after context loss is rejected", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	for (const restore of [false, true]) {
+		let emit, reads = 0, loaderId = "old";
+		const frame = () => ({id: "main", loaderId});
+		const page = new ZeroExtPage("owned", {
+			onEvent(fn) { emit = fn; return () => { emit = undefined; }; },
+			async send(method) {
+				if (method === "Page.getFrameTree") return {frameTree: {frame: frame()}};
+				if (method === "Page.navigate") {
+					for (const id of restore ? ["requested"] : ["requested", "final"]) {
+						loaderId = id;
+						emit("Page.frameNavigated", {frame: frame()});
+					}
+					emit("Page.frameNavigated", {frame: {id:"child", loaderId:"old"}});
+					return {frameId:"main", loaderId:"requested"};
+				}
+				if (method === "Page.createIsolatedWorld") return {executionContextId: 56};
+				assert.equal(method, "Runtime.evaluate");
+				if (++reads === 1 && restore) {
+					loaderId = "old";
+					throw new Error("Execution context was destroyed");
+				}
+				return {result: {value: {url:"https://example.org/" + loaderId, title:loaderId}}};
+			},
+		}, async () => {});
+		const nav = page.goto("https://example.org/start");
+		if (restore) await assert.rejects(nav, /earlier document/);
+		else assert.equal((await nav).title, "final");
+		assert.equal(reads, 1);
+		assert.equal(emit, undefined);
+	}
 });
 
 test("private navigation reads fresh content after redirects, slow loads, delayed updates and failure", async t => {
@@ -973,6 +1021,18 @@ test("private navigation reads fresh content after redirects, slow loads, delaye
 			setTimeout(() => res.end("<main>Fresh response</main>"), 100);
 			return;
 		}
+		if (req.url === "/erase") {
+			res.write(`<!doctype html><title>Wait</title><img src="data:," onerror="this.removeAttribute('onerror');setTimeout(()=>document.title='Done',280)">`);
+			setTimeout(() => res.end("<main>Done</main>"), 130);
+			return;
+		}
+		if (req.url === "/fake" || req.url === "/block") {
+			const script = req.url === "/fake" ? "setTimeout(()=>document.dispatchEvent(new Event('DOMContentLoaded')),80)"
+				: "window.addEventListener('DOMContentLoaded', e => e.stopPropagation(), true)";
+			res.write(`<!doctype html><title>Wait</title><script>${script}</script>`);
+			setTimeout(() => res.end('<main>Done</main><script>document.title="Done"</script>'), 230);
+			return;
+		}
 		const update = "setTimeout(() => {document.title = document.querySelector('main').textContent = 'Done'}, 85)";
 		const markup = {
 			"/details": `<title>Wait</title><main>Wait</main><details open ontoggle="${update}"><summary>Text</summary>Item</details>`,
@@ -982,6 +1042,8 @@ test("private navigation reads fresh content after redirects, slow loads, delaye
 			"/script": '<title>Old</title><script>setTimeout(()=>document.title="Ready",220);document.currentScript.remove()</script>',
 			"/handler": '<title>Old</title><body onload="setTimeout(()=>document.title=\'Handler\',150)">',
 			"/frame": '<title>Old</title><iframe srcdoc="<script>setTimeout(()=>parent.document.title=\'Frame\',100)</script>"></iframe>',
+			"/immediate": '<script>location.replace("/final")</script>',
+			"/back": '<script>setTimeout(()=>history.back(),50)</script>',
 			"/client": '<title>Old</title><script>setTimeout(()=>location.replace("/final"),60)</script>',
 		};
 		res.end("<!doctype html>" + (markup[req.url] ?? "<title>Other</title>"));
@@ -1002,13 +1064,16 @@ test("private navigation reads fresh content after redirects, slow loads, delaye
 	for (const [route, title] of [["script", "Ready"], ["handler", "Handler"], ["frame", "Frame"], ["client", "Final"]]) {
 		assert.equal((await page.goto(base + "/" + route)).title, title, route);
 	}
-	for (const route of ["details", "svg"]) {
-		assert.equal((await page.goto(base + "/" + route)).title, "Done", route);
+	assert.equal((await page.goto(base + "/immediate")).title, "Final");
+	for (const route of ["details", "svg", "erase", "fake", "block"]) {
+		const wait = ["fake", "block"].includes(route) ? 0 : undefined;
+		assert.equal((await page.goto(base + "/" + route, wait)).title, "Done", route);
 		assert.equal(await page.read({ selector: "main" }), "Done", route);
 	}
 	await assert.rejects(page.goto(base + "/fail"), /Navigation failed/);
 	assert.equal((await page.goto(base + "/final")).title, "Final");
 	assert.equal(await page.read(), "Final body");
+	await assert.rejects(page.goto(base + "/back"), /earlier document/);
 });
 
 test("temporary profile cleanup retries late writers only and reports exhaustion", async t => {

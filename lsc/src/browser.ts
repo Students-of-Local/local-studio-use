@@ -146,8 +146,9 @@ class CdpConnection {
 		this.ws.once("close", fn);
 	}
 
-	onEvent(fn: (method: string, params: Record<string, unknown>, sessionId?: string) => void): void {
+	onEvent(fn: (method: string, params: Record<string, unknown>, sessionId?: string) => void): () => void {
 		this.eventListeners.add(fn);
+		return () => this.eventListeners.delete(fn);
 	}
 
 	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
@@ -192,6 +193,7 @@ class CdpConnection {
 
 	session(sessionId: string): CdpClient {
 		return {
+			onEvent: fn => this.onEvent((method, params, sid) => { if (sid === sessionId) fn(method, params); }),
 			send: <T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000) =>
 				this.send<T>(method, params, timeoutMs, sessionId),
 			close: () => {
@@ -208,7 +210,10 @@ class CdpConnection {
 	}
 }
 
+interface MainFrame { id: string; loaderId: string }
+
 interface CdpClient {
+	onEvent(fn: (method: string, params: Record<string, unknown>) => void): () => void;
 	send<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
 	close(): void;
 }
@@ -282,13 +287,15 @@ const NAV_WORLD = "lsu-navigation";
 const TRACK_PARSER = `
 if (window === top) {
 	const observer = new MutationObserver(records => {
-		if (records.some(record => record.removedNodes.length)) {
+		if (records.some(record => record.removedNodes.length || /^on/i.test(record.attributeName))) {
 			globalThis.parserChanged = true;
 			observer.disconnect();
 		}
 	});
-	observer.observe(document, { childList: true, subtree: true });
-	document.addEventListener('DOMContentLoaded', () => {
+	observer.observe(document, { childList: true, attributes: true, subtree: true });
+	addEventListener('DOMContentLoaded', function classify(event) {
+		if (!event.isTrusted || document.readyState === 'loading') return;
+		removeEventListener('DOMContentLoaded', classify, true);
 		observer.disconnect();
 		if (globalThis.parserChanged || document.querySelector('script, iframe, frame, object, embed, meta[http-equiv="refresh" i]')) return;
 		// HTML and SVG both have inline events, including toggle and animation handlers.
@@ -296,30 +303,37 @@ if (window === top) {
 			if (el.hasAttributes() && el.getAttributeNames().some(name => /^on/i.test(name))) return;
 		}
 		globalThis.staticDocument = true;
-	}, { once: true });
+	}, true);
 }
 `;
 
 function navigationRead(waitMs?: number): string {
 	const settle = waitMs === undefined ? 400 : Math.max(0, Math.min(waitMs, 400)) || 0;
-	return `new Promise(resolve => {
+	return `new Promise((resolve, reject) => {
+		const deadline = performance.now() + 15000;
 		let timer;
 		const finish = () => {
 			clearTimeout(timer);
 			removeEventListener('load', loaded);
 			resolve({ url: location.href, title: document.title });
 		};
-		const loaded = () => { if (globalThis.staticDocument === true) finish(); };
+		const loaded = () => {
+			if (document.readyState === 'complete' && globalThis.staticDocument === true) finish();
+		};
 		const ready = () => {
+			// Page code can forge or stop DOM events. Only the browser can advance readyState.
+			if (document.readyState === 'loading') {
+				if (performance.now() >= deadline) return reject(new Error('Navigation timed out'));
+				return setTimeout(ready, 15);
+			}
 			if (!${settle}) return finish();
 			timer = setTimeout(finish, ${settle});
 			if (${waitMs === undefined}) {
 				if (document.readyState === 'complete') loaded();
-				else addEventListener('load', loaded, { once: true });
+				else addEventListener('load', loaded);
 			}
 		};
-		if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready, { once: true });
-		else ready();
+		ready();
 	})`;
 }
 
@@ -355,47 +369,74 @@ export class ZeroExtPage {
 		return res.result?.value as T;
 	}
 
+	private async mainFrame(timeoutMs?: number): Promise<MainFrame> {
+		const { frameTree } = await this.cdp.send<{frameTree: {frame: MainFrame}}>("Page.getFrameTree", {}, timeoutMs);
+		return frameTree.frame;
+	}
+
 	async goto(url: string, waitMs?: number): Promise<{ url: string; title: string }> {
 		const full = navigationUrl(url);
 		const request = ++this.navigation;
-		const nav = await this.cdp.send<{ errorText?: string; loaderId?: string; frameId: string; isDownload?: boolean }>("Page.navigate", { url: full });
-		if (nav.errorText || nav.isDownload) throw new Error("Navigation failed: " + (nav.errorText || "download"));
-		const deadline = Date.now() + 15_000;
-		const remaining = () => {
-			if (request !== this.navigation) throw new Error("Navigation superseded");
-			const ms = deadline - Date.now();
-			if (ms <= 0) throw new Error("Navigation timed out");
-			return ms;
-		};
-		let committed = !nav.loaderId;
-		for (;;) {
-			const { frameTree } = await this.cdp.send<{ frameTree: { frame: { id: string; loaderId: string } } }>(
-				"Page.getFrameTree", {}, remaining(),
-			);
-			const frame = frameTree.frame;
-			if (frame.id !== nav.frameId || (!committed && frame.loaderId !== nav.loaderId)) {
-				await new Promise(resolve => setTimeout(resolve, Math.min(15, remaining())));
-				continue;
+		const previous = await this.mainFrame();
+		if (request !== this.navigation) throw new Error("Navigation superseded");
+		// A redirect can outpace the first frame-tree sample. Watch only this tab's main frame.
+		const commits: string[] = [];
+		let restored = false;
+		const stop = this.cdp.onEvent((method, params) => {
+			if (method === "Page.frameStartedNavigating" && params.frameId === previous.id &&
+				params.navigationType === "historyDifferentDocument") restored = true;
+			if (method !== "Page.frameNavigated") return;
+			const frame = params.frame as MainFrame;
+			if (frame.id !== previous.id) return;
+			if (params.type === "BackForwardCacheRestore" || frame.loaderId === previous.loaderId) restored = true;
+			commits.push(frame.loaderId);
+		});
+		try {
+			const nav = await this.cdp.send<{ errorText?: string; loaderId?: string; frameId: string; isDownload?: boolean }>("Page.navigate", { url: full });
+			if (nav.errorText || nav.isDownload) throw new Error("Navigation failed: " + (nav.errorText || "download"));
+			const deadline = Date.now() + 15_000;
+			const remaining = () => {
+				if (restored) throw new Error("Navigation returned to an earlier document");
+				if (request !== this.navigation) throw new Error("Navigation superseded");
+				const ms = deadline - Date.now();
+				if (ms <= 0) throw new Error("Navigation timed out");
+				return ms;
+			};
+			let observed = false;
+			for (;;) {
+				const frame = await this.mainFrame(remaining());
+				if (nav.loaderId && observed && frame.loaderId === previous.loaderId) {
+					throw new Error("Navigation returned to an earlier document");
+				}
+				const redirected = nav.loaderId && frame.loaderId === commits.at(-1) && (observed || commits.includes(nav.loaderId));
+				if (frame.id !== nav.frameId || (nav.loaderId && frame.loaderId !== nav.loaderId && !redirected)) {
+					await new Promise(resolve => setTimeout(resolve, Math.min(15, remaining())));
+					continue;
+				}
+				observed = true;
+				const generation = commits.length;
+				try {
+					const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
+						"Page.createIsolatedWorld", { frameId: nav.frameId, worldName: NAV_WORLD }, remaining(),
+					);
+					// One document-bound evaluation waits for readiness and reads both fields.
+					const read = await this.cdp.send<{ result?: { value?: { url: string; title: string } }; exceptionDetails?: unknown }>(
+						"Runtime.evaluate",
+						{ contextId: executionContextId, expression: navigationRead(waitMs), returnByValue: true, awaitPromise: true },
+						remaining(),
+					);
+					remaining();
+					if (commits.length !== generation) continue;
+					if (read.exceptionDetails || !read.result?.value) throw new Error("Navigation lost its document");
+					return read.result.value;
+				} catch (error) {
+					// A client-side redirect replaced an already committed document. A newer
+					// goto on this tab still supersedes us via remaining() on the next pass.
+					if (!(error instanceof Error && /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/.test(error.message))) throw error;
+				}
 			}
-			committed = true;
-			try {
-				const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
-					"Page.createIsolatedWorld", { frameId: nav.frameId, worldName: NAV_WORLD }, remaining(),
-				);
-				// One document-bound evaluation waits for readiness and reads both fields.
-				const read = await this.cdp.send<{ result?: { value?: { url: string; title: string } }; exceptionDetails?: unknown }>(
-					"Runtime.evaluate",
-					{ contextId: executionContextId, expression: navigationRead(waitMs), returnByValue: true, awaitPromise: true },
-					remaining(),
-				);
-				remaining();
-				if (read.exceptionDetails || !read.result?.value) throw new Error("Navigation lost its document");
-				return read.result.value;
-			} catch (error) {
-				// A client-side redirect replaced an already committed document. A newer
-				// goto on this tab still supersedes us via remaining() on the next pass.
-				if (!(error instanceof Error && /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/.test(error.message))) throw error;
-			}
+		} finally {
+			stop();
 		}
 	}
 
