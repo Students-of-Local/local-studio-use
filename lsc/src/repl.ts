@@ -10,33 +10,110 @@ export interface ReplOptions {
 	json?: boolean;
 }
 
-function parseResult(res: CallResult): unknown {
+type Args = Record<string, unknown>;
+type NativeCall = (verb: string, args?: Args) => Promise<unknown>;
+
+function record(value: unknown): value is Args {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function decode(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return text;
+	}
+}
+
+// A JSON field called "rows" cannot substitute for a separate closing read.
+const receivedRows = new WeakSet<object>();
+
+function parseResult(res: CallResult, batch: boolean): unknown {
 	const texts = res.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
 		.map((c) => c.text);
-	if (res.isError) {
-		const msg = texts.filter(Boolean).join("\n") || "computer tool failed";
-		throw new Error(msg);
-	}
 	const images = res.content.filter((c) => c.type === "image");
-	if (images.length && !texts.length) return { images };
-	if (texts.length === 1 && !images.length) {
-		try {
-			return JSON.parse(texts[0]);
-		} catch {
-			return texts[0];
-		}
+	const text = texts.join("\n");
+	// Only the first part can be a helper envelope. Rows belong to the app, even if they look like JSON.
+	const first = res.content[0];
+	const envelope = first?.type === "text" && typeof first.text === "string" ? decode(first.text) : undefined;
+	if (res.isError) {
+		const failure = new Error(text || "computer tool failed");
+		throw batch ? Object.assign(failure, { result: envelope ?? res }) : failure;
 	}
-	return { text: texts.join("\n"), ...(images.length ? { images } : {}) };
+	if (images.length && !texts.length) return { images };
+	if (texts.length === 1 && !images.length) return envelope;
+	const raw = { text, ...(images.length ? { images } : {}) };
+	if (!batch || !record(envelope)) return raw;
+	const result = { ...raw, ok: envelope.ok, data: envelope.data, error: envelope.error, rows: texts.length > 1 ? texts.slice(1).join("\n") : undefined };
+	if (texts.length > 1) receivedRows.add(result);
+	return result;
+}
+
+function stepName(name: string) {
+	return name.replace(/^computer_/, "").replaceAll("-", "_");
+}
+
+function completed(result: unknown, tools: string[], window: number): boolean {
+	if (!record(result) || result.ok !== true || result.error != null || !record(result.data)) return false;
+	const data = result.data;
+	if (data.complete !== true || data.stopped != null || data.read_error != null ||
+		data.done !== tools.length || data.of !== tools.length || !Array.isArray(data.steps) || data.steps.length !== tools.length) return false;
+	if (data.read != null) {
+		if (!record(data.read) || (data.read.window != null && data.read.window !== window)) return false;
+		if (data.read.text_below === true && !receivedRows.has(result)) return false;
+	}
+	return data.steps.every((line: unknown, i: number) => record(line) && line.step === i + 1 &&
+		typeof line.tool === "string" && stepName(line.tool) === tools[i] && line.ok === true &&
+		line.error == null && line.opened == null && line.may_land == null && line.landed !== false &&
+		(line.verified === true || (tools[i] === "wait_for" && line.verified === undefined)));
+}
+
+async function windowSteps(call: NativeCall, window: number, list: Args[], opts: Args = {}) {
+	if (!Number.isSafeInteger(window) || !Array.isArray(list) || !list.length || list.length > 32) {
+		throw new Error("Use a safe integer window ID and 1 to 32 steps.");
+	}
+	if (!record(opts) || Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait") ||
+		(opts.requireComplete !== undefined && typeof opts.requireComplete !== "boolean") ||
+		(opts.wait !== undefined && !(typeof opts.wait === "number" && Number.isInteger(opts.wait) && opts.wait >= 0 && opts.wait <= 120))) {
+		throw new Error("Use requireComplete (boolean) and wait (0 to 120 seconds) as step options.");
+	}
+	const { requireComplete, wait } = opts;
+	// Validate the same plain values that go over stdio, before awaiting helper startup.
+	const plan: unknown = JSON.parse(JSON.stringify(list, (_key, value) => {
+		if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
+			(typeof value === "number" && !Number.isFinite(value))) {
+			throw new Error("Use JSON values for every step and target. Nothing ran.");
+		}
+		return value;
+	}));
+	if (!Array.isArray(plan) || plan.length !== list.length) throw new Error("Invalid step list.");
+	const steps = plan.map((step: unknown, i: number) => {
+		if (!record(step) || typeof step.tool !== "string" || !record(step.args) ||
+			Object.keys(step).some(key => key !== "tool" && key !== "args")) {
+			throw new Error(`Step ${i + 1} needs {tool, args}.`);
+		}
+		const args = step.args;
+		if (requireComplete && ("ref" in args || ("window" in args && args.window !== window))) {
+			throw new Error(`Step ${i + 1} must target window ${window} without a ref. Nothing ran.`);
+		}
+		if (!("ref" in args) && !("window" in args)) args.window = window;
+		return { tool: step.tool, args };
+	});
+	const result = await call("run_steps", { steps, ...(wait !== undefined ? { wait } : {}) });
+	if (requireComplete && !completed(result, steps.map(s => stepName(s.tool)), window)) {
+		throw Object.assign(new Error("Batch not confirmed. Inspect the window before retrying. Earlier actions may have landed."), { result });
+	}
+	return result;
 }
 
 function toWinId(windowId: number | string): number {
-	const n = typeof windowId === "number" ? windowId : Number(windowId);
+	const n = typeof windowId === "number" ? windowId : typeof windowId === "string" && windowId.trim() ? Number(windowId) : NaN;
 	if (!Number.isInteger(n)) throw new Error(`window id must be an integer, got: ${windowId}`);
 	return n;
 }
 
-function createWindowHandle(call: (verb: string, args: Record<string, unknown>) => Promise<unknown>, windowId: number | string) {
+function createWindowHandle(call: NativeCall, windowId: number | string) {
 	const wid = toWinId(windowId);
 	return {
 		id: wid,
@@ -87,7 +164,7 @@ function createWindowHandle(call: (verb: string, args: Record<string, unknown>) 
 		waitFor: (opts: string | Record<string, unknown>) =>
 			typeof opts === "string" ? call("wait_for", { window: wid, text: opts }) : call("wait_for", { window: wid, ...opts }),
 		shot: (opts: Record<string, unknown> = {}) => call("shot", { window: wid, ...opts }),
-		steps: (list: Record<string, unknown>[], opts: Record<string, unknown> = {}) => call("run_steps", { steps: list, ...opts }),
+		steps: (list: Args[], opts?: Args) => windowSteps(call, wid, list, opts),
 		close: () => call("close", { window: wid }),
 	};
 }
@@ -134,10 +211,15 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		return computerClient;
 	};
 
-	const callComputer = async (verb: string, args: Record<string, unknown> = {}): Promise<unknown> => {
-		const client = await ensureComputer();
-		const res = await client.call(verb, args, abort.signal);
-		return parseResult(res);
+	const callComputer: NativeCall = async (verb, args = {}) => {
+		try {
+			const client = await ensureComputer();
+			const res = await client.call(verb, args, abort.signal);
+			return parseResult(res, verb === "run_steps" || verb === "computer_run_steps");
+		} finally {
+			// After the host promise settles, resume the VM without waiting a full timer tick.
+			if (deadline && !closed && !wake) wake = setImmediate(resume);
+		}
 	};
 
 	const browser = new ZeroExtBrowser();
@@ -246,9 +328,15 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 	}, deadline ? { microtaskMode: "afterEvaluate" } : {});
 	// Promise continuations in the private VM queue must also run under the remaining
 	// deadline. Host IO settles between evaluations, including native and browser calls.
-	if (deadline) timers.add(setInterval(() => {
+	let closed = false;
+	let wake: NodeJS.Immediate | undefined;
+	function resume() {
+		if (wake) clearImmediate(wake);
+		wake = undefined;
+		if (closed || abort.signal.aborted) return;
 		try { evaluate(""); } catch (error) { abort.abort(error); }
-	}, 10));
+	}
+	if (deadline) timers.add(setInterval(resume, 10));
 
 	try {
 		const result = await Promise.race([cancelled, evaluate(`(async () => {\n${source}\n})()`) as Promise<unknown>]);
@@ -271,6 +359,8 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		}
 		return 1;
 	} finally {
+		closed = true;
+		if (wake) clearImmediate(wake);
 		if (timer) clearTimeout(timer);
 		process.off("SIGINT", onSigInt);
 		process.off("SIGTERM", onSigInt);

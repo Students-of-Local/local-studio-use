@@ -20,6 +20,12 @@ Use return for the result. Keep related actions in one tab to avoid restarts.
   lsu repl -e 'return await withTab("about:blank", async page => { await page.eval(\`document.title = "Draft"\`); return page.title() })'
   lsu repl -f draft.js --timeout 15000 --json
 
+For an approved app window, use named steps in one native call, then verify the result in the app.
+  const w = win(id)
+  await w.steps([{tool:"click", args:{text:"Refresh"}}], {requireComplete:true})
+  return await w.find("Updated")
+A stopped batch may have changed the app. Inspect it before retrying. Check error.result?.data for step outcomes.
+
 page.eval runs console JavaScript in the private tab. It starts without existing logins.
 The about:blank example is temporary. Live sites can autosave changes. Get approval before editing.
 Use the site's save action if needed and verify the stored value after reloading.
