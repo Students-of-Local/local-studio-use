@@ -53,6 +53,8 @@ public struct SavedAccessMode {
                   directory.boolValue else { return "read_only" }
             return live?.rawValue
         }
+        // A readable link can carry a saved policy. A broken link is not an absent preference.
+        if info.st_mode & S_IFMT == S_IFLNK && stat(file.path, &info) != 0 { return "read_only" }
         guard info.st_mode & S_IFMT == S_IFREG,
               let bytes = try? Data(contentsOf: file),
               let plist = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any]

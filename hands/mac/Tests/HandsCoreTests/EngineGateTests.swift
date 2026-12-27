@@ -63,6 +63,12 @@ final class EngineGateTests: XCTestCase {
         try fm.createSymbolicLink(at: file, withDestinationURL: dir.appendingPathComponent("missing"))
         XCTAssertEqual(mode.current, .readOnly)
         try fm.removeItem(at: file)
+        try write("default")
+        let target = dir.appendingPathComponent("linked.plist")
+        try fm.moveItem(at: file, to: target)
+        try fm.createSymbolicLink(at: file, withDestinationURL: target)
+        XCTAssertEqual(mode.current, .standard)
+        try fm.removeItem(at: file)
         try fm.createDirectory(at: file, withIntermediateDirectories: false)
         XCTAssertEqual(mode.current, .readOnly)
     }

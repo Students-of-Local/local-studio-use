@@ -67,7 +67,7 @@ The person's access mode and app list live in `hands.json` in the Local Studio h
   with the accessibility bus passed by address. Most editors and viewers run one copy per session bus, so the person's
   own later launch of the same app starts their own copy instead of opening in the agent's.
 - A `hands.json` that is there but can't be read or parsed means Read Only until it is fixed, and `windows` says why
-  (`settings_problem`). If LSU cannot locate the settings folder because no absolute home or override is available, it uses Read Only.
+  (`settings_problem`). Relative overrides honor existing settings. A missing relative file or unknown settings location means Read Only.
 - `lend` and `return` answer `needs_lend`: Linux has no lend sheet yet.
 
 An action on an app the person is using (its window has focus) waits up to `wait` seconds, then answers `in_use`.

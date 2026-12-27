@@ -118,10 +118,7 @@ pub fn settings() -> Settings {
             .into_iter()
             .filter_map(std::env::var_os)
             .find(|value| !value.is_empty());
-        if !root
-            .as_deref()
-            .is_some_and(|dir| dir.to_str().is_some() && std::path::Path::new(dir).is_absolute())
-        {
+        if root.as_deref().and_then(std::ffi::OsStr::to_str).is_none() {
             return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
         }
     }
@@ -131,6 +128,11 @@ pub fn settings() -> Settings {
 fn settings_at(path: &std::path::Path, local_use: bool) -> Settings {
     let read = fs::read_to_string(path);
     if local_use && matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        // Honor an explicit policy at a relative path, but its absence
+        // may only reflect a different working directory.
+        if !path.is_absolute() {
+            return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
         // A dangling link also gives ENOENT. Require a genuinely absent file
         // beneath an existing directory, even on a fresh install with no config dir.
         for ancestor in path.ancestors() {
@@ -317,20 +319,51 @@ mod tests {
     }
 
     #[test]
-    fn missing_home_cannot_grant_full() {
-        if std::env::var_os("LSU_TEST_NO_HOME").is_some() {
-            assert_eq!(settings().mode, Mode::ReadOnly);
+    fn missing_home_and_relative_settings() {
+        if let Ok(expected) = std::env::var("LSU_TEST_EXPECT_ACCESS") {
+            assert_eq!(format!("{:?}", settings().mode), expected);
             return;
         }
-        // Use a child process so the other tests never see a changed environment.
-        assert!(std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "access::tests::missing_home_cannot_grant_full"])
-            .env_clear()
-            .env("LSU_TEST_NO_HOME", "yes")
-            .env("LSU_LOCAL_DEFAULT_ACCESS", "full")
-            .status()
-            .unwrap()
-            .success());
+        let dir = std::env::temp_dir().join(format!("lsu-relative-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let run = |name: &str, expected: &str| {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(&dir)
+                .env_remove("HOME")
+                .env_remove("USERPROFILE")
+                .env_remove("LOCAL_STUDIO_BROWSER_DIR")
+                .env_remove("LOCAL_STUDIO_DATA_DIR")
+                .env(name, ".")
+                .env("LSU_TEST_EXPECT_ACCESS", expected)
+                .env("LSU_LOCAL_DEFAULT_ACCESS", "full")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+        };
+        run("LSU_TEST_NO_HOME", "ReadOnly");
+        fs::create_dir(dir.join("browser")).unwrap();
+        for (name, path) in [
+            ("LOCAL_STUDIO_BROWSER_DIR", dir.join("hands.json")),
+            ("LOCAL_STUDIO_DATA_DIR", dir.join("browser/hands.json")),
+        ] {
+            run(name, "ReadOnly");
+            for (saved, expected) in [
+                ("full", "Full"),
+                ("default", "Default"),
+                ("read_only", "ReadOnly"),
+            ] {
+                fs::write(&path, format!(r#"{{"access":"{saved}"}}"#)).unwrap();
+                run(name, expected);
+            }
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir.join("browser")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
