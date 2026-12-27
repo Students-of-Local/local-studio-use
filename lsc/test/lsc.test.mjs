@@ -1258,7 +1258,12 @@ test("the documented repl file verifies drafts after a failed save", async t => 
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const file = join(dir, "draft.js");
 	const guide = readFileSync(join(here, "..", "README.md"), "utf8");
-	writeFileSync(file, guide.split("<!-- draft.js -->\n```js\n")[1].split("\n```")[0]);
+	const extract = markdown => markdown.replaceAll("\r\n", "\n").split("<!-- draft.js -->\n```js\n")[1].split("\n```")[0];
+	const lf = guide.replaceAll("\r\n", "\n");
+	const script = extract(guide);
+	assert.equal(extract(lf), script);
+	assert.equal(extract(lf.replaceAll("\n", "\r\n")), script);
+	writeFileSync(file, script);
 	let saved = "Draft";
 	let attempts = 0;
 	const server = createServer(async (req, res) => {
