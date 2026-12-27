@@ -34,7 +34,7 @@ enum AccessibilityGrant {
     /// The steps, for the person, in System Settings' own words.
     static func suggestion(_ program: Program) -> String {
         let escapedPath = shellEscape(program.path)
-        let helper = "Run `local-studio-computer grant accessibility --target \(escapedPath)` to open System Settings with a drag-and-drop helper, or ask the person to open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
+        let helper = "Run `lsu grant accessibility --target \(escapedPath)` to open System Settings with a drag-and-drop icon, or open System Settings > Privacy & Security > Accessibility and turn on \(program.name) (\(program.path))."
         let why = program.path == ownPath ? "" : " macOS asks about \(program.name) because local-studio-computer runs under it."
         let add = program.plain
             ? " If it isn't listed, click +, press Cmd-Shift-G, paste that path and click Open." + (program.path == ownPath ? " It is signed ad hoc, so after each update macOS treats it as new: if it is listed and on already, select it, click - and add it again." : "")
@@ -64,7 +64,8 @@ enum AccessibilityGrant {
             "suggestion": .string(error.suggestion),
             "program": .object(["name": .string(program.name), "path": .string(program.path)]),
         ])]
-        return .object(["missing": .array(absent), "grants": .array([
+        return .object(["program": .object(["name": .string(program.name), "path": .string(program.path)]),
+                        "missing": .array(absent), "grants": .array([
             grant("Accessibility", accessibility, accessibility ? "macOS allows \(program.name) to use Accessibility" : error.message),
             grant("Screen Recording", recording, recording ? "macOS allows \(program.name) to record the screen" : WindowShot.notAllowed(program)),
         ])])

@@ -107,6 +107,19 @@ for (const id of ids) {
 const computerGuide = readFileSync(join(plugins, "computer-use", "skills", "computer-use", "SKILL.md"), "utf8");
 const calls = new Map([...computerGuide.matchAll(/`(computer_\w+|more_tools) (\{[^`]*\})`/g)].map(([, tool, args]) => [tool, args]));
 
+test("desktop and browser guides share the LSU name and keep their skill IDs", () => {
+	const guides = [
+		["computer-use", computerGuide],
+		["browser-use", readFileSync(join(plugins, "browser-use/skills/browser-use/SKILL.md"), "utf8")],
+		["local-studio-browser", readFileSync(join(plugins, "../skills/local-studio-browser/SKILL.md"), "utf8")],
+	];
+	for (const [id, text] of guides) {
+		assert.equal(frontmatter(text, "name"), id);
+		assert.match(frontmatter(text, "description"), /\bLocal Studio Use\b/, id);
+		assert.match(text, /^# .*\bLocal Studio Use\b/m, id);
+	}
+});
+
 test("computer-use: a Mac click can yield to a busy window and read the same window", () => {
 	const example = (tool) => {
 		assert.ok(calls.has(tool), `missing runnable ${tool} example`);

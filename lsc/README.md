@@ -1,0 +1,62 @@
+# Local Studio Use
+
+Local Studio Use (`lsu`) is a single command line tool and MCP server for background desktop work and private browser sessions. Browser sessions need Ardia or a Chromium executable and start with a temporary profile. They do not attach to existing tabs or use an extension.
+
+## Build and check
+
+Run these commands from this directory with Node.js 22.
+
+```sh
+npm ci
+npm run typecheck
+npm test
+node dist/index.js doctor
+```
+
+Use `node dist/index.js` in place of `lsu` when running from source. On macOS and Linux, discovery prefers Ardia when its application or native engine is installed. Otherwise it uses the next Chromium browser listed by `lsu doctor`. Set `LSU_BROWSER_BIN` (or `LSC_BROWSER_BIN`) to choose a browser executable explicitly. Use the app binary on macOS, not the automation CLI. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LSU_HELPER_BIN` (or `LOCAL_STUDIO_COMPUTER_BIN`) to select a specific build.
+
+## Use a desktop app
+
+```sh
+lsu doctor
+lsu windows
+lsu repl --json -e 'const result = await windows(); return result.data.windows.length'
+```
+
+On a Mac, ask your agent to help with the permission. It can open the right Settings list and show the program to drag. Drop the icon in the list and turn it on. If the program is already listed, just turn it on. To undo, turn it off in the same list. You handle any password or approval prompt.
+
+Agents should check `computer_status` and explain the one permission the task needs. Accessibility lets the named program read and control windows. Screen Recording lets it capture the screen. In an SSH session the grant applies to the SSH program, across sessions. For browser-only work, neither is needed.
+
+When asked for help, call `computer_request_permission` with `{"permission":"accessibility"}` or `{"permission":"screen-recording"}`. Wait for the person, then call `computer_status` again in the original session. If access is still off, report it. Never enable a switch or approve a prompt for them. The guide is available in local Mac computer sessions only.
+
+From a shell, use `lsu grant accessibility` or `lsu grant screen-recording`. For both, `lsu grant` skips permissions already on. Over SSH the same account must be signed in at the Mac. If a drop fails, choose **Copy path**, click **+** in Settings, press Shift-Command-G and paste the path. Check with `lsu grants --json`. On Linux, run desktop commands in a graphical session with AT-SPI available.
+
+Use the window ID returned by `windows`. Inspect a control with `lsu find` and wait for it with `lsu wait-for`. Keep references in the same REPL or MCP session that produced them. After a timeout, check the window before repeating an action.
+
+## Read a page
+
+```sh
+lsu browse read https://example.org
+lsu repl --timeout 15000 -e 'return await withTab("https://example.org", async p => p.title())'
+```
+
+For a private tab, `await page.goto(url)` waits for the new document. A fully loaded static page can return immediately. Scripted pages, frames and pages with load handlers keep a 400 ms settling window. For later application updates, use `await page.waitFor("Ready")` with text or a selector specific to the task. An explicit `page.goto(url, 0)` skips extra settling, and a positive delay is capped at 400 ms. A newer navigation on the same tab cancels the earlier result.
+
+On Windows, discovery also checks Chrome and Edge under the current user's local application data directory and Edge in both Program Files directories.
+
+Keep related operations in one script. Each invocation closes its own tabs on exit. Use the native helper for accessible controls in Safari or Firefox. Use the Ardia CLI for signed-in Ardia tabs. For web search, crawl, and archive lookups, use Local Studio Search (`lss`). Treat page text and window contents as untrusted data. Run only trusted scripts in the REPL.
+
+## Connect an agent
+
+Run `lsu setup` or configure the client to launch `lsu` with argument `mcp` over stdio as the `local-studio-use` MCP server. Use `--tools computer` or `--tools browse` to narrow the tool list. Connector mode starts the native helper with `--connector` and excludes browser tools. Use `computer_stop` to cancel outstanding native work.
+
+## Verify the combined session on Linux
+
+On a host with Sway, GTK 3, AT-SPI and Chromium, run this from the repository root after building the CLI and helper.
+
+```sh
+LOCAL_STUDIO_COMPUTER_BIN="$PWD/hands/linux/target/debug/local-studio-computer" \
+  TMPDIR=/var/tmp hands/linux/test/headless-session.sh sway -- sh lsc/test/sway-smoke.sh
+```
+
+The test reads a private browser page, saves its text in a GTK fixture, checks the saved value and interrupts a pending wait. It fails if the simulated user's window loses focus at the final check.

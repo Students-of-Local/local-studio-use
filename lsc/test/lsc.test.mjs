@@ -1,0 +1,1124 @@
+import { buildSync } from "esbuild";
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs, { mkdtempSync, symlinkSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
+
+const execFileAsync = promisify(execFile);
+const here = dirname(fileURLToPath(import.meta.url));
+const cliBin = join(here, "..", "dist", "index.js");
+const fakeHands = join(here, "..", "..", "cli", "test", "helpers", "fake-hands.mjs");
+
+function runCli(args, env = {}) {
+	return execFileAsync(process.execPath, [cliBin, ...args], {
+		env: { ...process.env, ...env },
+		timeout: 45_000,
+	}).catch(error => {
+		// --json sends diagnostics to stdout, which execFile omits from its message.
+		if (error.stdout) error.message += "\n" + error.stdout.slice(0, 1500);
+		throw error;
+	});
+}
+
+test("lsu --version and --help print Local Studio Use info", async () => {
+	const v = await runCli(["--version"]);
+	assert.match(v.stdout.trim(), /^\d+\.\d+\.\d+/);
+	const h = await runCli(["--help"]);
+	assert.match(h.stdout, /Local Studio Use/);
+	assert.match(h.stdout, /lsu repl/);
+	assert.match(h.stdout, /lsu grant/);
+	assert.match(h.stdout, /Zero browser extensions/);
+	assert.doesNotMatch(h.stdout, /\blsc\b|\blsb\b|Local Studio Computer/);
+});
+
+test("lsc repl runs computer use calls and hands/stop against helper", async () => {
+	const { stdout } = await runCli(
+		[
+			"repl",
+			"--json",
+			"-e",
+			`const w = await windows(); const s = await stop(); return { access: w.data.access, stopped: s.stopped };`,
+		],
+		{ LOCAL_STUDIO_COMPUTER_BIN: fakeHands },
+	);
+	const parsed = JSON.parse(stdout);
+	assert.equal(parsed.ok, true);
+	assert.equal(parsed.result.access, "full");
+	assert.equal(parsed.result.stopped, true);
+});
+
+for (const connector of [true, false]) test("lsc mcp native access and tool surface, connector=" + connector, async () => {
+	const child = spawn(process.execPath, [cliBin, "mcp", ...(connector ? ["--connector"] : [])], {
+		stdio: ["pipe", "pipe", "pipe"],
+		env: { ...process.env, LOCAL_STUDIO_COMPUTER_BIN: fakeHands },
+	});
+	const lines = [];
+	const waiters = [];
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		lines.push(line);
+		for (const w of waiters.splice(0)) w();
+	});
+
+	const nextMsg = async (id) => {
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			const idx = lines.findIndex((l) => {
+				try {
+					return JSON.parse(l).id === id;
+				} catch {
+					return false;
+				}
+			});
+			if (idx >= 0) return JSON.parse(lines.splice(idx, 1)[0]);
+			if (Date.now() > deadline) throw new Error(`timeout waiting for id ${id}`);
+			await new Promise((r) => {
+				const t = setTimeout(r, 200);
+				waiters.push(() => {
+					clearTimeout(t);
+					r();
+				});
+			});
+		}
+	};
+
+	const send = (msg) => child.stdin.write(`${JSON.stringify(msg)}\n`);
+	try {
+		send({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "initialize",
+			params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+		});
+		const init = await nextMsg(1);
+		assert.equal(init.result.serverInfo.name, connector ? "local-studio-connector" : "local-studio-use");
+
+		// Both requests enter before the native process finishes its first handshake.
+		send({jsonrpc:"2.0",id:20,method:"tools/call",params:{name:"computer_click",arguments:{ref:"1"}}});
+		send({jsonrpc:"2.0",id:21,method:"tools/call",params:{name:"computer_stop",arguments:{}}});
+		assert.equal(JSON.parse((await nextMsg(21)).result.content[0].text).stopped,true);
+		assert.match((await nextMsg(20)).result.content[0].text,/cancelled before dispatch/);
+		send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+		const listed = await nextMsg(2);
+		const names = listed.result.tools.map((t) => t.name);
+		assert.ok(names.includes("computer_status"), "includes computer_status");
+		assert.equal(names.includes("computer_request_permission"), !connector && process.platform === "darwin");
+		for (const args of [{}, { permission: "all" }, { permission: "screen-recording", target: "ssh" }]) {
+			send({ jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "computer_request_permission", arguments: args } });
+			const refused = (await nextMsg(23)).result;
+			assert.equal(refused.isError, true);
+			assert.match(refused.content[0].text, connector || process.platform !== "darwin" ? /local Mac/ : /Choose one permission/);
+		}
+		assert.ok(names.includes("computer_stop"), "includes computer_stop");
+		assert.ok(names.includes("computer_windows"), "includes computer_windows");
+		assert.ok(names.includes("computer_wait_for"), "includes computer_wait_for");
+		if (connector) {
+			assert.equal(names.some(n => n.startsWith("browse_") || n === "computer_close"), false);
+			send({jsonrpc:"2.0", id:4, method:"tools/call", params:{name:"computer_windows",arguments:{}}});
+			assert.equal(JSON.parse((await nextMsg(4)).result.content[0].text).data.access, "default");
+			return;
+		}
+		assert.ok(names.includes("browse_open"), "includes browse_open");
+		assert.ok(names.includes("browse_navigate"), "includes browse_navigate");
+		assert.ok(names.includes("browse_snapshot"), "includes browse_snapshot");
+		assert.ok(names.includes("browse_select"), "includes browse_select");
+		assert.ok(names.includes("browse_press"), "includes browse_press");
+		assert.ok(names.includes("browse_wait_for"), "includes browse_wait_for");
+		assert.ok(names.includes("browse_shot"), "includes browse_shot");
+		for (const [name, args] of [
+			["browse_close", {tab: null}], ["browse_close", {tab: 123}], ["browse_close", {tabs:"typo"}],
+			["browse_fill", {target:"name"}], ["browse_click", {tab: false, target:"Go"}],
+		]) {
+			send({jsonrpc:"2.0", id: 5, method:"tools/call", params:{name, arguments:args}});
+			const result = (await nextMsg(5)).result;
+			assert.equal(result.isError, true);
+			assert.match(result.content[0].text, /Invalid|Missing|Unknown argument/);
+		}
+
+		send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "computer_stop", arguments: {} } });
+		const stopped = await nextMsg(3);
+		assert.equal(JSON.parse(stopped.result.content[0].text).stopped, true);
+	} finally {
+		child.stdin.end();
+		child.kill();
+	}
+});
+
+async function browserModule(t) {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-discovery-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "browser.cjs");
+	buildSync({entryPoints: [join(here, "../src/browser.ts")], platform: "node", bundle: true, outfile: file});
+	return (await import(pathToFileURL(file).href)).default;
+}
+
+test("Ardia discovery prefers the app or native engine and preserves explicit choices", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	for (const [platform, ardia, fallback] of [
+		["darwin", "/Applications/Ardia.app/Contents/MacOS/Ardia", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+		["linux", "/usr/lib/ardia/ardia", "/usr/bin/chromium"],
+	]) {
+		const installed = new Set([ardia, fallback, "/usr/bin/ardia"]);
+		const paths = override => findChromiumBinaries(platform, path => installed.has(path), override).map(b => b.path);
+		assert.deepEqual(paths(""), [ardia, fallback]);
+		assert.deepEqual(paths(fallback), [fallback, ardia]);
+		installed.delete(ardia);
+		assert.deepEqual(paths(""), [fallback]);
+	}
+});
+
+test("a private Ardia process that lingers after Browser.close gets a graceful stop before force", async t => {
+	const { ZeroExtBrowser } = await browserModule(t);
+	const browser = new ZeroExtBrowser();
+	const calls = [];
+	const child = Object.assign(new EventEmitter(), {
+		pid: 42, exitCode: null, signalCode: null, spawnfile: "/usr/lib/ardia/ardia",
+		kill(signal) { calls.push(signal); this.emit("exit"); },
+	});
+	browser.spawned = child;
+	browser.connected = { async send(method) {
+		calls.push(method);
+		await new Promise(resolve => setTimeout(resolve, 200));
+		calls.push("acknowledged");
+	}, close() {} };
+	await browser.shutdown();
+	assert.deepEqual(calls, ["Browser.close", "acknowledged", "SIGTERM"]);
+});
+
+for (const versioned of [false, true]) test(`Mac Ardia ${versioned ? "bundle" : "executable"} alias starts privately and rejects a different debugging port`, {skip: process.platform === "win32"}, async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-ardia-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const bundle = versioned ? "Ardia 1.app" : "Ardia.app";
+	const bin = join(dir, bundle, "Contents/MacOS/Ardia");
+	mkdirSync(dirname(bin), { recursive: true });
+	const log = join(dir, "arguments");
+	const alias = join(dir, versioned ? "Ardia.app" : "browser");
+	symlinkSync(versioned ? join(dir, bundle) : bin, alias);
+	const override = versioned ? join(alias, "Contents/MacOS/Ardia") : alias;
+	writeFileSync(bin, `#!/bin/sh
+printf '%s\\n' "$@" >> "$ARGS_LOG"
+echo 'DevTools listening on ws://127.0.0.1:1/devtools/browser/abcd' >&2
+exec sleep 10
+`, { mode: 0o700 });
+	await assert.rejects(runCli(["repl", "--json", "-e", "await openTab()"], {
+		LSC_BROWSER_BIN: override, TMPDIR: dir, ARGS_LOG: log,
+	}), error => /Unexpected browser endpoint/.test(error.stdout));
+	const args = readFileSync(log, "utf8").trim().split("\n");
+	for (const flag of ["--background", "--safe-mode", "--no-ipc", "--no-onboarding", "--disable-extensions", "--headless=new"]) {
+		assert.equal(args.filter(a => a === flag).length, 1);
+	}
+	assert.ok(Number(args[args.indexOf("--remote-debugging-port") + 1]) > 1);
+	const profile = args[args.indexOf("--data-dir") + 1];
+	assert.ok(profile.startsWith(join(dir, "lsu-browser-")));
+	assert.equal(args.some(a => a.startsWith("--user-data-dir")), false);
+	assert.deepEqual(readdirSync(dir).sort(), [bundle, "arguments", versioned ? "Ardia.app" : "browser"].sort());
+});
+
+test("lsc repl drives zero-extension background browser against local HTTP fixture", async (t) => {
+	// Check whether any local Chromium binary is available on this runner.
+	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch((e) => e);
+	const report = JSON.parse(doc.stdout || "{}");
+	if (!report.browsers?.length) {
+		assert.ok(!process.env.LSC_BROWSER_BIN, "Configured browser was not discovered");
+		t.skip("No Chromium binary installed on this host");
+		return;
+	}
+
+	const scratch = mkdtempSync(join(tmpdir(), "lsc-test-"));
+	t.after(() => rmSync(scratch, {recursive:true, force:true}));
+	let probes=0;
+	const server = createServer((req, res) => {
+		if(req.url.startsWith("/json")) probes++;
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end(`<!doctype html>
+<html>
+<head><title>LSU Fixture</title></head>
+<body>
+  <main></main>
+  <section>
+    <input type="password" value="secret-fixture-text" />
+    <h1>Local Studio Use</h1>
+    <label for="q">Query</label>
+    <input id="q" type="text" placeholder="Type here" />
+    <button id="go" onclick="document.getElementById('out').textContent = 'Result: ' + document.getElementById('q').value">Run</button>
+    <select aria-label="Choice"><option value="x">First</option><option value="x">Second</option></select><p id="out">Idle</p><p>First</p><p>Second</p><div hidden>Internal</div>
+    <div id="shadow-host"></div>
+    <div style="height:1400px"></div>
+    <button id="far">Far Button</button>
+  </section>
+  <script>
+    const root = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+    root.innerHTML = '<label for="sh-in">Shadow Input</label><input id="sh-in" type="text" /><button id="sh-go">Shadow Run</button><span id="sh-out"></span>';
+    root.getElementById('sh-go').addEventListener('click', () => {
+      root.getElementById('sh-out').textContent = 'Shadow: ' + root.getElementById('sh-in').value;
+    });
+  </script>
+</body>
+</html>`);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	const url = `http://127.0.0.1:${addr.port}/`;
+
+	try {
+		const { stdout } = await runCli([
+			"repl",
+			"--json",
+			"-e",
+			`
+			const pages = await openTabs(Array(3).fill(` + JSON.stringify(url) + `));
+			const page = pages[0];
+			const viewport = await page.eval("({w: innerWidth, h: innerHeight})");
+			const tabs = await listTabs();
+			const unknown = await connectTab("unknown").then(() => true, () => false);
+			const foreign = await closeTab("unknown");
+			await page.select("Choice","Second");
+			if (await page.eval("document.querySelector('select').selectedIndex") !== 1) throw Error("Wrong selection");
+			const form = await page.form();
+			const s1 = await page.snapshot();
+			await page.fill("Query", "Skydive");
+			await page.click("Run");
+			await page.fill("Shadow Input", "DeepVal");
+			await page.click("Shadow Run");
+			const shadowOut = await page.eval("document.getElementById('shadow-host').shadowRoot.getElementById('sh-out').textContent");
+			const text = await page.read();
+			if (text.includes("Internal") || !/First\\s+Second/.test(text)) throw Error("Hidden or merged text");
+			if (await page.read({selector:"#absent"}).then(()=>true,()=>false)) throw Error("Selector ignored");
+			await withTab("about:blank",async () => {
+				if ((await listTabs()).length !== 3 || (await connectTab()).targetId !== tabs.at(-1).id)
+					throw Error("Temporary tab changed the default");
+			});
+			const shot = await page.screenshot({ annotate: true });
+			const fullShot = await page.screenshot({ annotate: true, fullPage: true });
+			const ref = s1.refs.find(r=>r.name==="Run").ref;
+			await page.eval("document.querySelector('#go').replaceWith(document.querySelector('#go').cloneNode(true))");
+			const stale = await page.click(ref).then(()=>true,()=>false);
+			const blank = await page.click("").then(()=>true,()=>false);
+			const ambiguous = await page.fill("input","bad").then(()=>true,()=>false);
+			if(stale||blank||ambiguous) throw new Error("Ambiguous or stale action was accepted");
+			const batch = await readUrls([${JSON.stringify(url)}]);
+			return {
+				viewport,
+				tabs: tabs.length, unknown, foreign, leaked: JSON.stringify([form,s1]).includes("secret-fixture-text"),
+				title: s1.title,
+				refs: s1.refs.length,
+				hasResult: text.includes("Result: Skydive"),
+				shadowOut,
+				pngBytes: shot.base64.length,
+				marks: shot.marks,
+				fullMarks: fullShot.marks,
+				batchCount: batch.length,
+			};
+			`,
+		],{TMPDIR:scratch,TMP:scratch,TEMP:scratch,LSC_CDP_URL:url});
+		assert.equal(probes,0);
+		assert.deepEqual(readdirSync(scratch).filter(name=>name.startsWith("lsu-browser-")),[]);
+		const parsed = JSON.parse(stdout);
+		assert.equal(parsed.ok, true, JSON.stringify(parsed));
+		assert.ok(parsed.result.viewport.w >= 1024 && parsed.result.viewport.h >= 768, JSON.stringify(parsed.result.viewport));
+		assert.equal(parsed.result.tabs,3);
+		assert.equal(parsed.result.unknown,false);
+		assert.equal(parsed.result.foreign,false);
+		assert.equal(parsed.result.leaked,false);
+		assert.equal(parsed.result.title, "LSU Fixture");
+		assert.ok(parsed.result.refs >= 4);
+		assert.equal(parsed.result.hasResult, true);
+		assert.equal(parsed.result.shadowOut, "Shadow: DeepVal");
+		assert.ok(parsed.result.pngBytes > 500);
+		assert.ok(parsed.result.marks >= 2);
+		assert.ok(parsed.result.fullMarks > parsed.result.marks, `expected fullMarks (${parsed.result.fullMarks}) > marks (${parsed.result.marks})`);
+		assert.equal(parsed.result.batchCount, 1);
+	} finally {
+		server.close();
+	}
+});
+
+
+test("REPL timeout stops pending sleeps and tight scripts",async()=>{
+	for(const code of ["await sleep(15000)", "while(true){}", "await sleep(1); while(true){}", "await Promise.resolve(); while(true){}", "setTimeout(()=>{while(true){}}, 1); await sleep(5000)"]) {
+		await assert.rejects(runCli(["repl","--json","--timeout","100","-e",code]), e=> e.code === 1 && /timed out/.test(e.stdout));
+	}
+});
+
+test("setup preserves refusals and custom configs, migrates default legacy entries safely",async(t)=>{
+	const home=mkdtempSync(join(tmpdir(),"lsu-home-"));
+	t.after(()=>rmSync(home,{recursive:true,force:true}));
+	for(const dir of [".codex",".cursor",".pi/agent",".omp/agent",".gemini"]) mkdirSync(join(home,dir), {recursive:true});
+	const toml=join(home,".codex","config.toml");
+	const json=join(home,".cursor","mcp.json");
+	const pi=join(home,".pi","agent","mcp.json");
+	const omp=join(home,".omp","agent","mcp.json");
+	const gemini=join(home,".gemini","settings.json");
+	// TOML with sub-table must be preserved untouched (no orphaned sub-table)
+	writeFileSync(toml,"[mcp_servers.local-studio-computer]\ncommand = \"lsc\"\nargs = [\"mcp\"]\n\n[mcp_servers.local-studio-computer.env]\nFOO = \"bar\"\n");
+	// Explicit refusal preserved
+	writeFileSync(json,JSON.stringify({mcpServers:{"local-studio-computer":{disabled:true}}}));
+	// Narrowed custom scope preserved without widening
+	writeFileSync(omp,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp","--tools","computer","--connector"]}}}));
+	// Browser-only legacy entry migrates scoped to --tools browse
+	writeFileSync(gemini,JSON.stringify({mcpServers:{"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
+	// Default legacy pair migrates cleanly to local-studio-use
+	writeFileSync(pi,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp"]},"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
+	const before=[toml,json,omp].map(file=>readFileSync(file,"utf8"));
+	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
+	assert.deepEqual([toml,json,omp].map(file=>readFileSync(file,"utf8")),before);
+	assert.deepEqual(JSON.parse(readFileSync(gemini, "utf8")).mcpServers, {
+		"local-studio-use": { command: "lsu", args: ["mcp", "--tools", "browse"] },
+	});
+	assert.deepEqual(JSON.parse(readFileSync(pi, "utf8")).mcpServers, {
+		"local-studio-use": { command: "lsu", args: ["mcp"] },
+	});
+	// Plain default TOML migrates cleanly
+	writeFileSync(toml,"[mcp_servers.local-studio-computer]\ncommand = \"lsc\"\nargs = [\"mcp\"]\n");
+	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
+	const migratedToml = readFileSync(toml, "utf8");
+	assert.match(migratedToml, /\[mcp_servers\.local-studio-use\]/);
+	assert.doesNotMatch(migratedToml, /local-studio-computer/);
+});
+
+test("invalid window ids are rejected with exit code 2 and doctor reports lss", async () => {
+	for (const args of [["snapshot", "abc"], ["find", "nan", "Save"], ["close", "1.5"]]) {
+		await assert.rejects(runCli(args), error => error.code === 2);
+	}
+	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch(e => e);
+	const report = JSON.parse(doc.stdout || "{}");
+	assert.equal(typeof report.lss?.installed, "boolean");
+});
+
+test("mcp rejects incomplete, duplicate and unknown scopes", async () => {
+	for (const args of [["--tools"], ["--tools=browse"], ["--tools","browse","--tools","both"], ["--tool","browse"]]) {
+		await assert.rejects(runCli(["mcp", ...args]), error => error.code === 2);
+	}
+});
+
+test("timed REPL resumes host promises", async () => {
+	const {stdout} = await runCli(["repl","--timeout","5000","-e","await sleep(10); return (await windows()).data.access"], {LOCAL_STUDIO_COMPUTER_BIN:fakeHands});
+	assert.equal(stdout.trim(), "full");
+});
+
+test("an interrupted browse and a failed launch both release the profile", {skip: process.platform === "win32"}, async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsc-lifecycle-"));
+	t.after(() => rmSync(dir, {recursive:true,force:true}));
+	const bin = join(dir, "fake");
+	const started = join(dir, "started");
+	writeFileSync(bin, '#!/bin/sh\necho ready >> "$STARTED"\nif [ "$WAIT" = 1 ]; then exec sleep 30; fi\nexit 1\n', {mode:0o700});
+	const env = {TMPDIR:dir, LSC_BROWSER_BIN:bin, STARTED:started};
+	const {stdout} = await runCli(["repl","--json","-e",`
+		for(let n=0;n<2;n++) await openTab("about:blank").catch(()=>{});
+		return true;
+	`], env);
+	assert.equal(JSON.parse(stdout).result,true);
+	assert.equal(readFileSync(started,"utf8"),"ready\nready\n");
+	const child=spawn(process.execPath,[cliBin,"browse","read","about:blank"],{env:{...process.env,...env,WAIT:"1"}});
+	const done = new Promise(resolve=>child.once("exit",(code,signal)=>resolve([code,signal])));
+	t.after(()=>{ if(child.exitCode===null && !child.signalCode) child.kill(); });
+	const deadline=Date.now()+5000;
+	while(readFileSync(started,"utf8").split("\n").length < 4) {
+		assert.ok(Date.now()<deadline, "browser did not start");
+		await new Promise(r=>setTimeout(r,20));
+	}
+	child.kill("SIGTERM");
+	assert.deepEqual(await done,[1,null]);
+	assert.deepEqual(readdirSync(dir).filter(n=>n.startsWith("lsu-browser-")),[]);
+});
+
+test("type --clear replaces instead of appending", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsc-type-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const helper = join(dir,"edit.mjs");
+	writeFileSync(helper, readFileSync(fakeHands,"utf8").replace("const checked = parse(name, input);", `
+		if (name === "set_value" || name === "type") return {ok:true, data:name === "type" ? "old" + input.text : input.value};
+		const checked = parse(name,input);`));
+	for (const clear of [true,false]) {
+		const {stdout} = await runCli(["type","--window","12","--label","Note","--text","new",...(clear?["--clear"]:[])], {LOCAL_STUDIO_COMPUTER_BIN:helper});
+		assert.equal(JSON.parse(stdout).data,clear?"new":"oldnew");
+	}
+});
+
+test("tab order, cancellation and failed closes preserve ownership", async t => {
+	const { ZeroExtBrowser } = await browserModule(t);
+	const browser=new ZeroExtBrowser();
+	let id=0, close="yes", ready, resume;
+	const started=new Promise(resolve=>{ready=resolve});
+	const pause=new Promise(resolve=>{resume=resolve});
+	let abortReady, finish;
+	const navigating=new Promise(resolve=>{abortReady=resolve});
+	const delayed=new Promise(resolve=>{finish=resolve});
+	const closed=[];
+	browser.starting=Promise.resolve({
+		async send(method,params) {
+			if(method==="Target.createTarget") return {targetId:String(++id)};
+			if(method==="Target.attachToTarget") return {sessionId:params.targetId};
+			assert.equal(method,"Target.closeTarget");
+			if(close==="timeout") throw Error("timeout");
+			if(close==="yes") closed.push(params.targetId);
+			return {success:close==="yes"};
+		},
+		session(which) { return {close(){},onEvent(){return () => {};},async send(method){
+			if(method==="Page.getFrameTree") return {frameTree:{frame:{id:which,loaderId:"blank"}}};
+			if(method==="Page.enable" && which==="1") { ready(); await pause; }
+			if(method==="Page.navigate") { abortReady(); await delayed; throw Error("Page closed"); }
+			return {};
+		}}; }
+	});
+	const first=browser.openTab();
+	await started;
+	const second=await browser.openTab();
+	resume(); await first;
+	assert.equal(await browser.connectTab(),second);
+	const abort=new AbortController();
+	const pending=browser.openTab("https://example.org/",false,abort.signal);
+	await navigating;
+	abort.abort();
+	assert.deepEqual(closed,["3"]);
+	finish();
+	await assert.rejects(pending);
+	assert.equal(await browser.connectTab(),second);
+	assert.deepEqual(closed,["3"]);
+	for(close of ["refused","timeout"]) {
+		await assert.rejects(browser.closeTab(second.targetId),/refused|timeout/);
+		assert.equal(await browser.connectTab(),second);
+	}
+	await assert.rejects(browser.withTab("about:blank",async()=>true),/timeout/);
+	close="yes";
+	await browser.closeTabs();
+	assert.deepEqual(closed.sort(),["1","2","3","4"]);
+});
+
+test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_for, diff snapshot, and recovers from errors", async (t) => {
+	const doc = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch((e) => e);
+	const report = JSON.parse(doc.stdout || "{}");
+	if (!report.browsers?.length) {
+		t.skip("No Chromium binary installed on this host");
+		return;
+	}
+	const server = createServer((req, res) => {
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		if (req.url === "/step2") {
+			res.end(`<!doctype html><html><head><title>Step Two</title></head><body>
+				<select aria-label="Title"><option value="a">Alpha</option><option value="b">Beta</option></select>
+				<input id="box" aria-label="Prompt" onkeydown="if(event.key==='Enter'){setTimeout(()=>{const p=document.createElement('p');p.id='done';p.textContent='Entered: '+this.value+' / '+document.querySelector('select').value;document.body.appendChild(p);},40)}" />
+			</body></html>`);
+			return;
+		}
+		res.end(`<!doctype html><html><head><title>Step One</title></head><body><button>Start</button></body></html>`);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const base = `http://127.0.0.1:${server.address().port}`;
+	const child = spawn(process.execPath, [cliBin, "mcp", "--tools", "browse"], {
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	t.after(() => { child.stdin.end(); child.kill(); });
+	const lines = [];
+	const waiters = [];
+	createInterface({ input: child.stdout }).on("line", (line) => {
+		lines.push(line);
+		for (const w of waiters.splice(0)) w();
+	});
+	const nextMsg = async (id) => {
+		const deadline = Date.now() + 20_000;
+		for (;;) {
+			const idx = lines.findIndex((l) => { try { return JSON.parse(l).id === id; } catch { return false; } });
+			if (idx >= 0) return JSON.parse(lines.splice(idx, 1)[0]);
+			if (Date.now() > deadline) throw new Error(`timeout waiting for id ${id}`);
+			await new Promise((r) => { const timer = setTimeout(r, 100); waiters.push(() => { clearTimeout(timer); r(); }); });
+		}
+	};
+	const call = async (id, name, args) => {
+		child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })}\n`);
+		return (await nextMsg(id)).result;
+	};
+	child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`);
+	await nextMsg(1);
+
+	const disabled = await call(22, "computer_request_permission", { permission: "accessibility" });
+	assert.equal(disabled.isError, true);
+	assert.match(disabled.content[0].text, /local Mac/);
+	const bad = await call(2, "browse_open", { url: "http://127.0.0.1:1/" });
+	assert.equal(bad.isError, true);
+
+	const opened = await call(3, "browse_open", { url: `${base}/` });
+	assert.equal(opened.isError ?? false, false);
+	const { tab } = JSON.parse(opened.content[0].text);
+
+	const stale = await call(4, "browse_click", { tab, target: "@e999" });
+	assert.equal(stale.isError, true);
+
+	const nav = await call(5, "browse_navigate", { tab, url: `${base}/step2` });
+	assert.match(nav.content[0].text, /^<page-data nonce="[a-f0-9]+">\n/);
+	assert.match(nav.content[0].text, /"title":\s*"Step Two"/);
+
+	const snap1 = await call(6, "browse_snapshot", { tab });
+	assert.match(snap1.content[0].text, /Step Two/);
+
+	const sel = await call(7, "browse_select", { tab, target: "Title", option: "Beta" });
+	assert.match(sel.content[0].text, /^<page-data nonce="[a-f0-9]+">\n/);
+	assert.match(sel.content[0].text, /"selected":\s*"Beta"/);
+
+	await call(8, "browse_fill", { tab, target: "Prompt", value: "go" });
+	await call(9, "browse_press", { tab, key: "Enter" });
+	const waited = await call(10, "browse_wait_for", { tab, target: "Entered: go / b", timeout_ms: 3000 });
+	assert.equal(JSON.parse(waited.content[0].text).ok, true);
+
+	const snapDiff = await call(11, "browse_snapshot", { tab, diff: true });
+	assert.match(snapDiff.content[0].text, /\(no changes\)|\+ \[@e/);
+
+	const closedRes = await call(12, "browse_close", { tab });
+	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
+});
+
+test("computer_status probes a fresh Mac helper and reports stale access without restarting the active helper", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-stale-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const helper = join(dir, "probe.mjs");
+	const flag = join(dir, "enabled");
+	const file = join(dir, "computer.cjs");
+	writeFileSync(helper, `
+		import { existsSync } from "node:fs";
+		import { createInterface } from "node:readline";
+		const enabled = existsSync(${JSON.stringify(flag)});
+		const program = {name:"Mac", path:existsSync(${JSON.stringify(flag + ".other")}) ? "/other" : "/original"};
+		for await (const line of createInterface({input:process.stdin})) {
+			const {id,method} = JSON.parse(line);
+			const result = method === "tools/list" ? {tools:[{ name:"shot" }]} :
+				method === "hands/grants" ? {program,grants:[{name:"Screen Recording",ok:enabled}],missing:[]} : {};
+			console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+		}
+	`);
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true,
+		outfile: file, define: { "process.platform": '"darwin"' } });
+	const { LocalComputer, requestPermission } = (await import(pathToFileURL(file).href)).default;
+	const previous = process.env.LSU_HELPER_BIN;
+	process.env.LSU_HELPER_BIN = helper;
+	const computer = new LocalComputer();
+	try {
+		assert.match(await computer.status(), /Screen Recording: off/);
+		writeFileSync(flag + ".other", "");
+		assert.match(await computer.status(), /Cannot confirm the same program/);
+		const refused = await requestPermission(computer, { permission: "screen-recording" });
+		assert.equal(refused.isError, true);
+		assert.match(refused.content[0].text, /Cannot confirm the same program/);
+		rmSync(flag + ".other");
+		writeFileSync(flag, "");
+		assert.match(await computer.status(), /unavailable in the active helper.*reconnect LSU/);
+	} finally {
+		computer.close();
+		if (previous === undefined) delete process.env.LSU_HELPER_BIN;
+		else process.env.LSU_HELPER_BIN = previous;
+	}
+});
+
+test("Mac permission guidance rechecks the caller and only targets the requested missing grant", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-guide-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const out = join(dir, "computer.cjs");
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: out });
+	const { macPermissionStatus, permissionPlan } = (await import(pathToFileURL(out).href)).default;
+	const report = {
+		helper: "/bin/helper", answered: true, missing: [],
+		program: { name: "sshd-session", path: "/usr/libexec/sshd-session" },
+		grants: [{ name: "Accessibility", ok: true }, { name: "Screen Recording", ok: false }],
+	};
+	const plan = (r, uid = 501) => permissionPlan("screen-recording", r, 501, uid, { SSH_CLIENT: "test" });
+	assert.match(macPermissionStatus(report), /sshd-session[\s\S]*Accessibility: granted[\s\S]*Screen Recording: off.*computer_request_permission/);
+	assert.equal(permissionPlan("accessibility", report, 501, 501, {}), null);
+	assert.deepEqual(plan(report).args, ["grant", "screen-recording", "--target", report.program.path]);
+	assert.equal(plan(report).ssh, true);
+	assert.throws(() => plan(report, 502), /matching Mac desktop/);
+	assert.throws(() => plan(report, null), /matching Mac desktop/);
+	assert.throws(() => plan({ ...report, grants: [] }), /Cannot verify/);
+	assert.throws(() => plan({ ...report, program: undefined }), /identify/);
+	const app = { ...report, program: { name: "Terminal", path: "/System/Applications/Utilities/Terminal.app" } };
+	assert.throws(() => plan(app), /SSH access/);
+	assert.equal(permissionPlan("screen-recording", app, 501, 501, {}).ssh, false);
+	assert.match(macPermissionStatus(report), /Screen Recording: off/);
+	report.grants[1].ok = true;
+	assert.equal(plan(report), null);
+	assert.doesNotMatch(macPermissionStatus(report), /computer_request_permission/);
+	assert.match(macPermissionStatus({ ...report, program: undefined }), /unknown/);
+	const stale = { ...report, grants: [report.grants[0], { name: "Screen Recording", ok: false }] };
+	assert.match(macPermissionStatus(report, stale), /Screen Recording: enabled in macOS but unavailable.*reconnect LSU/);
+	assert.doesNotMatch(macPermissionStatus(report, stale), /Screen Recording: granted|computer_request_permission/);
+});
+
+test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions to the GUI console", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-grant-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const computerFile = join(dir, "computer.cjs");
+	const doctorFile = join(dir, "doctor.cjs");
+	buildSync({ entryPoints: [join(here, "../src/computer.ts")], platform: "node", bundle: true, outfile: computerFile });
+	buildSync({ entryPoints: [join(here, "../src/doctor.ts")], platform: "node", bundle: true, outfile: doctorFile });
+	const { buildLaunchAgentPlist, planGrantCommand, resolveGrantTarget } = (await import(pathToFileURL(computerFile).href)).default;
+	const { doctorGrantHint } = (await import(pathToFileURL(doctorFile).href)).default;
+
+	const fakeHelper = "/opt/local-studio/bin/local-studio-computer";
+	for (const args of [["ssh", "--target", "helper"], ["--target", "--no-ui"]]) {
+		assert.ok(planGrantCommand(["grant", ...args], { helperPath: fakeHelper, platform: "darwin" }).error);
+	}
+	assert.equal(
+		resolveGrantTarget("ssh", fakeHelper, "darwin", (p) => p === "/usr/libexec/sshd-session"),
+		"/usr/libexec/sshd-session",
+	);
+	assert.equal(
+		resolveGrantTarget("helper", fakeHelper, "darwin", () => false),
+		fakeHelper,
+	);
+	assert.equal(
+		resolveGrantTarget("T3 Code", "/bin/h", "darwin", (p) => p === "/Applications/T3 Code.app", "/tmp/test-home"),
+		"/Applications/T3 Code.app",
+	);
+	assert.equal(
+		resolveGrantTarget("~/Applications/Custom.app", "/bin/h", "darwin", () => false, "/tmp/test-home"),
+		"/tmp/test-home/Applications/Custom.app",
+	);
+
+	const caller = {
+		helper: fakeHelper, answered: true, missing: [],
+		program: { name: "sshd", path: "/usr/sbin/sshd" },
+		grants: [{ name: "Accessibility", ok: true }, { name: "Screen Recording", ok: false }],
+	};
+	const session = {
+		helperPath: fakeHelper, platform: "darwin", env: { SSH_CLIENT: "test" }, uid: 501, consoleUid: 501,
+		report: caller, available: () => true, cwd: "/tmp/lsu-agent",
+	};
+	// Both executables exist. Use the caller even when the alias would choose sshd-session.
+	for (const args of [[], ["ssh"], ["all"], ["screen-recording"]]) {
+		const plan = planGrantCommand(["grant", ...args], session);
+		assert.equal(plan.viaConsoleSession, true);
+		assert.equal(plan.consoleUid, 501);
+		assert.equal(plan.command, fakeHelper);
+		assert.deepEqual(plan.args, ["grant", "screen-recording", "--target", "/usr/sbin/sshd"]);
+	}
+	for (const key of ["accessibility", "screen-recording"]) {
+		const args = ["grant", key];
+		for (const report of [undefined, { ...caller, answered: false }, { ...caller, grants: [] },
+			{ ...caller, program: { name: "Terminal", path: "/Applications/Terminal.app" } }]) {
+			const refused = planGrantCommand(args, { ...session, report });
+			assert.ok(refused.error);
+			assert.equal(refused.viaConsoleSession, false);
+		}
+		const granted = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: true })) };
+		assert.equal(planGrantCommand(args, { ...session, report: granted }).alreadyGranted, true);
+		const denied = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: false })) };
+		assert.deepEqual(planGrantCommand(args, { ...session, report: denied }).args, ["grant", key, "--target", "/usr/sbin/sshd"]);
+		for (const consoleUid of [null, 0, 502]) {
+			const headless = planGrantCommand(args, { ...session, env: {}, consoleUid, report: { ...denied, program: { name: "Terminal", path: "/Applications/Terminal.app" } } });
+			assert.deepEqual(headless.args, [...args, "--no-ui"]);
+			assert.equal(headless.viaConsoleSession, false);
+		}
+	}
+	const custom = planGrantCommand(["grant", "accessibility", "--target", "./MyApp.app"], session);
+	assert.deepEqual(planGrantCommand(["grant", "accessibility", "--target", "MyApp.app"], session).args, custom.args);
+	assert.deepEqual(custom.args, ["grant", "accessibility", "--target", "/tmp/lsu-agent/MyApp.app"]);
+	assert.match(buildLaunchAgentPlist("guide", [fakeHelper, ...custom.args], "/dev/null"), /<string>\/tmp\/lsu-agent\/MyApp.app<\/string>/);
+
+	// Root / LoginWindow UID 0 never bridges to a GUI Aqua session.
+	const rootSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_TTY: "/dev/ttys001" },
+		uid: 0,
+		consoleUid: 0,
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(rootSsh.viaConsoleSession, false);
+	assert.deepEqual(rootSsh.args, ["grant", "screen-recording", "--no-ui"]);
+
+	// SSH session without a matching local GUI console falls back cleanly to --no-ui.
+	const headlessSsh = planGrantCommand(["grant", "screen-recording", "ssh"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_TTY: "/dev/ttys001" },
+		uid: 501,
+		consoleUid: null,
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(headlessSsh.viaConsoleSession, false);
+	assert.deepEqual(headlessSsh.args, ["grant", "screen-recording", "--no-ui"]);
+
+	// `--status` / `--no-ui` is never narrowed or short-circuited by grants inspection.
+	for (const flag of ["--status", "--no-ui"]) {
+		const report = { ...caller, grants: caller.grants.map(g => ({ ...g, ok: true })) };
+		const statusPlan = planGrantCommand(["grant", "accessibility", "--target", caller.program.path, flag], { ...session, report });
+		assert.equal(statusPlan.alreadyGranted, undefined);
+		assert.equal(statusPlan.viaConsoleSession, false);
+		assert.deepEqual(statusPlan.args, ["grant", "accessibility", "--target", caller.program.path, "--no-ui"]);
+	}
+
+	// Unknown options and missing explicit targets fail fast with an error instead of spawning GUI launchd jobs.
+	const bogusFlag = planGrantCommand(["grant", "--bogus"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: () => true,
+		grants: [
+			{ name: "Accessibility", ok: true, text: "ok" },
+			{ name: "Screen Recording", ok: true, text: "ok" },
+		],
+	});
+	assert.match(bogusFlag.error ?? "", /Unknown grant option/);
+
+	const typoTarget = planGrantCommand(["grant", "TypoApp"], {
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: { SSH_CONNECTION: "192.0.2.1 50000 192.0.2.2 22" },
+		uid: 501,
+		consoleUid: 501,
+		available: () => false,
+	});
+	assert.match(typoTarget.error ?? "", /Target not found: TypoApp/);
+
+	// Local Mac session with shorthand `lsu grant ssh`.
+	const localSsh = planGrantCommand(["grant", "ssh"], {
+		uid: 501, consoleUid: 501,
+		helperPath: fakeHelper,
+		platform: "darwin",
+		env: {},
+		available: (p) => p === "/usr/libexec/sshd-session",
+	});
+	assert.equal(localSsh.viaConsoleSession, false);
+	assert.equal(localSsh.command, fakeHelper);
+	assert.deepEqual(localSsh.args, ["grant", "--target", "/usr/libexec/sshd-session"]);
+
+	// LaunchAgent plist XML escapes special characters cleanly.
+	const plist = buildLaunchAgentPlist("com.localstudio.use.grant", [fakeHelper, "grant", "--target", "/Applications/A & <B>.app"], "/tmp/err.log");
+	assert.match(plist, /<string>\/Applications\/A &amp; &lt;B&gt;\.app<\/string>/);
+	assert.match(plist, /<key>LimitLoadToSessionType<\/key>\s*<string>Aqua<\/string>/);
+
+	// Doctor grant hint picks exact 1-line commands for macOS SSH/local and Linux.
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: true, text: "ok" }, { name: "Screen Recording", ok: false, text: "missing" }], missing: ["screen"] }, { SSH_CLIENT: "192.0.2.1 50000 22" }) ?? "",
+		/lsu grant screen-recording ssh/,
+	);
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: false, text: "missing" }, { name: "Screen Recording", ok: true, text: "ok" }], missing: ["a11y"] }, { SSH_CONNECTION: "192.0.2.1 1 192.0.2.2 22" }) ?? "",
+		/lsu grant accessibility ssh/,
+	);
+	assert.match(
+		doctorGrantHint("darwin", { grants: [{ name: "Accessibility", ok: false, text: "missing" }, { name: "Screen Recording", ok: false, text: "missing" }], missing: ["a11y", "screen"] }, {}) ?? "",
+		/'lsu grant'/,
+	);
+	assert.match(
+		doctorGrantHint("linux", { grants: [{ name: "Apps", ok: false, text: "off" }], missing: [] }, {}) ?? "",
+		/lsu grant --apply/,
+	);
+
+	// `lsu grant --help` exits 0 with examples.
+	const help = await runCli(["grant", "--help"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands });
+	assert.match(help.stdout, /lsu grant screen-recording ssh/);
+});
+
+test("ARIA names work across snapshots, forms and actions without crossing shadow roots", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	const markup = `
+		<span id="when" hidden>date</span><span id="first"> Booking </span>
+		<input id="pin" type="password" value="private-fixture" aria-label="PIN" aria-labelledby="missing">
+		<input id="date" aria-label="Fallback" aria-labelledby="first missing pin when first">
+		<span id="seat"> Seat   class </span>
+		<select aria-labelledby="seat"><option>Economy</option><option>Business</option></select>
+		<label id="action" for="submit">Confirm trip</label><button id="submit" aria-labelledby="action">Go</button>
+		<span id="terms" hidden>Accept terms<textarea>private-fixture</textarea></span>
+		<input id="consent" type="checkbox" aria-labelledby="terms">
+		<li role="button" value="2" aria-label="Previous"></li><div id="host"></div>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(markup)};
+		const root = document.getElementById('host').attachShadow({mode: 'open'});
+		root.innerHTML = '<span id="first">Return date</span><input aria-labelledby="first"><button aria-label="Accept terms">Proceed</button>';
+		for (const scope of [document, root]) {
+			scope.querySelector('button').onclick = () => document.title += scope === document ? 'main' : 'shadow';
+		}
+	`);
+	const snapshot = await page.snapshot();
+	const fields = await page.form();
+	assert.deepEqual(snapshot.refs.map(r => r.name), ["PIN", "Booking date", "Seat class", "Confirm trip", "Accept terms", "Previous", "Return date", "Accept terms"]);
+	assert.deepEqual(fields.map(f => f.label), ["PIN", "Booking date", "Seat class", "Accept terms", "Return date"]);
+	assert.doesNotMatch(JSON.stringify([snapshot, fields]), /private-fixture/);
+	await assert.rejects(page.fill("private-fixture", "unexpected"), /Field not found/);
+	await assert.rejects(page.click("Accept termsprivate-fixture"), /Element not found/);
+	await assert.rejects(page.click("Accept terms"), /Ambiguous label/);
+	assert.equal(await page.eval("document.getElementById('consent').checked"), false);
+	assert.equal(await page.title(), "");
+	await page.eval("document.getElementById('host').shadowRoot.querySelector('button').remove()");
+	await page.click("Accept terms");
+	assert.equal(await page.eval("document.getElementById('consent').checked"), true);
+	await page.fill("booking DATE", "Tuesday");
+	await page.fill("Return date", "Friday");
+	await page.select("Seat class", "Business");
+	await page.click("Confirm trip");
+	assert.equal(await page.title(), "main");
+	assert.deepEqual(await page.eval(`[document.querySelector('#date').value, document.querySelector('select').value,
+		document.querySelector('#host').shadowRoot.querySelector('input').value]`), ["Tuesday", "Business", "Friday"]);
+
+	const buttons = `<form><label id="mail">E<strong>mail</strong><input aria-labelledby="mail"></label>
+		<span id="clear">Clear form</span><input type="reset" aria-labelledby="clear">
+		<span id="send">Send form</span><input type="image" alt="Send" aria-labelledby="send">
+		<label id="save" for="submit">Save changes</label><button type="button" disabled id="submit" aria-labelledby="save">Go</button>
+		<div id="host"></div></form>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(buttons)};
+		document.title = '';
+		document.querySelector('form').onsubmit = e => { e.preventDefault(); document.title += 'sent'; };
+		document.querySelector('button').onclick = () => document.title += 'saved';
+		const shadow = document.getElementById('host').attachShadow({mode: 'open'});
+		shadow.innerHTML = '<button aria-label="Clear form"></button>';
+		shadow.querySelector('button').onclick = () => document.title += 'shadow';
+	`);
+	assert.equal((await page.form())[0].label, "Email");
+	await page.fill("Email", "test");
+	await assert.rejects(page.click("Clear form"), /Ambiguous label/);
+	assert.equal((await page.form())[0].value, "test");
+	await page.eval("document.getElementById('host').remove()");
+	await page.click("Clear form");
+	assert.equal((await page.form())[0].value, "");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	await page.eval("document.querySelector('button').disabled=false; document.querySelector('button').setAttribute('aria-disabled','true')");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	assert.equal(await page.title(), "");
+	await page.click("Send form");
+	assert.equal(await page.title(), "sent");
+});
+
+test("Windows discovers local Chrome and Edge after system installs and an explicit override", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	const local = "D:\\Apps\\Local Data";
+	const chrome = local + "\\Google\\Chrome\\Application\\chrome.exe";
+	const edge = local + "\\Microsoft\\Edge\\Application\\msedge.exe";
+	const system = "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe";
+	const installed = new Set([chrome, edge, system]);
+	const paths = (override, dir) => findChromiumBinaries("win32", path => installed.has(path), override, dir).map(b => b.path);
+	assert.deepEqual(paths("", local), [system, chrome, edge]);
+	assert.deepEqual(paths(edge, local), [edge, system, chrome]);
+	assert.deepEqual(paths("", "relative"), [system]);
+});
+
+test("navigation waits for the requested loader and only settles dynamic pages or explicit delays", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	let latest, pending, entered, parser;
+	const ready = new Promise(resolve => { entered = resolve; });
+	const first = new Promise(resolve => { pending = resolve; });
+	const timers = [];
+	let attempts = 0, reads = 0, isStatic = true;
+	const page = new ZeroExtPage("owned", { onEvent() { return () => {}; }, async send(method, args) {
+		if (method === "Page.enable" || method === "Runtime.enable") return {};
+		if (method === "Page.addScriptToEvaluateOnNewDocument") { parser = args.source; return {}; }
+		if (method === "Page.navigate") {
+			latest = args.url;
+			if (latest.endsWith("/first")) { entered(); await first; }
+			if (latest.endsWith("/download")) return {frameId: "top", isDownload: true};
+			return {frameId: "top", loaderId: "new"};
+		}
+		if (method === "Page.getFrameTree") {
+			return {frameTree: {frame: {id: "top", loaderId: ++attempts <= 3 ? "old" : "new"}}};
+		}
+		if (method === "Page.createIsolatedWorld") {
+			assert.ok(attempts >= 4);
+			return {executionContextId: 77};
+		}
+		assert.equal(method, "Runtime.evaluate");
+		assert.equal(args.contextId, 77);
+		assert.equal(args.awaitPromise, true);
+		reads++;
+		let timer;
+		const listeners = new Map();
+		const world = {
+			window: null, top: null, location: { href: latest }, performance,
+			document: {readyState: "interactive", title: "New", querySelector: () => !isStatic, getElementsByTagName: () => []},
+			MutationObserver: class { observe() {} disconnect() {} },
+			addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name),
+			setTimeout: (fn, ms) => { timer = {fn, ms}; return 1; }, clearTimeout: () => { timer = undefined; },
+		};
+		runInNewContext(parser, world);
+		listeners.get("DOMContentLoaded")({isTrusted: false});
+		listeners.get("DOMContentLoaded")({isTrusted: true});
+		const reading = runInNewContext(args.expression, world);
+		assert.ok(timer || !listeners.has("load"));
+		world.document.readyState = "complete";
+		listeners.get("load")?.();
+		if (timer) { timers.push(timer.ms); timer.fn(); }
+		return {result: {value: await reading}};
+	} }, async () => {});
+	await page.init();
+	const stale = page.goto("https://example.org/first");
+	await ready;
+	const nav = await page.goto("https://example.org/second");
+	pending();
+	await assert.rejects(stale, /superseded/);
+	assert.equal(nav.url, "https://example.org/second");
+	assert.equal(reads, 1);
+	assert.deepEqual(timers, []);
+	await page.goto(nav.url, 125);
+	isStatic = false;
+	await page.goto(nav.url);
+	await page.goto(nav.url, 0);
+	await page.goto(nav.url, 900);
+	assert.deepEqual(timers, [125, 400, 400]);
+	await assert.rejects(page.goto("https://example.org/download"), /download/);
+	assert.equal(reads, 5);
+});
+
+test("a redirect before the first sample succeeds, but a previous loader after context loss is rejected", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	for (const restore of [false, true]) {
+		let emit, reads = 0, loaderId = "old";
+		const frame = () => ({id: "main", loaderId});
+		const page = new ZeroExtPage("owned", {
+			onEvent(fn) { emit = fn; return () => { emit = undefined; }; },
+			async send(method) {
+				if (method === "Page.getFrameTree") return {frameTree: {frame: frame()}};
+				if (method === "Page.navigate") {
+					for (const id of restore ? ["requested"] : ["requested", "final"]) {
+						loaderId = id;
+						emit("Page.frameNavigated", {frame: frame()});
+					}
+					emit("Page.frameNavigated", {frame: {id:"child", loaderId:"old"}});
+					return {frameId:"main", loaderId:"requested"};
+				}
+				if (method === "Page.createIsolatedWorld") return {executionContextId: 56};
+				assert.equal(method, "Runtime.evaluate");
+				if (++reads === 1 && restore) {
+					loaderId = "old";
+					throw new Error("Execution context was destroyed");
+				}
+				return {result: {value: {url:"https://example.org/" + loaderId, title:loaderId}}};
+			},
+		}, async () => {});
+		const nav = page.goto("https://example.org/start");
+		if (restore) await assert.rejects(nav, /earlier document/);
+		else assert.equal((await nav).title, "final");
+		assert.equal(reads, 1);
+		assert.equal(emit, undefined);
+	}
+});
+
+test("private navigation reads fresh content after redirects, slow loads, delayed updates and failure", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const server = createServer((req, res) => {
+		if (req.url === "/redirect") { res.writeHead(302, { location: "/final" }); res.end(); return; }
+		if (req.url === "/fail") { req.socket.destroy(); return; }
+		if (req.url === "/image") {
+			res.writeHead(200, { "content-type": "image/svg+xml" });
+			setTimeout(() => res.end('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"/>'), 100);
+			return;
+		}
+		res.writeHead(200, { "content-type": "text/html" });
+		if (req.url === "/stream") {
+			res.write("<!doctype html><title>Stream</title>");
+			setTimeout(() => res.end("<main>Fresh response</main>"), 100);
+			return;
+		}
+		if (req.url === "/erase") {
+			res.write(`<!doctype html><title>Wait</title><img src="data:," onerror="this.removeAttribute('onerror');setTimeout(()=>document.title='Done',280)">`);
+			setTimeout(() => res.end("<main>Done</main>"), 130);
+			return;
+		}
+		if (req.url === "/fake" || req.url === "/block") {
+			const script = req.url === "/fake" ? "setTimeout(()=>document.dispatchEvent(new Event('DOMContentLoaded')),80)"
+				: "window.addEventListener('DOMContentLoaded', e => e.stopPropagation(), true)";
+			res.write(`<!doctype html><title>Wait</title><script>${script}</script>`);
+			setTimeout(() => res.end('<main>Done</main><script>document.title="Done"</script>'), 230);
+			return;
+		}
+		const update = "setTimeout(() => {document.title = document.querySelector('main').textContent = 'Done'}, 85)";
+		const markup = {
+			"/details": `<title>Wait</title><main>Wait</main><details open ontoggle="${update}"><summary>Text</summary>Item</details>`,
+			"/svg": `<title>Wait</title><main>Wait</main><svg><animate attributeName="opacity" from="0" to="1" dur="0.1s" onbegin="${update}"/></svg>`,
+			"/final": "<title>Final</title><main>Final body</main>",
+			"/slow": '<title>Slow</title><img src="/image">',
+			"/script": '<title>Old</title><script>setTimeout(()=>document.title="Ready",220);document.currentScript.remove()</script>',
+			"/handler": '<title>Old</title><body onload="setTimeout(()=>document.title=\'Handler\',150)">',
+			"/frame": '<title>Old</title><iframe srcdoc="<script>setTimeout(()=>parent.document.title=\'Frame\',100)</script>"></iframe>',
+			"/metadata": '<title>Profile</title><script type="application/ld+json">{}</script>',
+			"/broken": '<script>setTimeout(()=>location.replace("/fail"),60)</script>',
+			"/hash": '<script>onhashchange=()=>{if(location.hash==="#two")history.back()}</script>',
+			"/shadow": `<title>Old</title><div><template shadowrootmode="closed"><iframe srcdoc="<script>setTimeout(()=>parent.document.title='Ready',150)</script>"></iframe></template></div>`,
+			"/immediate": '<script>location.replace("/final")</script>',
+			"/back": '<script>setTimeout(()=>history.back(),50)</script>',
+			"/client": '<title>Old</title><script>setTimeout(()=>location.replace("/final"),60)</script>',
+		};
+		res.end("<!doctype html>" + (markup[req.url] ?? "<title>Other</title>"));
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const base = "http://127.0.0.1:" + server.address().port;
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	assert.deepEqual(await page.goto(base + "/redirect"), { url: base + "/final", title: "Final" });
+	assert.equal((await page.goto(base + "/final#jump")).url, base + "/final#jump");
+	await page.goto(base + "/stream");
+	assert.equal(await page.read(), "Fresh response");
+	await page.goto(base + "/slow");
+	assert.equal(await page.eval("document.readyState === 'complete' && document.images[0].naturalWidth === 12"), true);
+	assert.equal(await page.eval("'staticDocument' in globalThis || 'parserChanged' in globalThis"), false);
+	for (const [route, title] of [["script", "Ready"], ["handler", "Handler"], ["frame", "Frame"], ["client", "Final"]]) {
+		assert.equal((await page.goto(base + "/" + route)).title, title, route);
+	}
+	assert.equal((await page.goto(base + "/immediate")).title, "Final");
+	for (const route of ["details", "svg", "erase", "fake", "block"]) {
+		const wait = ["fake", "block"].includes(route) ? 0 : undefined;
+		assert.equal((await page.goto(base + "/" + route, wait)).title, "Done", route);
+		assert.equal(await page.read({ selector: "main" }), "Done", route);
+	}
+	await assert.rejects(page.goto(base + "/fail"), /Navigation failed/);
+	assert.equal((await page.goto(base + "/final")).title, "Final");
+	assert.equal(await page.read(), "Final body");
+	await assert.rejects(page.goto(base + "/back"), /earlier document/);
+	await t.test("inert structured data keeps the static path while executable scripts settle", async () => {
+		for (const [path, expected] of [["/metadata", true], ["/hash", false]]) {
+			await page.goto(base + path);
+			const {frameTree} = await page.cdp.send("Page.getFrameTree");
+			const {executionContextId} = await page.cdp.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:"lsu-navigation"});
+			const {result} = await page.cdp.send("Runtime.evaluate", {contextId:executionContextId, expression:"globalThis.staticDocument === true"});
+			assert.equal(result.value, expected);
+		}
+	});
+	await t.test("a failed client redirect rejects and the next navigation recovers", async () => {
+		await assert.rejects(page.goto(base + "/broken"), /Navigation failed/);
+		assert.equal((await page.goto(base + "/final")).title, "Final");
+	});
+	await t.test("a same-document history reversal cannot return the previous fragment", async () => {
+		await page.goto(base + "/hash");
+		assert.equal((await page.goto(base + "/hash#one")).url, base + "/hash#one");
+		await assert.rejects(page.goto(base + "/hash#two"), /earlier document/);
+	});
+	await t.test("a frame inside a closed declarative shadow root gets time to settle", async () => {
+		assert.equal((await page.goto(base + "/shadow")).title, "Ready");
+	});
+});
+
+test("temporary profile cleanup retries late writers only and reports exhaustion", async t => {
+	const { ZeroExtBrowser } = await browserModule(t);
+	const remove = fs.rmSync;
+	const dir = mkdtempSync(join(tmpdir(), "lsu-retry-"));
+	t.after(() => remove(dir, {recursive:true, force:true}));
+	let attempts, failure, retries;
+	t.mock.method(fs, "rmSync", (path, options) => {
+		if (path === dir && ++attempts <= retries) throw Object.assign(new Error(failure), {code: failure});
+		return remove(path, options);
+	});
+	for (const [code, count, expected] of [["EACCES", 1, 1], ["ENOTEMPTY", 10, 4], ["ENOTEMPTY", 1, 2]]) {
+		attempts = 0;
+		failure = code;
+		retries = count;
+		const browser = new ZeroExtBrowser();
+		browser.profileDir = dir;
+		if (count < expected) await browser.shutdown();
+		else await assert.rejects(browser.shutdown(), {code});
+		assert.equal(attempts, expected);
+	}
+});
