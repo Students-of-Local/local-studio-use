@@ -81,7 +81,7 @@ return await withTab(url, async page => {
   if (body.value === text) return "Already saved"
   await page.fill(body.ref, text)
   if (await page.url() !== new URL(url).href) throw Error("Draft changed")
-  await page.click("Save draft")
+  await page.click("button#save-draft")
   await page.waitFor('[data-status="saved"], [data-status="error"]')
   if (!await page.eval('!!document.querySelector(\'[data-status="saved"]\')'))
     throw Error("Save failed. Check the draft before retrying.")

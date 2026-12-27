@@ -253,6 +253,15 @@ const queryAllDeep = (root, sel) => {
 	visit(root);
 	return out;
 };
+const refFor = (el, initial) => {
+	const ids = globalThis.__lsuIds ??= new WeakMap();
+	globalThis.__lsuNext ??= initial;
+	const ref = ids.get(el) ?? '@e' + (++globalThis.__lsuNext);
+	ids.set(el, ref);
+	el.setAttribute('data-lsu-ref', ref);
+	return ref;
+};
+const editorText = el => el.childElementCount ? el.innerText : el.textContent;
 const labelledBy = (el) => {
 	const ids = el.getAttribute('aria-labelledby')?.trim();
 	if (!ids) return '';
@@ -492,8 +501,6 @@ export class ZeroExtPage {
 				: fieldSelector + ', h1, h2, h3, a[href], button, select, label, [role]';
 			const els = queryAllDeep(document, sel);
 			const refs = [];
-			const ids = globalThis.__lsuIds ??= new WeakMap();
-			globalThis.__lsuNext ??= ${this.nextRef};
 			for (const old of queryAllDeep(document, '[data-lsu-ref]')) old.removeAttribute('data-lsu-ref');
 			for (const el of els) {
 				if (refs.length >= ${max}) break;
@@ -501,9 +508,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				const style = getComputedStyle(el);
 				if (style.visibility === 'hidden' || style.display === 'none') continue;
-				const ref = ids.get(el) ?? '@e' + (++globalThis.__lsuNext);
-				ids.set(el, ref);
-				el.setAttribute('data-lsu-ref', ref);
+				const ref = refFor(el, ${this.nextRef});
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
 				const labelEl = findLabel(el);
 				const name = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
@@ -526,8 +531,7 @@ export class ZeroExtPage {
 
 	/** Extracts every visible form field with its `@eN` ref, label, current value, and `<select>` options. */
 	async form(): Promise<FormField[]> {
-		await this.snapshot({ interactive: true });
-		return this.eval<FormField[]>(`(() => {
+		const fields = await this.eval<FormField[]>(`(() => {
 			${DEEP_DOM_HELPERS}
 			const out = [];
 			for (const el of queryAllDeep(document, fieldSelector + ', select')) {
@@ -535,7 +539,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				if (getComputedStyle(el).visibility !== 'visible') continue;
 				const editor = el.matches(editorSelector) && !el.matches('input, textarea, select');
-				const ref = el.getAttribute('data-lsu-ref') || '';
+				const ref = refFor(el, ${this.nextRef});
 				const labelEl = findLabel(el);
 				const label = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
 				const options = el.tagName === 'SELECT' ? [...el.options].map(o => o.textContent.trim()) : undefined;
@@ -545,13 +549,15 @@ export class ZeroExtPage {
 					type: editor ? 'contenteditable' : el.getAttribute('type') || el.tagName.toLowerCase(),
 					label,
 					name: el.getAttribute('name') || '',
-					value: el.type === 'password' ? '' : editor ? el.textContent : el.value || '',
+					value: el.type === 'password' ? '' : editor ? editorText(el) : el.value || '',
 					required: Boolean(el.required),
 					options,
 				});
 			}
 			return out;
 		})()`);
+		for (const field of fields) this.nextRef = Math.max(this.nextRef, Number(field.ref.slice(2)));
+		return fields;
 	}
 
 	/** Queries structured rows (like `ardia repl`'s `p.query(sel, { fields })`). */
@@ -632,6 +638,7 @@ export class ZeroExtPage {
 					const matches = queryAllDeep(document, t);
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
 					if (matches[0]?.matches(fieldSelector)) el = matches[0];
+					else if (matches.length && !/^[a-z][a-z0-9-]*$/i.test(t)) return {ok:false, err:'Field is unavailable'};
 				} catch {}
 			}
 			if (!el) {
@@ -652,16 +659,17 @@ export class ZeroExtPage {
 					if (node.matches('[inert], [aria-disabled="true" i], [aria-readonly="true" i]')) return true;
 				}
 				// Replacing a whole editor must not remove protected islands or nested controls.
-				return editor && (!el.isContentEditable || el.querySelector('[contenteditable], [inert], [aria-readonly="true" i], [aria-disabled="true" i], input, textarea, select, button'));
+				return editor && (!el.isContentEditable || queryAllDeep(el, '[contenteditable], [inert], [aria-readonly="true" i], [aria-disabled="true" i], input, textarea, select, button').length);
 			};
 			if (unavailable()) return {ok:false,err:'Field is unavailable'};
 			el.focus();
-			if (unavailable()) return {ok:false,err:'Field is unavailable after focus'};
+			if (unavailable() || el.getRootNode().activeElement !== el) return {ok:false,err:'Field is unavailable after focus'};
 			const edit = { bubbles:true, composed:true, inputType:'insertReplacementText', data:val };
 			if (editor) {
 				if (!el.dispatchEvent(new InputEvent('beforeinput', {...edit, cancelable:true}))) return {ok:false,err:'Edit canceled by the page'};
-				if (unavailable()) return {ok:false,err:'Field is unavailable after beforeinput'};
-				el.textContent = val;
+				if (unavailable() || el.getRootNode().activeElement !== el) return {ok:false,err:'Field is unavailable after beforeinput'};
+				if (el.contentEditable === 'plaintext-only') el.textContent = val;
+				else el.innerText = val;
 			} else {
 				const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
 				const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -669,8 +677,10 @@ export class ZeroExtPage {
 				else el.value = val;
 			}
 			el.dispatchEvent(editor ? new InputEvent('input', edit) : new Event('input', { bubbles:true, composed:true }));
+			if (!el.isConnected || el.ownerDocument !== document) return {ok:false,err:'Field replaced after input. Check the current value.'};
 			el.dispatchEvent(new Event('change', { bubbles: true }));
-			return { ok: true, desc: el.name || el.getAttribute('aria-label') || t, value: el.type === 'password' ? '' : editor ? el.textContent : el.value };
+			if (!el.isConnected || el.ownerDocument !== document) return {ok:false,err:'Field replaced after change. Check the current value.'};
+			return { ok: true, desc: el.name || el.getAttribute('aria-label') || t, value: el.type === 'password' ? '' : editor ? editorText(el) : el.value };
 		})()`);
 		if (!res.ok) throw new Error(res.err ?? `Could not fill ${target}`);
 		return { filled: res.desc ?? target, value: res.value ?? value };

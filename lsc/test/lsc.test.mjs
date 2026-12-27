@@ -1178,6 +1178,64 @@ test("a blocked or replaced editor never reports a successful write", async t =>
 	assert.equal(await page.eval("document.querySelector('#draft span').textContent"), "Keep");
 });
 
+test("form refs reach rich editors past the snapshot limit and preserve line breaks", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	await page.eval(`
+		document.body.innerHTML = '<a href="#">A</a>'.repeat(199) +
+			'<div contenteditable>First<br>Second</div><div contenteditable>B</div><div id="host"></div>';
+		document.querySelector('#host').attachShadow({mode:'open'}).innerHTML = '<div contenteditable>C</div>';
+	`);
+	assert.equal((await page.snapshot()).refs.length, 200);
+	const fields = await page.form();
+	assert.equal(fields.length, 3);
+	assert.equal(fields[0].value, "First\nSecond");
+	for (const [i, field] of fields.entries()) {
+		assert.match(field.ref, /^@e\d+$/);
+		await page.fill(field.ref, i + "\n<b>text</b>");
+	}
+	assert.deepEqual((await page.form()).map(f => f.value), [0, 1, 2].map(i => i + "\n<b>text</b>"));
+	assert.equal(await page.eval("document.querySelector('div').innerText"), "0\n<b>text</b>");
+});
+
+test("editing respects explicit targets, shadow controls, modal dialogs and replacements", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	await page.eval(`document.body.innerHTML = '<div id="draft" contenteditable="false">No</div><input aria-label="#draft" value="Keep">'`);
+	await assert.rejects(page.fill("#draft", "wrong"), /unavailable/);
+	assert.deepEqual(await page.eval("[document.querySelector('#draft').textContent, document.querySelector('input').value]"), ["No", "Keep"]);
+	await page.eval(`
+		document.body.innerHTML = '<div id="draft" contenteditable><span id="widget">Keep</span></div>';
+		document.querySelector('#widget').attachShadow({mode:'open'}).innerHTML = '<input readonly value="Protected">';
+	`);
+	await assert.rejects(page.fill("#draft", "wrong"), /unavailable/);
+	assert.equal(await page.eval("document.querySelector('#widget').shadowRoot.querySelector('input').value"), "Protected");
+	await page.eval(`
+		document.body.innerHTML = '<div id="draft" contenteditable>Old</div><dialog><div id="inside" contenteditable>Active</div></dialog>';
+		document.querySelector('dialog').showModal();
+	`);
+	await assert.rejects(page.fill("#draft", "wrong"), /unavailable/);
+	assert.equal((await page.fill("#inside", "changed")).value, "changed");
+	for (const event of ["input", "change"]) {
+		await page.eval(`
+			document.body.innerHTML = '<div id="draft" contenteditable>Old</div>';
+			{
+				const field = document.querySelector('#draft');
+				const copy = field.cloneNode(true);
+				field.addEventListener('${event}', () => field.replaceWith(copy));
+			}
+		`);
+		await assert.rejects(page.fill("#draft", "wrong"), /replaced/);
+		assert.equal(await page.eval("document.querySelector('#draft').textContent"), "Old");
+	}
+});
+
 test("the documented repl file saves a draft once and verifies persistence after a failed save", async t => {
 	const { findChromiumBinaries } = await browserModule(t);
 	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
@@ -1195,16 +1253,16 @@ test("the documented repl file saves a draft once and verifies persistence after
 			let value = "";
 			for await (const chunk of req.setEncoding("utf8")) value += chunk;
 			if (++attempts === 1) return res.writeHead(503).end();
-			saved = value;
+			if (attempts !== 2) saved = value;
 			return res.writeHead(204).end();
 		}
 		res.setHeader("Content-Type", "text/html; charset=utf-8");
-		res.end(`<div contenteditable="plaintext-only" aria-label="Body"></div><button>Save draft</button>
+		res.end(`<div contenteditable aria-label="Body"></div><button id="save-draft">Save draft</button>
 			<script>
 			const editor = document.querySelector("div");
-			editor.textContent = ${JSON.stringify(saved).replaceAll("<", "\\u003c")};
+			editor.innerText = ${JSON.stringify(saved).replaceAll("<", "\\u003c")};
 			document.querySelector("button").onclick = async () => {
-				const response = await fetch("/draft", {method:"POST", body:editor.textContent});
+				const response = await fetch("/draft", {method:"POST", body:editor.innerText});
 				document.body.dataset.status = response.ok ? "saved" : "error";
 			};
 			</script>`);
@@ -1215,8 +1273,13 @@ test("the documented repl file saves a draft once and verifies persistence after
 	const run = async () => JSON.parse((await runCli(["repl", "--json", "--timeout", "15000", "-f", file], env)).stdout).result;
 	await assert.rejects(run(), /Save failed/);
 	assert.equal(saved, "Draft");
+	await assert.rejects(run(), /Saved text did not match/);
+	assert.equal(saved, "Draft");
 	assert.equal(await run(), "Saved and verified");
 	assert.equal(saved, env.DRAFT_TEXT);
 	assert.equal(await run(), "Already saved");
-	assert.equal(attempts, 2);
+	env.DRAFT_TEXT = "Save draft";
+	assert.equal(await run(), "Saved and verified");
+	assert.equal(saved, env.DRAFT_TEXT);
+	assert.equal(attempts, 4);
 });
