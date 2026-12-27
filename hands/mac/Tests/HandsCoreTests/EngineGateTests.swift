@@ -33,6 +33,25 @@ final class EngineGateTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testLocalUseDefaultsToFullButHonorsSavedModesAndConnectorCap() {
+        var saved: String?
+        let local = SavedAccessMode(localUse: true) { saved }
+        XCTAssertEqual(local.current, .full)
+        XCTAssertEqual(local.current.forRemote, .standard)
+        saved = "read_only"
+        XCTAssertEqual(local.current, .readOnly)
+        XCTAssertEqual(local.current.forRemote, .readOnly)
+        saved = "default"
+        XCTAssertEqual(local.current, .standard)
+        saved = "full"
+        XCTAssertEqual(local.current, .full)
+        XCTAssertEqual(local.current.forRemote, .standard)
+        for invalid in ["", "FULL", "other"] {
+            saved = invalid
+            XCTAssertNotEqual(local.current, .full)
+        }
+    }
+
     func testTheSavedAccessModeIsReadOnEveryCall() {
         var saved: String?
         let mode = SavedAccessMode { saved }

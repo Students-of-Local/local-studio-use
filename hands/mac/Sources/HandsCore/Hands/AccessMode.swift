@@ -33,11 +33,21 @@ public enum HandsCaller {
     public static func isRemote(_ caller: String?) -> Bool { caller?.hasPrefix("remote ") == true }
 }
 
-/// The saved access mode, read again each time it is asked and never more than Default (`AgentAccessMode.forRemote`).
+/// Standalone LSU requests Full for unconfigured local sessions. The router applies the
+/// connector cap separately. Direct helper launches keep their original ceiling.
 public struct SavedAccessMode {
+    private let localUse: Bool
     private let read: () -> String?
-    public init(_ read: @escaping () -> String?) { self.read = read }
-    public var current: AgentAccessMode { AgentAccessMode(saved: read()).forRemote }
+    public init(localUse: Bool = false, _ read: @escaping () -> String?) {
+        self.localUse = localUse
+        self.read = read
+    }
+    public var current: AgentAccessMode {
+        let saved = read()
+        if localUse && saved == nil { return .full }
+        let mode = AgentAccessMode(saved: saved)
+        return localUse ? mode : mode.forRemote
+    }
 }
 
 /// How much of this Mac agents may use, picked by the user in Settings > Agents and kept until he changes it.

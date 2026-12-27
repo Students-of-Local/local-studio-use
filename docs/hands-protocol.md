@@ -6,6 +6,14 @@ windows for an agent. One protocol, one helper per OS. Any helper that passes th
 
 The conformance suite is what the wire is: where this page and the suite disagree, fix both together.
 
+## Local LSU launches
+
+The standalone LSU CLI, REPL and local stdio MCP pass `LSU_LOCAL_DEFAULT_ACCESS=full`
+to the helper. On Linux and macOS this selects Full Access only when no saved policy
+exists. The helper reads the policy on every call. Direct launches without the marker
+keep their previous default. The connector drops the marker and caps access at Default.
+Check `windows` for the actual access mode. Older helpers can ignore the marker.
+
 ## Helpers and how Local Studio finds one
 
 | Helper | Command | Answers `initialize` as | Connector name |

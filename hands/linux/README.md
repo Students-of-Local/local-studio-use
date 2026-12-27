@@ -40,8 +40,10 @@ The person's access mode and app list live in `hands.json` in the Local Studio h
 { "access": "default", "apps": ["gnome-text-editor", "/home/me/bin/tool"] }
 ```
 
-- `access`: `read_only`, `default` (the default, and what any other value reads as) or `full`. A connector
-  (`--connector`) never gets more than `default`.
+- Choose `read_only`, `default` or `full`. With no file, local LSU starts in Full Access (YOLO).
+  Launching the helper directly still starts in Default. A file with no access field or an unknown
+  string keeps Default. A connector (`--connector`) never gets more than Default.
+  Use `lsu windows` to check the effective mode before sending input.
 - Under `default`, an agent may use windows on the agent workspace and windows of processes an agent started, and may
   start editors, calculators and viewers (`DEFAULT_APPS` in `src/engine.rs`, by command or desktop file, never by a
   path) plus the apps in `apps`. The person's own windows are `outside_agent_workspace`, and so are those of an app
