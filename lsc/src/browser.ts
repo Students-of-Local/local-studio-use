@@ -225,6 +225,7 @@ export interface FormField {
 }
 
 const DEEP_DOM_HELPERS = `
+const interactiveSelector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]';
 const queryAllDeep = (root, sel) => {
 	const out = [];
 	const visit = (node) => {
@@ -249,9 +250,11 @@ const labelledBy = (el) => {
 		if (!label.querySelector(omit)) parts.push(label.innerText ?? label.textContent ?? '');
 		else {
 			const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+			let text = '';
 			while (walker.nextNode()) {
-				if (!walker.currentNode.parentElement.closest(omit)) parts.push(walker.currentNode.data);
+				if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
 			}
+			parts.push(text);
 		}
 	}
 	return parts.join(' ').replace(/\\s+/g, ' ').trim();
@@ -350,7 +353,7 @@ export class ZeroExtPage {
 		const res = await this.eval<{ url: string; title: string; refs: { ref: string; role: string; name: string; value?: string }[] }>(`(() => {
 			${DEEP_DOM_HELPERS}
 			const sel = ${interactiveOnly}
-				? 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]'
+				? interactiveSelector
 				: 'h1, h2, h3, a[href], button, input, textarea, select, label, [role]';
 			const els = queryAllDeep(document, sel);
 			const refs = [];
@@ -450,21 +453,25 @@ export class ZeroExtPage {
 					el = matches[0];
 				} catch {}
 			}
+			const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+			const control = e => (e.tagName === 'LABEL' && e.control) || e;
 			if (!el) {
 				const needle = t.toLowerCase();
-				const cands = queryAllDeep(document, 'button, a, label, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="menuitem"], [role="combobox"], input[type="checkbox"], input[type="radio"], input[type="submit"], input[type="button"]');
+				const cands = queryAllDeep(document, interactiveSelector + ', a, label');
 				const matching = cands.filter(e => {
 					const aria = e.getAttribute('aria-label');
-					const value = e.matches('input[type="submit"], input[type="button"], button') ? e.value : '';
-					return [labelledBy(e), aria, e.innerText || aria || value]
+					const value = e.matches('input[type="submit"], input[type="button"], input[type="reset"], button') ? e.value : '';
+					const text = e.matches('input, textarea, select') ? '' : e.innerText;
+					return [labelledBy(e), aria, text || aria || value]
 						.some(name => typeof name === 'string' && name.trim().toLowerCase() === needle);
 				});
-				const controls = new Set(matching.map(e => e.tagName === 'LABEL' && e.control || e));
+				const controls = new Set(matching.map(control));
 				if (controls.size > 1) return {ok:false, err:'Ambiguous label'};
-				el = matching.find(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible') || matching[0];
+				el = matching.find(e => e === control(e) && visible(e)) || matching.find(visible) || matching[0];
 			}
 			if (!el) return { ok: false, err: 'Element not found: ' + t };
-			if (el.matches(':disabled, [aria-disabled=true]') || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return {ok:false,err:'Control is unavailable'};
+			const disabled = ':disabled, [aria-disabled=true]';
+			if (!visible(el) || el.matches(disabled) || control(el).matches(disabled)) return {ok:false,err:'Control is unavailable'};
 			el.scrollIntoView({ block: 'center', inline: 'center' });
 			el.click();
 			return { ok: true, desc: (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };

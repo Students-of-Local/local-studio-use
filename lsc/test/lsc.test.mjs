@@ -860,4 +860,32 @@ test("ARIA names work across snapshots, forms and actions without crossing shado
 	assert.equal(await page.title(), "main");
 	assert.deepEqual(await page.eval(`[document.querySelector('#date').value, document.querySelector('select').value,
 		document.querySelector('#host').shadowRoot.querySelector('input').value]`), ["Tuesday", "Business", "Friday"]);
+
+	const buttons = `<form><label id="mail">E<strong>mail</strong><input aria-labelledby="mail"></label>
+		<span id="clear">Clear form</span><input type="reset" aria-labelledby="clear">
+		<span id="send">Send form</span><input type="image" alt="Send" aria-labelledby="send">
+		<label id="save" for="submit">Save changes</label><button type="button" disabled id="submit" aria-labelledby="save">Go</button>
+		<div id="host"></div></form>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(buttons)};
+		document.title = '';
+		document.querySelector('form').onsubmit = e => { e.preventDefault(); document.title += 'sent'; };
+		document.querySelector('button').onclick = () => document.title += 'saved';
+		const shadow = document.getElementById('host').attachShadow({mode: 'open'});
+		shadow.innerHTML = '<button aria-label="Clear form"></button>';
+		shadow.querySelector('button').onclick = () => document.title += 'shadow';
+	`);
+	assert.equal((await page.form())[0].label, "Email");
+	await page.fill("Email", "test");
+	await assert.rejects(page.click("Clear form"), /Ambiguous label/);
+	assert.equal((await page.form())[0].value, "test");
+	await page.eval("document.getElementById('host').remove()");
+	await page.click("Clear form");
+	assert.equal((await page.form())[0].value, "");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	await page.eval("document.querySelector('button').disabled=false; document.querySelector('button').setAttribute('aria-disabled','true')");
+	await assert.rejects(page.click("Save changes"), /unavailable/);
+	assert.equal(await page.title(), "");
+	await page.click("Send form");
+	assert.equal(await page.title(), "sent");
 });
