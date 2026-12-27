@@ -1042,6 +1042,10 @@ test("private navigation reads fresh content after redirects, slow loads, delaye
 			"/script": '<title>Old</title><script>setTimeout(()=>document.title="Ready",220);document.currentScript.remove()</script>',
 			"/handler": '<title>Old</title><body onload="setTimeout(()=>document.title=\'Handler\',150)">',
 			"/frame": '<title>Old</title><iframe srcdoc="<script>setTimeout(()=>parent.document.title=\'Frame\',100)</script>"></iframe>',
+			"/metadata": '<title>Profile</title><script type="application/ld+json">{}</script>',
+			"/broken": '<script>setTimeout(()=>location.replace("/fail"),60)</script>',
+			"/hash": '<script>onhashchange=()=>{if(location.hash==="#two")history.back()}</script>',
+			"/shadow": `<title>Old</title><div><template shadowrootmode="closed"><iframe srcdoc="<script>setTimeout(()=>parent.document.title='Ready',150)</script>"></iframe></template></div>`,
 			"/immediate": '<script>location.replace("/final")</script>',
 			"/back": '<script>setTimeout(()=>history.back(),50)</script>',
 			"/client": '<title>Old</title><script>setTimeout(()=>location.replace("/final"),60)</script>',
@@ -1074,6 +1078,27 @@ test("private navigation reads fresh content after redirects, slow loads, delaye
 	assert.equal((await page.goto(base + "/final")).title, "Final");
 	assert.equal(await page.read(), "Final body");
 	await assert.rejects(page.goto(base + "/back"), /earlier document/);
+	await t.test("inert structured data keeps the static path while executable scripts settle", async () => {
+		for (const [path, expected] of [["/metadata", true], ["/hash", false]]) {
+			await page.goto(base + path);
+			const {frameTree} = await page.cdp.send("Page.getFrameTree");
+			const {executionContextId} = await page.cdp.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:"lsu-navigation"});
+			const {result} = await page.cdp.send("Runtime.evaluate", {contextId:executionContextId, expression:"globalThis.staticDocument === true"});
+			assert.equal(result.value, expected);
+		}
+	});
+	await t.test("a failed client redirect rejects and the next navigation recovers", async () => {
+		await assert.rejects(page.goto(base + "/broken"), /Navigation failed/);
+		assert.equal((await page.goto(base + "/final")).title, "Final");
+	});
+	await t.test("a same-document history reversal cannot return the previous fragment", async () => {
+		await page.goto(base + "/hash");
+		assert.equal((await page.goto(base + "/hash#one")).url, base + "/hash#one");
+		await assert.rejects(page.goto(base + "/hash#two"), /earlier document/);
+	});
+	await t.test("a frame inside a closed declarative shadow root gets time to settle", async () => {
+		assert.equal((await page.goto(base + "/shadow")).title, "Ready");
+	});
 });
 
 test("temporary profile cleanup retries late writers only and reports exhaustion", async t => {

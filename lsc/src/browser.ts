@@ -210,7 +210,7 @@ class CdpConnection {
 	}
 }
 
-interface MainFrame { id: string; loaderId: string }
+interface MainFrame { id: string; loaderId: string; unreachableUrl?: string }
 
 interface CdpClient {
 	onEvent(fn: (method: string, params: Record<string, unknown>) => void): () => void;
@@ -287,7 +287,7 @@ const NAV_WORLD = "lsu-navigation";
 const TRACK_PARSER = `
 if (window === top) {
 	const observer = new MutationObserver(records => {
-		if (records.some(record => record.removedNodes.length || /^on/i.test(record.attributeName))) {
+		if (records.some(record => record.removedNodes.length || record.attributeName === 'type' || /^on/i.test(record.attributeName))) {
 			globalThis.parserChanged = true;
 			observer.disconnect();
 		}
@@ -297,7 +297,7 @@ if (window === top) {
 		if (!event.isTrusted || document.readyState === 'loading') return;
 		removeEventListener('DOMContentLoaded', classify, true);
 		observer.disconnect();
-		if (globalThis.parserChanged || document.querySelector('script, iframe, frame, object, embed, meta[http-equiv="refresh" i]')) return;
+		if (globalThis.parserChanged || document.querySelector('script:not([type="application/ld+json" i]), iframe, frame, object, embed, meta[http-equiv="refresh" i]')) return;
 		// HTML and SVG both have inline events, including toggle and animation handlers.
 		for (const el of document.getElementsByTagName('*')) {
 			if (el.hasAttributes() && el.getAttributeNames().some(name => /^on/i.test(name))) return;
@@ -381,10 +381,12 @@ export class ZeroExtPage {
 		if (request !== this.navigation) throw new Error("Navigation superseded");
 		// A redirect can outpace the first frame-tree sample. Watch only this tab's main frame.
 		const commits: string[] = [];
-		let restored = false;
+		let restored = false, childAttached = false;
 		const stop = this.cdp.onEvent((method, params) => {
+			// CDP also sees frames inside closed declarative shadow roots.
+			if (method === "Page.frameAttached" && params.parentFrameId === previous.id) childAttached = true;
 			if (method === "Page.frameStartedNavigating" && params.frameId === previous.id &&
-				params.navigationType === "historyDifferentDocument") restored = true;
+				(params.navigationType === "historyDifferentDocument" || params.navigationType === "historySameDocument")) restored = true;
 			if (method !== "Page.frameNavigated") return;
 			const frame = params.frame as MainFrame;
 			if (frame.id !== previous.id) return;
@@ -413,8 +415,11 @@ export class ZeroExtPage {
 					await new Promise(resolve => setTimeout(resolve, Math.min(15, remaining())));
 					continue;
 				}
+				// A client redirect can commit Chromium's error page after Page.navigate succeeded.
+				if (frame.unreachableUrl) throw new Error("Navigation failed: unreachable destination");
 				observed = true;
 				const generation = commits.length;
+				const fastPath = waitMs === undefined && !childAttached;
 				try {
 					const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
 						"Page.createIsolatedWorld", { frameId: nav.frameId, worldName: NAV_WORLD }, remaining(),
@@ -422,11 +427,11 @@ export class ZeroExtPage {
 					// One document-bound evaluation waits for readiness and reads both fields.
 					const read = await this.cdp.send<{ result?: { value?: { url: string; title: string } }; exceptionDetails?: unknown }>(
 						"Runtime.evaluate",
-						{ contextId: executionContextId, expression: navigationRead(waitMs), returnByValue: true, awaitPromise: true },
+						{ contextId: executionContextId, expression: navigationRead(fastPath ? undefined : waitMs ?? 400), returnByValue: true, awaitPromise: true },
 						remaining(),
 					);
 					remaining();
-					if (commits.length !== generation) continue;
+					if (commits.length !== generation || (fastPath && childAttached)) continue;
 					if (read.exceptionDetails || !read.result?.value) throw new Error("Navigation lost its document");
 					return read.result.value;
 				} catch (error) {
