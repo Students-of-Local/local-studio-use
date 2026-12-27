@@ -2,7 +2,7 @@ import { buildSync } from "esbuild";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, symlinkSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, symlinkSync, readdirSync, rmSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -460,7 +461,8 @@ test("tab order, cancellation and failed closes preserve ownership", async t => 
 			if(close==="yes") closed.push(params.targetId);
 			return {success:close==="yes"};
 		},
-		session(which) { return {close(){},async send(method){
+		session(which) { return {close(){},onEvent(){return () => {};},async send(method){
+			if(method==="Page.getFrameTree") return {frameTree:{frame:{id:which,loaderId:"blank"}}};
 			if(method==="Page.enable" && which==="1") { ready(); await pause; }
 			if(method==="Page.navigate") { abortReady(); await delayed; throw Error("Page closed"); }
 			return {};
@@ -888,4 +890,235 @@ test("ARIA names work across snapshots, forms and actions without crossing shado
 	assert.equal(await page.title(), "");
 	await page.click("Send form");
 	assert.equal(await page.title(), "sent");
+});
+
+test("Windows discovers local Chrome and Edge after system installs and an explicit override", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	const local = "D:\\Apps\\Local Data";
+	const chrome = local + "\\Google\\Chrome\\Application\\chrome.exe";
+	const edge = local + "\\Microsoft\\Edge\\Application\\msedge.exe";
+	const system = "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe";
+	const installed = new Set([chrome, edge, system]);
+	const paths = (override, dir) => findChromiumBinaries("win32", path => installed.has(path), override, dir).map(b => b.path);
+	assert.deepEqual(paths("", local), [system, chrome, edge]);
+	assert.deepEqual(paths(edge, local), [edge, system, chrome]);
+	assert.deepEqual(paths("", "relative"), [system]);
+});
+
+test("navigation waits for the requested loader and only settles dynamic pages or explicit delays", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	let latest, pending, entered, parser;
+	const ready = new Promise(resolve => { entered = resolve; });
+	const first = new Promise(resolve => { pending = resolve; });
+	const timers = [];
+	let attempts = 0, reads = 0, isStatic = true;
+	const page = new ZeroExtPage("owned", { onEvent() { return () => {}; }, async send(method, args) {
+		if (method === "Page.enable" || method === "Runtime.enable") return {};
+		if (method === "Page.addScriptToEvaluateOnNewDocument") { parser = args.source; return {}; }
+		if (method === "Page.navigate") {
+			latest = args.url;
+			if (latest.endsWith("/first")) { entered(); await first; }
+			if (latest.endsWith("/download")) return {frameId: "top", isDownload: true};
+			return {frameId: "top", loaderId: "new"};
+		}
+		if (method === "Page.getFrameTree") {
+			return {frameTree: {frame: {id: "top", loaderId: ++attempts <= 3 ? "old" : "new"}}};
+		}
+		if (method === "Page.createIsolatedWorld") {
+			assert.ok(attempts >= 4);
+			return {executionContextId: 77};
+		}
+		assert.equal(method, "Runtime.evaluate");
+		assert.equal(args.contextId, 77);
+		assert.equal(args.awaitPromise, true);
+		reads++;
+		let timer;
+		const listeners = new Map();
+		const world = {
+			window: null, top: null, location: { href: latest }, performance,
+			document: {readyState: "interactive", title: "New", querySelector: () => !isStatic, getElementsByTagName: () => []},
+			MutationObserver: class { observe() {} disconnect() {} },
+			addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: name => listeners.delete(name),
+			setTimeout: (fn, ms) => { timer = {fn, ms}; return 1; }, clearTimeout: () => { timer = undefined; },
+		};
+		runInNewContext(parser, world);
+		listeners.get("DOMContentLoaded")({isTrusted: false});
+		listeners.get("DOMContentLoaded")({isTrusted: true});
+		const reading = runInNewContext(args.expression, world);
+		assert.ok(timer || !listeners.has("load"));
+		world.document.readyState = "complete";
+		listeners.get("load")?.();
+		if (timer) { timers.push(timer.ms); timer.fn(); }
+		return {result: {value: await reading}};
+	} }, async () => {});
+	await page.init();
+	const stale = page.goto("https://example.org/first");
+	await ready;
+	const nav = await page.goto("https://example.org/second");
+	pending();
+	await assert.rejects(stale, /superseded/);
+	assert.equal(nav.url, "https://example.org/second");
+	assert.equal(reads, 1);
+	assert.deepEqual(timers, []);
+	await page.goto(nav.url, 125);
+	isStatic = false;
+	await page.goto(nav.url);
+	await page.goto(nav.url, 0);
+	await page.goto(nav.url, 900);
+	assert.deepEqual(timers, [125, 400, 400]);
+	await assert.rejects(page.goto("https://example.org/download"), /download/);
+	assert.equal(reads, 5);
+});
+
+test("a redirect before the first sample succeeds, but a previous loader after context loss is rejected", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	for (const restore of [false, true]) {
+		let emit, reads = 0, loaderId = "old";
+		const frame = () => ({id: "main", loaderId});
+		const page = new ZeroExtPage("owned", {
+			onEvent(fn) { emit = fn; return () => { emit = undefined; }; },
+			async send(method) {
+				if (method === "Page.getFrameTree") return {frameTree: {frame: frame()}};
+				if (method === "Page.navigate") {
+					for (const id of restore ? ["requested"] : ["requested", "final"]) {
+						loaderId = id;
+						emit("Page.frameNavigated", {frame: frame()});
+					}
+					emit("Page.frameNavigated", {frame: {id:"child", loaderId:"old"}});
+					return {frameId:"main", loaderId:"requested"};
+				}
+				if (method === "Page.createIsolatedWorld") return {executionContextId: 56};
+				assert.equal(method, "Runtime.evaluate");
+				if (++reads === 1 && restore) {
+					loaderId = "old";
+					throw new Error("Execution context was destroyed");
+				}
+				return {result: {value: {url:"https://example.org/" + loaderId, title:loaderId}}};
+			},
+		}, async () => {});
+		const nav = page.goto("https://example.org/start");
+		if (restore) await assert.rejects(nav, /earlier document/);
+		else assert.equal((await nav).title, "final");
+		assert.equal(reads, 1);
+		assert.equal(emit, undefined);
+	}
+});
+
+test("private navigation reads fresh content after redirects, slow loads, delayed updates and failure", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const server = createServer((req, res) => {
+		if (req.url === "/redirect") { res.writeHead(302, { location: "/final" }); res.end(); return; }
+		if (req.url === "/fail") { req.socket.destroy(); return; }
+		if (req.url === "/image") {
+			res.writeHead(200, { "content-type": "image/svg+xml" });
+			setTimeout(() => res.end('<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"/>'), 100);
+			return;
+		}
+		res.writeHead(200, { "content-type": "text/html" });
+		if (req.url === "/stream") {
+			res.write("<!doctype html><title>Stream</title>");
+			setTimeout(() => res.end("<main>Fresh response</main>"), 100);
+			return;
+		}
+		if (req.url === "/erase") {
+			res.write(`<!doctype html><title>Wait</title><img src="data:," onerror="this.removeAttribute('onerror');setTimeout(()=>document.title='Done',280)">`);
+			setTimeout(() => res.end("<main>Done</main>"), 130);
+			return;
+		}
+		if (req.url === "/fake" || req.url === "/block") {
+			const script = req.url === "/fake" ? "setTimeout(()=>document.dispatchEvent(new Event('DOMContentLoaded')),80)"
+				: "window.addEventListener('DOMContentLoaded', e => e.stopPropagation(), true)";
+			res.write(`<!doctype html><title>Wait</title><script>${script}</script>`);
+			setTimeout(() => res.end('<main>Done</main><script>document.title="Done"</script>'), 230);
+			return;
+		}
+		const update = "setTimeout(() => {document.title = document.querySelector('main').textContent = 'Done'}, 85)";
+		const markup = {
+			"/details": `<title>Wait</title><main>Wait</main><details open ontoggle="${update}"><summary>Text</summary>Item</details>`,
+			"/svg": `<title>Wait</title><main>Wait</main><svg><animate attributeName="opacity" from="0" to="1" dur="0.1s" onbegin="${update}"/></svg>`,
+			"/final": "<title>Final</title><main>Final body</main>",
+			"/slow": '<title>Slow</title><img src="/image">',
+			"/script": '<title>Old</title><script>setTimeout(()=>document.title="Ready",220);document.currentScript.remove()</script>',
+			"/handler": '<title>Old</title><body onload="setTimeout(()=>document.title=\'Handler\',150)">',
+			"/frame": '<title>Old</title><iframe srcdoc="<script>setTimeout(()=>parent.document.title=\'Frame\',100)</script>"></iframe>',
+			"/metadata": '<title>Profile</title><script type="application/ld+json">{}</script>',
+			"/broken": '<script>setTimeout(()=>location.replace("/fail"),60)</script>',
+			"/hash": '<script>onhashchange=()=>{if(location.hash==="#two")history.back()}</script>',
+			"/shadow": `<title>Old</title><div><template shadowrootmode="closed"><iframe srcdoc="<script>setTimeout(()=>parent.document.title='Ready',150)</script>"></iframe></template></div>`,
+			"/immediate": '<script>location.replace("/final")</script>',
+			"/back": '<script>setTimeout(()=>history.back(),50)</script>',
+			"/client": '<title>Old</title><script>setTimeout(()=>location.replace("/final"),60)</script>',
+		};
+		res.end("<!doctype html>" + (markup[req.url] ?? "<title>Other</title>"));
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const base = "http://127.0.0.1:" + server.address().port;
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	assert.deepEqual(await page.goto(base + "/redirect"), { url: base + "/final", title: "Final" });
+	assert.equal((await page.goto(base + "/final#jump")).url, base + "/final#jump");
+	await page.goto(base + "/stream");
+	assert.equal(await page.read(), "Fresh response");
+	await page.goto(base + "/slow");
+	assert.equal(await page.eval("document.readyState === 'complete' && document.images[0].naturalWidth === 12"), true);
+	assert.equal(await page.eval("'staticDocument' in globalThis || 'parserChanged' in globalThis"), false);
+	for (const [route, title] of [["script", "Ready"], ["handler", "Handler"], ["frame", "Frame"], ["client", "Final"]]) {
+		assert.equal((await page.goto(base + "/" + route)).title, title, route);
+	}
+	assert.equal((await page.goto(base + "/immediate")).title, "Final");
+	for (const route of ["details", "svg", "erase", "fake", "block"]) {
+		const wait = ["fake", "block"].includes(route) ? 0 : undefined;
+		assert.equal((await page.goto(base + "/" + route, wait)).title, "Done", route);
+		assert.equal(await page.read({ selector: "main" }), "Done", route);
+	}
+	await assert.rejects(page.goto(base + "/fail"), /Navigation failed/);
+	assert.equal((await page.goto(base + "/final")).title, "Final");
+	assert.equal(await page.read(), "Final body");
+	await assert.rejects(page.goto(base + "/back"), /earlier document/);
+	await t.test("inert structured data keeps the static path while executable scripts settle", async () => {
+		for (const [path, expected] of [["/metadata", true], ["/hash", false]]) {
+			await page.goto(base + path);
+			const {frameTree} = await page.cdp.send("Page.getFrameTree");
+			const {executionContextId} = await page.cdp.send("Page.createIsolatedWorld", {frameId:frameTree.frame.id, worldName:"lsu-navigation"});
+			const {result} = await page.cdp.send("Runtime.evaluate", {contextId:executionContextId, expression:"globalThis.staticDocument === true"});
+			assert.equal(result.value, expected);
+		}
+	});
+	await t.test("a failed client redirect rejects and the next navigation recovers", async () => {
+		await assert.rejects(page.goto(base + "/broken"), /Navigation failed/);
+		assert.equal((await page.goto(base + "/final")).title, "Final");
+	});
+	await t.test("a same-document history reversal cannot return the previous fragment", async () => {
+		await page.goto(base + "/hash");
+		assert.equal((await page.goto(base + "/hash#one")).url, base + "/hash#one");
+		await assert.rejects(page.goto(base + "/hash#two"), /earlier document/);
+	});
+	await t.test("a frame inside a closed declarative shadow root gets time to settle", async () => {
+		assert.equal((await page.goto(base + "/shadow")).title, "Ready");
+	});
+});
+
+test("temporary profile cleanup retries late writers only and reports exhaustion", async t => {
+	const { ZeroExtBrowser } = await browserModule(t);
+	const remove = fs.rmSync;
+	const dir = mkdtempSync(join(tmpdir(), "lsu-retry-"));
+	t.after(() => remove(dir, {recursive:true, force:true}));
+	let attempts, failure, retries;
+	t.mock.method(fs, "rmSync", (path, options) => {
+		if (path === dir && ++attempts <= retries) throw Object.assign(new Error(failure), {code: failure});
+		return remove(path, options);
+	});
+	for (const [code, count, expected] of [["EACCES", 1, 1], ["ENOTEMPTY", 10, 4], ["ENOTEMPTY", 1, 2]]) {
+		attempts = 0;
+		failure = code;
+		retries = count;
+		const browser = new ZeroExtBrowser();
+		browser.profileDir = dir;
+		if (count < expected) await browser.shutdown();
+		else await assert.rejects(browser.shutdown(), {code});
+		assert.equal(attempts, expected);
+	}
 });

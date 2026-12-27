@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import WebSocket from "ws";
 
 export interface BrowserCandidate {
@@ -19,6 +19,7 @@ export function findChromiumBinaries(
 	platform = process.platform,
 	available = existsSync,
 	envBin = process.env.LSU_BROWSER_BIN ?? process.env.LSC_BROWSER_BIN,
+	localAppData = process.env.LOCALAPPDATA,
 ): BrowserCandidate[] {
 	const found: BrowserCandidate[] = [];
 	if (envBin && available(envBin)) {
@@ -44,6 +45,7 @@ export function findChromiumBinaries(
 						{ name: "Chrome", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
 						{ name: "Chrome (x86)", path: "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe" },
 						{ name: "Edge", path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" },
+						{ name: "Edge", path: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" },
 						{ name: "Brave", path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
 					]
 				: [
@@ -61,6 +63,12 @@ export function findChromiumBinaries(
 						{ name: "Edge", path: "/usr/bin/microsoft-edge" },
 					];
 
+	if (platform === "win32" && localAppData && /^[a-z]:[\\/]/i.test(localAppData)) {
+		candidates.push(
+			{ name: "Chrome (User)", path: win32.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") },
+			{ name: "Edge (User)", path: win32.join(localAppData, "Microsoft", "Edge", "Application", "msedge.exe") },
+		);
+	}
 	for (const c of candidates) {
 		if (available(c.path) && !found.some((x) => x.path === c.path)) found.push(c);
 	}
@@ -138,8 +146,9 @@ class CdpConnection {
 		this.ws.once("close", fn);
 	}
 
-	onEvent(fn: (method: string, params: Record<string, unknown>, sessionId?: string) => void): void {
+	onEvent(fn: (method: string, params: Record<string, unknown>, sessionId?: string) => void): () => void {
 		this.eventListeners.add(fn);
+		return () => this.eventListeners.delete(fn);
 	}
 
 	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
@@ -184,6 +193,7 @@ class CdpConnection {
 
 	session(sessionId: string): CdpClient {
 		return {
+			onEvent: fn => this.onEvent((method, params, sid) => { if (sid === sessionId) fn(method, params); }),
 			send: <T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000) =>
 				this.send<T>(method, params, timeoutMs, sessionId),
 			close: () => {
@@ -200,7 +210,10 @@ class CdpConnection {
 	}
 }
 
+interface MainFrame { id: string; loaderId: string; unreachableUrl?: string }
+
 interface CdpClient {
+	onEvent(fn: (method: string, params: Record<string, unknown>) => void): () => void;
 	send<T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
 	close(): void;
 }
@@ -268,10 +281,67 @@ const findLabel = (el) => {
 };
 `;
 
+// Observe parsing only in a private world. A script can schedule work and remove
+// itself before DOMContentLoaded, so a one-time script query alone is insufficient.
+const NAV_WORLD = "lsu-navigation";
+const TRACK_PARSER = `
+if (window === top) {
+	const observer = new MutationObserver(records => {
+		if (records.some(record => record.removedNodes.length || record.attributeName === 'type' || /^on/i.test(record.attributeName))) {
+			globalThis.parserChanged = true;
+			observer.disconnect();
+		}
+	});
+	observer.observe(document, { childList: true, attributes: true, subtree: true });
+	addEventListener('DOMContentLoaded', function classify(event) {
+		if (!event.isTrusted || document.readyState === 'loading') return;
+		removeEventListener('DOMContentLoaded', classify, true);
+		observer.disconnect();
+		if (globalThis.parserChanged || document.querySelector('script:not([type="application/ld+json" i]), iframe, frame, object, embed, meta[http-equiv="refresh" i]')) return;
+		// HTML and SVG both have inline events, including toggle and animation handlers.
+		for (const el of document.getElementsByTagName('*')) {
+			if (el.hasAttributes() && el.getAttributeNames().some(name => /^on/i.test(name))) return;
+		}
+		globalThis.staticDocument = true;
+	}, true);
+}
+`;
+
+function navigationRead(waitMs?: number): string {
+	const settle = waitMs === undefined ? 400 : Math.max(0, Math.min(waitMs, 400)) || 0;
+	return `new Promise((resolve, reject) => {
+		const deadline = performance.now() + 15000;
+		let timer;
+		const finish = () => {
+			clearTimeout(timer);
+			removeEventListener('load', loaded);
+			resolve({ url: location.href, title: document.title });
+		};
+		const loaded = () => {
+			if (document.readyState === 'complete' && globalThis.staticDocument === true) finish();
+		};
+		const ready = () => {
+			// Page code can forge or stop DOM events. Only the browser can advance readyState.
+			if (document.readyState === 'loading') {
+				if (performance.now() >= deadline) return reject(new Error('Navigation timed out'));
+				return setTimeout(ready, 15);
+			}
+			if (!${settle}) return finish();
+			timer = setTimeout(finish, ${settle});
+			if (${waitMs === undefined}) {
+				if (document.readyState === 'complete') loaded();
+				else addEventListener('load', loaded);
+			}
+		};
+		ready();
+	})`;
+}
+
 /** Target-bound zero-extension browser tab with Ardia-style ergonomic helpers. */
 export class ZeroExtPage {
 	private lastSnapLines: string[] = [];
 	private nextRef = 0;
+	private navigation = 0;
 
 	constructor(
 		public readonly targetId: string,
@@ -281,7 +351,10 @@ export class ZeroExtPage {
 	) {}
 
 	async init(): Promise<void> {
-		await Promise.all([this.cdp.send("Page.enable"), this.cdp.send("Runtime.enable")]);
+		await Promise.all([
+			this.cdp.send("Page.enable"), this.cdp.send("Runtime.enable"),
+			this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { worldName: NAV_WORLD, source: TRACK_PARSER }),
+		]);
 	}
 
 	async eval<T = unknown>(expression: string): Promise<T> {
@@ -296,20 +369,80 @@ export class ZeroExtPage {
 		return res.result?.value as T;
 	}
 
-	async goto(url: string, waitMs = 800): Promise<{ url: string; title: string }> {
+	private async mainFrame(timeoutMs?: number): Promise<MainFrame> {
+		const { frameTree } = await this.cdp.send<{frameTree: {frame: MainFrame}}>("Page.getFrameTree", {}, timeoutMs);
+		return frameTree.frame;
+	}
+
+	async goto(url: string, waitMs?: number): Promise<{ url: string; title: string }> {
 		const full = navigationUrl(url);
-		const nav = await this.cdp.send<{ errorText?: string; loaderId?: string }>("Page.navigate", { url: full });
-		if (nav.errorText) throw new Error("Navigation failed: " + nav.errorText);
-		const deadline = Date.now() + 15_000;
-		for (;;) {
-			if (Date.now() >= deadline) throw new Error("Navigation timed out");
-			const {frameTree} = await this.cdp.send<{frameTree:{frame:{loaderId:string}}}>("Page.getFrameTree");
-			const state = await this.eval<string>("document.readyState").catch(() => "loading");
-			if ((!nav.loaderId || nav.loaderId === frameTree.frame.loaderId) && (state === "complete" || state === "interactive")) break;
-			await new Promise((r) => setTimeout(r, 80));
+		const request = ++this.navigation;
+		const previous = await this.mainFrame();
+		if (request !== this.navigation) throw new Error("Navigation superseded");
+		// A redirect can outpace the first frame-tree sample. Watch only this tab's main frame.
+		const commits: string[] = [];
+		let restored = false, childAttached = false;
+		const stop = this.cdp.onEvent((method, params) => {
+			// CDP also sees frames inside closed declarative shadow roots.
+			if (method === "Page.frameAttached" && params.parentFrameId === previous.id) childAttached = true;
+			if (method === "Page.frameStartedNavigating" && params.frameId === previous.id &&
+				(params.navigationType === "historyDifferentDocument" || params.navigationType === "historySameDocument")) restored = true;
+			if (method !== "Page.frameNavigated") return;
+			const frame = params.frame as MainFrame;
+			if (frame.id !== previous.id) return;
+			if (params.type === "BackForwardCacheRestore" || frame.loaderId === previous.loaderId) restored = true;
+			commits.push(frame.loaderId);
+		});
+		try {
+			const nav = await this.cdp.send<{ errorText?: string; loaderId?: string; frameId: string; isDownload?: boolean }>("Page.navigate", { url: full });
+			if (nav.errorText || nav.isDownload) throw new Error("Navigation failed: " + (nav.errorText || "download"));
+			const deadline = Date.now() + 15_000;
+			const remaining = () => {
+				if (restored) throw new Error("Navigation returned to an earlier document");
+				if (request !== this.navigation) throw new Error("Navigation superseded");
+				const ms = deadline - Date.now();
+				if (ms <= 0) throw new Error("Navigation timed out");
+				return ms;
+			};
+			let observed = false;
+			for (;;) {
+				const frame = await this.mainFrame(remaining());
+				if (nav.loaderId && observed && frame.loaderId === previous.loaderId) {
+					throw new Error("Navigation returned to an earlier document");
+				}
+				const redirected = nav.loaderId && frame.loaderId === commits.at(-1) && (observed || commits.includes(nav.loaderId));
+				if (frame.id !== nav.frameId || (nav.loaderId && frame.loaderId !== nav.loaderId && !redirected)) {
+					await new Promise(resolve => setTimeout(resolve, Math.min(15, remaining())));
+					continue;
+				}
+				// A client redirect can commit Chromium's error page after Page.navigate succeeded.
+				if (frame.unreachableUrl) throw new Error("Navigation failed: unreachable destination");
+				observed = true;
+				const generation = commits.length;
+				const fastPath = waitMs === undefined && !childAttached;
+				try {
+					const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
+						"Page.createIsolatedWorld", { frameId: nav.frameId, worldName: NAV_WORLD }, remaining(),
+					);
+					// One document-bound evaluation waits for readiness and reads both fields.
+					const read = await this.cdp.send<{ result?: { value?: { url: string; title: string } }; exceptionDetails?: unknown }>(
+						"Runtime.evaluate",
+						{ contextId: executionContextId, expression: navigationRead(fastPath ? undefined : waitMs ?? 400), returnByValue: true, awaitPromise: true },
+						remaining(),
+					);
+					remaining();
+					if (commits.length !== generation || (fastPath && childAttached)) continue;
+					if (read.exceptionDetails || !read.result?.value) throw new Error("Navigation lost its document");
+					return read.result.value;
+				} catch (error) {
+					// A client-side redirect replaced an already committed document. A newer
+					// goto on this tab still supersedes us via remaining() on the next pass.
+					if (!(error instanceof Error && /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed/.test(error.message))) throw error;
+				}
+			}
+		} finally {
+			stop();
 		}
-		if (waitMs > 0) await new Promise((r) => setTimeout(r, Math.min(waitMs, 400)));
-		return { url: await this.url(), title: await this.title() };
 	}
 
 	async url(): Promise<string> {
@@ -698,7 +831,7 @@ export class ZeroExtBrowser {
 			"--disable-background-timer-throttling", "--disable-renderer-backgrounding",
 			"--disable-backgrounding-occluded-windows", "--run-all-compositor-stages-before-draw",
 			"--disable-features=CalculateNativeWinOcclusion,MacWebContentsOcclusion",
-		] : ["--remote-debugging-port=0", "--user-data-dir=" + profile];
+		] : ["--remote-debugging-port=0", "--user-data-dir=" + profile, "--disable-background-timer-throttling"];
 		const child = spawn(executable, [
 			...sessionArgs, "--headless=new", "--window-size=1280,800",
 			"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
@@ -911,7 +1044,11 @@ export class ZeroExtBrowser {
 			for (const ms of [0, 100, 250, 500]) {
 				if (ms) await new Promise(resolve => setTimeout(resolve, ms));
 				if (!existsSync(this.profileDir)) return;
-				rmSync(this.profileDir, { recursive: true, force: true, maxRetries: 5 });
+				try {
+					rmSync(this.profileDir, { recursive: true, force: true, maxRetries: 5 });
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY" || ms === 500) throw error;
+				}
 			}
 		}
 	}
