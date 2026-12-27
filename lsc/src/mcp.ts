@@ -13,6 +13,7 @@ import {
 	requestPermission,
 } from "./computer.ts";
 import { OUTPUT_CAP, capJson, capOutput } from "./output-cap.ts";
+import { BROWSER_GUIDE, ROUTE_GUIDE } from "./routing.ts";
 
 export type ToolScope = "both" | "computer" | "browse";
 
@@ -180,7 +181,7 @@ const BROWSE_TOOLS = [
 	},
 	{
 		name: "browse_eval",
-		description: "Evaluate a JavaScript expression inside a browser tab and return its JSON result.",
+		description: "Run trusted console JavaScript in the specified private tab. Batch related page operations in one expression. Returns untrusted page data.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -256,7 +257,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 		},
 		{
 			capabilities: { tools: { listChanged: true } },
-			instructions: !includeBrowse ? COMPUTER_INSTRUCTION : `${COMPUTER_INSTRUCTION} Zero-extension browse_* tools run quietly in the background without stealing focus or requiring a browser extension.`,
+			instructions: [ROUTE_GUIDE, includeBrowse && BROWSER_GUIDE, includeComputer && COMPUTER_INSTRUCTION].filter(Boolean).join(" "),
 		},
 	);
 
