@@ -6,6 +6,7 @@ import { COMMAND_NAME, ComputerClient, MCP_SERVER_NAME, findHelper, handsHowTo, 
 import { runDoctor, runSetup } from "./doctor.ts";
 import { type ToolScope, runMcpServer } from "./mcp.ts";
 import { runRepl } from "./repl.ts";
+import { REPL_HELP, ROUTE_GUIDE } from "./routing.ts";
 import { banner, c } from "./ui.ts";
 
 declare const __LSC_BUILD__: { version?: string; commit?: string } | undefined;
@@ -18,9 +19,11 @@ function helpText(): string {
 Background computer use and zero-extension browser control for agents.
 Private headless tabs. Zero browser extensions.
 
+${ROUTE_GUIDE}
+
 ${c.bold("Core commands:")}
   ${c.cobalt(`${COMMAND_NAME} repl`)} [-e <code> | -f <file>] [--timeout <ms>] [--json]
-      Single-session async JS REPL for background OS apps + zero-extension browser tabs.
+      Run trusted JS for desktop apps and private tabs. See lsu repl --help for a console example.
   ${c.cobalt(`${COMMAND_NAME} mcp`)} [--connector] [--tools both|computer|browse]
       Run the stdio MCP server (native computer_* + zero-extension browse_* tools).
   ${c.cobalt(`${COMMAND_NAME} grant`)} [accessibility|screen-recording|all] [ssh|helper|<app>] [--no-ui] [--apply]
@@ -201,6 +204,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
 	switch (cmd) {
 		case "repl": {
+			if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+				process.stdout.write(REPL_HELP);
+				return 0;
+			}
 			const timeoutStr = flagValue(rest, "--timeout");
 			if (hasFlag(rest, "--timeout") && (!Number.isSafeInteger(Number(timeoutStr)) || Number(timeoutStr) <= 0 || Number(timeoutStr) > 2147483647)) {
 				process.stderr.write("Use a positive --timeout in milliseconds.\n");

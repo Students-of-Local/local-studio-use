@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Run `lsu repl --help` for a console example. CLI help and MCP sessions explain how to choose a fast, approved route.
 - On Windows, browser discovery also checks per-user Chrome and Edge installs and 64-bit Edge.
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
