@@ -244,8 +244,15 @@ const labelledBy = (el) => {
 	const parts = [];
 	for (const id of new Set(ids.split(/\\s+/))) {
 		const label = root.getElementById(id);
-		if (!label || label.matches('input, textarea, select, script, style')) continue;
-		parts.push(label.innerText ?? label.textContent ?? '');
+		const omit = 'input, textarea, select, script, style';
+		if (!label || label.closest(omit)) continue;
+		if (!label.querySelector(omit)) parts.push(label.innerText ?? label.textContent ?? '');
+		else {
+			const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+			while (walker.nextNode()) {
+				if (!walker.currentNode.parentElement.closest(omit)) parts.push(walker.currentNode.data);
+			}
+		}
 	}
 	return parts.join(' ').replace(/\\s+/g, ' ').trim();
 };
@@ -445,14 +452,16 @@ export class ZeroExtPage {
 			}
 			if (!el) {
 				const needle = t.toLowerCase();
-				const cands = queryAllDeep(document, 'button, a, [role="button"], [role="link"], [role="tab"], input[type="submit"], input[type="button"], label');
+				const cands = queryAllDeep(document, 'button, a, label, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="menuitem"], [role="combobox"], input[type="checkbox"], input[type="radio"], input[type="submit"], input[type="button"]');
 				const matching = cands.filter(e => {
 					const aria = e.getAttribute('aria-label');
-					return [labelledBy(e), aria, e.innerText || aria || e.value]
+					const value = e.matches('input[type="submit"], input[type="button"], button') ? e.value : '';
+					return [labelledBy(e), aria, e.innerText || aria || value]
 						.some(name => typeof name === 'string' && name.trim().toLowerCase() === needle);
 				});
-				if (matching.length > 1) return {ok:false, err:'Ambiguous label'};
-				el = matching[0];
+				const controls = new Set(matching.map(e => e.tagName === 'LABEL' && e.control || e));
+				if (controls.size > 1) return {ok:false, err:'Ambiguous label'};
+				el = matching.find(e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible') || matching[0];
 			}
 			if (!el) return { ok: false, err: 'Element not found: ' + t };
 			if (el.matches(':disabled, [aria-disabled=true]') || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return {ok:false,err:'Control is unavailable'};

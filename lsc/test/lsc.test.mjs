@@ -828,25 +828,31 @@ test("ARIA names work across snapshots, forms and actions without crossing shado
 		<input id="date" aria-label="Fallback" aria-labelledby="first missing pin when first">
 		<span id="seat"> Seat   class </span>
 		<select aria-labelledby="seat"><option>Economy</option><option>Business</option></select>
-		<span id="action">Confirm trip</span><button aria-labelledby="action">Go</button>
+		<label id="action" for="submit">Confirm trip</label><button id="submit" aria-labelledby="action">Go</button>
+		<span id="terms" hidden>Accept terms<textarea>private-fixture</textarea></span>
+		<input id="consent" type="checkbox" aria-labelledby="terms">
 		<li role="button" value="2" aria-label="Previous"></li><div id="host"></div>`;
 	await page.eval(`
 		document.body.innerHTML = ${JSON.stringify(markup)};
 		const root = document.getElementById('host').attachShadow({mode: 'open'});
-		root.innerHTML = '<span id="first">Return date</span><input aria-labelledby="first"><button aria-label="Confirm trip">Proceed</button>';
+		root.innerHTML = '<span id="first">Return date</span><input aria-labelledby="first"><button aria-label="Accept terms">Proceed</button>';
 		for (const scope of [document, root]) {
 			scope.querySelector('button').onclick = () => document.title += scope === document ? 'main' : 'shadow';
 		}
 	`);
 	const snapshot = await page.snapshot();
 	const fields = await page.form();
-	assert.deepEqual(snapshot.refs.map(r => r.name), ["PIN", "Booking date", "Seat class", "Confirm trip", "Previous", "Return date", "Confirm trip"]);
-	assert.deepEqual(fields.map(f => f.label), ["PIN", "Booking date", "Seat class", "Return date"]);
+	assert.deepEqual(snapshot.refs.map(r => r.name), ["PIN", "Booking date", "Seat class", "Confirm trip", "Accept terms", "Previous", "Return date", "Accept terms"]);
+	assert.deepEqual(fields.map(f => f.label), ["PIN", "Booking date", "Seat class", "Accept terms", "Return date"]);
 	assert.doesNotMatch(JSON.stringify([snapshot, fields]), /private-fixture/);
 	await assert.rejects(page.fill("private-fixture", "unexpected"), /Field not found/);
-	await assert.rejects(page.click("Confirm trip"), /Ambiguous label/);
+	await assert.rejects(page.click("Accept termsprivate-fixture"), /Element not found/);
+	await assert.rejects(page.click("Accept terms"), /Ambiguous label/);
+	assert.equal(await page.eval("document.getElementById('consent').checked"), false);
 	assert.equal(await page.title(), "");
 	await page.eval("document.getElementById('host').shadowRoot.querySelector('button').remove()");
+	await page.click("Accept terms");
+	assert.equal(await page.eval("document.getElementById('consent').checked"), true);
 	await page.fill("booking DATE", "Tuesday");
 	await page.fill("Return date", "Friday");
 	await page.select("Seat class", "Business");
