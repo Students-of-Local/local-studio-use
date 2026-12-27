@@ -238,7 +238,9 @@ export interface FormField {
 }
 
 const DEEP_DOM_HELPERS = `
-const interactiveSelector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [contenteditable="true"]';
+const editorSelector = '[contenteditable=""], [contenteditable="true" i], [contenteditable="plaintext-only" i]';
+const fieldSelector = 'input, textarea, ' + editorSelector;
+const interactiveSelector = fieldSelector + ', a[href], button, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"]';
 const queryAllDeep = (root, sel) => {
 	const out = [];
 	const visit = (node) => {
@@ -487,7 +489,7 @@ export class ZeroExtPage {
 			${DEEP_DOM_HELPERS}
 			const sel = ${interactiveOnly}
 				? interactiveSelector
-				: 'h1, h2, h3, a[href], button, input, textarea, select, label, [role]';
+				: fieldSelector + ', h1, h2, h3, a[href], button, select, label, [role]';
 			const els = queryAllDeep(document, sel);
 			const refs = [];
 			const ids = globalThis.__lsuIds ??= new WeakMap();
@@ -528,9 +530,11 @@ export class ZeroExtPage {
 		return this.eval<FormField[]>(`(() => {
 			${DEEP_DOM_HELPERS}
 			const out = [];
-			for (const el of queryAllDeep(document, 'input, textarea, select')) {
+			for (const el of queryAllDeep(document, fieldSelector + ', select')) {
 				const r = el.getBoundingClientRect();
 				if (r.width < 2 || r.height < 2) continue;
+				if (getComputedStyle(el).visibility !== 'visible') continue;
+				const editor = el.matches(editorSelector) && !el.matches('input, textarea, select');
 				const ref = el.getAttribute('data-lsu-ref') || '';
 				const labelEl = findLabel(el);
 				const label = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
@@ -538,10 +542,10 @@ export class ZeroExtPage {
 				out.push({
 					ref,
 					tag: el.tagName.toLowerCase(),
-					type: el.getAttribute('type') || el.tagName.toLowerCase(),
+					type: editor ? 'contenteditable' : el.getAttribute('type') || el.tagName.toLowerCase(),
 					label,
 					name: el.getAttribute('name') || '',
-					value: el.type === 'password' ? '' : el.value || '',
+					value: el.type === 'password' ? '' : editor ? el.textContent : el.value || '',
 					required: Boolean(el.required),
 					options,
 				});
@@ -627,21 +631,36 @@ export class ZeroExtPage {
 				try {
 					const matches = queryAllDeep(document, t);
 					if (matches.length > 1) return {ok:false, err:'Ambiguous selector'};
-					el = matches[0];
+					if (matches[0]?.matches(fieldSelector)) el = matches[0];
 				} catch {}
 			}
 			if (!el) {
 				const needle = t.toLowerCase();
-				for (const inp of queryAllDeep(document, 'input, textarea, [contenteditable="true"]')) {
+				for (const inp of queryAllDeep(document, fieldSelector)) {
 					const lbl = findLabel(inp)?.innerText;
 					const hay = [labelledBy(inp), lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous field'}; el = inp; }
 				}
 			}
 			if (!el) return { ok: false, err: 'Field not found: ' + t };
-			if (el.matches(':disabled, [aria-disabled=true]') || el.readOnly || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return {ok:false,err:'Field is unavailable'};
+			const editor = !el.matches('input, textarea');
+			const unavailable = () => {
+				if (!el.isConnected || el.ownerDocument !== document || !el.matches(fieldSelector) ||
+					el.readOnly || el.matches(':disabled') || !el.getClientRects().length ||
+					getComputedStyle(el).visibility !== 'visible') return true;
+				for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host) {
+					if (node.matches('[inert], [aria-disabled="true" i], [aria-readonly="true" i]')) return true;
+				}
+				// Replacing a whole editor must not remove protected islands or nested controls.
+				return editor && (!el.isContentEditable || el.querySelector('[contenteditable], [inert], [aria-readonly="true" i], [aria-disabled="true" i], input, textarea, select, button'));
+			};
+			if (unavailable()) return {ok:false,err:'Field is unavailable'};
 			el.focus();
-			if (el.isContentEditable) {
+			if (unavailable()) return {ok:false,err:'Field is unavailable after focus'};
+			const edit = { bubbles:true, composed:true, inputType:'insertReplacementText', data:val };
+			if (editor) {
+				if (!el.dispatchEvent(new InputEvent('beforeinput', {...edit, cancelable:true}))) return {ok:false,err:'Edit canceled by the page'};
+				if (unavailable()) return {ok:false,err:'Field is unavailable after beforeinput'};
 				el.textContent = val;
 			} else {
 				const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -649,9 +668,9 @@ export class ZeroExtPage {
 				if (setter) setter.call(el, val);
 				else el.value = val;
 			}
-			el.dispatchEvent(new Event('input', { bubbles: true }));
+			el.dispatchEvent(editor ? new InputEvent('input', edit) : new Event('input', { bubbles:true, composed:true }));
 			el.dispatchEvent(new Event('change', { bubbles: true }));
-			return { ok: true, desc: el.name || el.getAttribute('aria-label') || t, value: el.type === 'password' ? '' : el.isContentEditable ? el.textContent : el.value };
+			return { ok: true, desc: el.name || el.getAttribute('aria-label') || t, value: el.type === 'password' ? '' : editor ? el.textContent : el.value };
 		})()`);
 		if (!res.ok) throw new Error(res.err ?? `Could not fill ${target}`);
 		return { filled: res.desc ?? target, value: res.value ?? value };

@@ -1122,3 +1122,101 @@ test("temporary profile cleanup retries late writers only and reports exhaustion
 		assert.equal(attempts, expected);
 	}
 });
+
+test("editor fields use labels, refs and cancellable plain text edits across shadow roots", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	await page.eval(`
+		document.body.innerHTML = '<div contenteditable aria-label="Heading"><span>Old</span></div>' +
+			'<div contenteditable="plaintext-only" aria-label="Body">Draft</div><div id="host"></div>';
+		const root = document.querySelector('#host').attachShadow({mode:'open'});
+		root.innerHTML = '<span id="name">Intro</span><div aria-labelledby="name" contenteditable="TrUe">First</div>';
+		document.addEventListener('input', e => { if (e.target.id === 'host') document.title = root.querySelector('div').textContent });
+	`);
+	assert.deepEqual((await page.snapshot()).refs.map(r => r.name), ["Heading", "Body", "Intro"]);
+	const fields = await page.form();
+	assert.deepEqual(fields.map(f => [f.label, f.value]), [["Heading", "Old"], ["Body", "Draft"], ["Intro", "First"]]);
+	const text = "First line\n<b>literal</b>";
+	await page.fill("Body", text);
+	await page.fill("Heading", "Title");
+	await page.fill(fields[2].ref, "Summary");
+	assert.equal(await page.title(), "Summary");
+	assert.equal(await page.eval("document.querySelector('[aria-label=Body]').childElementCount"), 0);
+	assert.deepEqual((await page.form()).map(f => f.value), ["Title", text, "Summary"]);
+	await page.eval(`document.body.innerHTML += '<div contenteditable aria-label="Body">Other</div>'`);
+	await assert.rejects(page.fill("Body", "wrong"), /Ambiguous/);
+	await assert.rejects(page.fill(fields[0].ref, "wrong"), /Stale/);
+});
+
+test("a blocked or replaced editor never reports a successful write", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	for (const attrs of [
+		'contenteditable="false"', 'contenteditable hidden', 'contenteditable inert', 'contenteditable aria-readonly="true"',
+		'contenteditable onbeforeinput="event.preventDefault()"',
+		'contenteditable onbeforeinput="this.replaceWith(this.cloneNode(true))"', 'contenteditable onbeforeinput="this.contentEditable=false"',
+	]) {
+		await page.eval(`document.body.innerHTML = '<div id="draft" ${attrs}>Old</div>'`);
+		await assert.rejects(page.fill("#draft", "wrong"), /unavailable|canceled|not found/i, attrs);
+		assert.equal(await page.eval("document.querySelector('#draft').textContent"), "Old");
+	}
+	// Private background tabs can suppress focus events. Replace during the actual focus() call.
+	await page.eval(`
+		document.body.innerHTML = '<div id="draft" contenteditable>Old</div>';
+		document.querySelector('#draft').focus = function () { this.replaceWith(this.cloneNode(true)) };
+	`);
+	await assert.rejects(page.fill("#draft", "wrong"), /unavailable after focus/);
+	assert.equal(await page.eval("document.querySelector('#draft').textContent"), "Old");
+	await page.eval(`document.body.innerHTML = '<div id="draft" contenteditable><span contenteditable="false">Keep</span></div>'`);
+	await assert.rejects(page.fill("#draft", "wrong"), /unavailable/);
+	assert.equal(await page.eval("document.querySelector('#draft span').textContent"), "Keep");
+});
+
+test("the documented repl file saves a draft once and verifies persistence after a failed save", async t => {
+	const { findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const dir = mkdtempSync(join(tmpdir(), "lsu-edit-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "draft.js");
+	const guide = readFileSync(join(here, "..", "README.md"), "utf8");
+	writeFileSync(file, guide.split("<!-- draft.js -->\n```js\n")[1].split("\n```")[0]);
+	let saved = "Draft";
+	let attempts = 0;
+	const server = createServer(async (req, res) => {
+		res.setHeader("Cache-Control", "no-store");
+		if (req.url !== "/draft") return res.writeHead(404).end();
+		if (req.method === "POST") {
+			let value = "";
+			for await (const chunk of req.setEncoding("utf8")) value += chunk;
+			if (++attempts === 1) return res.writeHead(503).end();
+			saved = value;
+			return res.writeHead(204).end();
+		}
+		res.setHeader("Content-Type", "text/html; charset=utf-8");
+		res.end(`<div contenteditable="plaintext-only" aria-label="Body"></div><button>Save draft</button>
+			<script>
+			const editor = document.querySelector("div");
+			editor.textContent = ${JSON.stringify(saved).replaceAll("<", "\\u003c")};
+			document.querySelector("button").onclick = async () => {
+				const response = await fetch("/draft", {method:"POST", body:editor.textContent});
+				document.body.dataset.status = response.ok ? "saved" : "error";
+			};
+			</script>`);
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const env = { DRAFT_URL: `http://127.0.0.1:${server.address().port}/draft`, DRAFT_TEXT: "It's <b>plain</b> text.\nSecond line." };
+	const run = async () => JSON.parse((await runCli(["repl", "--json", "--timeout", "15000", "-f", file], env)).stdout).result;
+	await assert.rejects(run(), /Save failed/);
+	assert.equal(saved, "Draft");
+	assert.equal(await run(), "Saved and verified");
+	assert.equal(saved, env.DRAFT_TEXT);
+	assert.equal(await run(), "Already saved");
+	assert.equal(attempts, 2);
+});
