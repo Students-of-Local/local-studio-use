@@ -815,3 +815,43 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	const help = await runCli(["grant", "--help"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands });
 	assert.match(help.stdout, /lsu grant screen-recording ssh/);
 });
+
+test("ARIA names work across snapshots, forms and actions without crossing shadow roots", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	const markup = `
+		<span id="when" hidden>date</span><span id="first"> Booking </span>
+		<input id="pin" type="password" value="private-fixture" aria-label="PIN" aria-labelledby="missing">
+		<input id="date" aria-label="Fallback" aria-labelledby="first missing pin when first">
+		<span id="seat"> Seat   class </span>
+		<select aria-labelledby="seat"><option>Economy</option><option>Business</option></select>
+		<span id="action">Confirm trip</span><button aria-labelledby="action">Go</button>
+		<li role="button" value="2" aria-label="Previous"></li><div id="host"></div>`;
+	await page.eval(`
+		document.body.innerHTML = ${JSON.stringify(markup)};
+		const root = document.getElementById('host').attachShadow({mode: 'open'});
+		root.innerHTML = '<span id="first">Return date</span><input aria-labelledby="first"><button aria-label="Confirm trip">Proceed</button>';
+		for (const scope of [document, root]) {
+			scope.querySelector('button').onclick = () => document.title += scope === document ? 'main' : 'shadow';
+		}
+	`);
+	const snapshot = await page.snapshot();
+	const fields = await page.form();
+	assert.deepEqual(snapshot.refs.map(r => r.name), ["PIN", "Booking date", "Seat class", "Confirm trip", "Previous", "Return date", "Confirm trip"]);
+	assert.deepEqual(fields.map(f => f.label), ["PIN", "Booking date", "Seat class", "Return date"]);
+	assert.doesNotMatch(JSON.stringify([snapshot, fields]), /private-fixture/);
+	await assert.rejects(page.fill("private-fixture", "unexpected"), /Field not found/);
+	await assert.rejects(page.click("Confirm trip"), /Ambiguous label/);
+	assert.equal(await page.title(), "");
+	await page.eval("document.getElementById('host').shadowRoot.querySelector('button').remove()");
+	await page.fill("booking DATE", "Tuesday");
+	await page.fill("Return date", "Friday");
+	await page.select("Seat class", "Business");
+	await page.click("Confirm trip");
+	assert.equal(await page.title(), "main");
+	assert.deepEqual(await page.eval(`[document.querySelector('#date').value, document.querySelector('select').value,
+		document.querySelector('#host').shadowRoot.querySelector('input').value]`), ["Tuesday", "Business", "Friday"]);
+});

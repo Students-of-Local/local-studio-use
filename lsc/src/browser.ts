@@ -237,6 +237,18 @@ const queryAllDeep = (root, sel) => {
 	visit(root);
 	return out;
 };
+const labelledBy = (el) => {
+	const ids = el.getAttribute('aria-labelledby')?.trim();
+	if (!ids) return '';
+	const root = el.getRootNode();
+	const parts = [];
+	for (const id of new Set(ids.split(/\\s+/))) {
+		const label = root.getElementById(id);
+		if (!label || label.matches('input, textarea, select, script, style')) continue;
+		parts.push(label.innerText ?? label.textContent ?? '');
+	}
+	return parts.join(' ').replace(/\\s+/g, ' ').trim();
+};
 const findLabel = (el) => {
 	const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
 	const byFor = el.id && root && typeof root.querySelector === 'function'
@@ -349,7 +361,7 @@ export class ZeroExtPage {
 				el.setAttribute('data-lsu-ref', ref);
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
 				const labelEl = findLabel(el);
-				const name = (el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+				const name = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 				const val = (el.type !== 'password' && 'value' in el && typeof el.value === 'string' && el.value) ? el.value.slice(0, 120) : undefined;
 				refs.push({ ref, role, name, value: val });
 			}
@@ -378,7 +390,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				const ref = el.getAttribute('data-lsu-ref') || '';
 				const labelEl = findLabel(el);
-				const label = (el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
+				const label = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.getAttribute('placeholder') || el.name || '').replace(/\\s+/g, ' ').trim();
 				const options = el.tagName === 'SELECT' ? [...el.options].map(o => o.textContent.trim()) : undefined;
 				out.push({
 					ref,
@@ -434,7 +446,11 @@ export class ZeroExtPage {
 			if (!el) {
 				const needle = t.toLowerCase();
 				const cands = queryAllDeep(document, 'button, a, [role="button"], [role="link"], [role="tab"], input[type="submit"], input[type="button"], label');
-				const matching = cands.filter(e => (e.innerText || e.getAttribute('aria-label') || e.value || '').trim().toLowerCase() === needle);
+				const matching = cands.filter(e => {
+					const aria = e.getAttribute('aria-label');
+					return [labelledBy(e), aria, e.innerText || aria || e.value]
+						.some(name => typeof name === 'string' && name.trim().toLowerCase() === needle);
+				});
 				if (matching.length > 1) return {ok:false, err:'Ambiguous label'};
 				el = matching[0];
 			}
@@ -469,7 +485,7 @@ export class ZeroExtPage {
 				const needle = t.toLowerCase();
 				for (const inp of queryAllDeep(document, 'input, textarea, [contenteditable="true"]')) {
 					const lbl = findLabel(inp)?.innerText;
-					const hay = [lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					const hay = [labelledBy(inp), lbl, inp.getAttribute('aria-label'), inp.getAttribute('placeholder'), inp.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous field'}; el = inp; }
 				}
 			}
@@ -521,7 +537,7 @@ export class ZeroExtPage {
 				const needle = t.toLowerCase();
 				for (const sel of queryAllDeep(document, 'select')) {
 					const lbl = findLabel(sel)?.innerText;
-					const hay = [lbl, sel.getAttribute('aria-label'), sel.name].filter(Boolean).map(v=>v.trim().toLowerCase());
+					const hay = [labelledBy(sel), lbl, sel.getAttribute('aria-label'), sel.name].filter(Boolean).map(v=>v.trim().toLowerCase());
 					if (hay.includes(needle)) { if(el) return {ok:false, err:'Ambiguous select'}; el = sel; }
 				}
 			}

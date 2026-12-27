@@ -5,6 +5,9 @@
 ### Added
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
+### Fixed
+- Browser tools can now find and use controls named by other text on the page with aria-labelledby.
+
 ## [1.4.2] - 2026-12-12
 
 ### Added
