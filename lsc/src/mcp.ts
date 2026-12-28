@@ -1,6 +1,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { BrowserGate, drive, parseRun } from "./browser-run.ts";
 import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
 import {
 	COMPUTER_INSTRUCTION,
@@ -24,6 +25,20 @@ export interface McpOptions {
 }
 
 const BROWSE_TOOLS = [
+	{
+		name: "browse_run",
+		description: 'Run approved steps on one document. Example: ["fill","Title","Draft","click","Save","wait","Saved","read","#status"]. Use labels for actions, literal visible text for wait and a simple #id for read. Check done before retrying.',
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Existing tab ID from browse_open." },
+				url: { type: "string", description: "Approved HTTP(S) URL. Checks the origin without navigating." },
+				steps: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 96 },
+			},
+			required: ["tab", "url", "steps"],
+			additionalProperties: false,
+		},
+	},
 	{
 		name: "browse_open",
 		description: "Open a URL in a zero-extension background browser tab and return its tab id, url, and title.",
@@ -248,6 +263,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 
 	const computer = includeComputer ? new LocalComputer(undefined, opts.connector) : undefined;
 	const permissionGuide = computer && !opts.connector && process.platform === "darwin";
+	const browserGate = new BrowserGate();
 	const browser = includeBrowse ? new ZeroExtBrowser() : undefined;
 
 	const server = new Server(
@@ -330,9 +346,17 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 		}
 
 		if (browser && name.startsWith("browse_")) {
+			let leave: (() => void) | undefined;
 			try {
 				validateBrowse(name, args);
+				leave = browserGate.enter(name === "browse_run");
 				switch (name) {
+					case "browse_run": {
+						const plan = parseRun(String(args.url), args.steps as string[]);
+						const page = await browser.connectTab(String(args.tab));
+						const result = await drive(page, plan, false, extra.signal, browserGate.stop);
+						return { isError: !result.ok, content: [{ type: "text", text: wrapUntrusted(capJson(result)) }] };
+					}
 					case "browse_open": {
 						const page = await browser.openTab(String(args.url ?? "about:blank"), false, extra.signal);
 						try {
@@ -453,6 +477,8 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 					content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
 					isError: true,
 				};
+			} finally {
+				leave?.();
 			}
 		}
 

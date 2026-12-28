@@ -353,12 +353,15 @@ export class ZeroExtPage {
 	private lastSnapLines: string[] = [];
 	private nextRef = 0;
 	private navigation = 0;
+	private readonly actionWorld = "lsu-actions-" + randomBytes(12).toString("hex");
+	private actionContext?: { id: number; uniqueId: string };
 
 	constructor(
 		public readonly targetId: string,
 		private readonly cdp: CdpClient,
 
 		private readonly closeFn: () => Promise<void>,
+		private readonly batch?: { uniqueContextId: string; origin: string; check(): void; stop(): void },
 	) {}
 
 	async init(): Promise<void> {
@@ -368,12 +371,70 @@ export class ZeroExtPage {
 		]);
 	}
 
-	async eval<T = unknown>(expression: string): Promise<T> {
+	/** Give one batch a document-specific execution context. Never fall through to a new page. */
+	async inDocument(address: URL, navigate: boolean, signal: AbortSignal, stop: () => void,
+		run: (doc: ZeroExtPage) => Promise<void>): Promise<void> {
+		let changed = false, locked = !navigate;
+		const off = this.cdp.onEvent((event, params) => {
+			if (event === "Page.windowOpen") {
+				changed = true;
+				stop();
+			}
+			if (event === "Runtime.executionContextCreated") {
+				const ctx = params.context as { id: number; name: string; uniqueId: string };
+				if (ctx.name === this.actionWorld) this.actionContext = ctx;
+			}
+			if (event === "Page.frameNavigated" && !(params.frame as {parentId?: string}).parentId && locked) changed = true;
+			if (params.frameId !== this.targetId) return;
+			if (event === "Page.frameStartedNavigating" && locked && params.navigationType !== "sameDocument") changed = true;
+			if (event === "Network.requestWillBeSent" && params.type === "Document") {
+				const url = (params.request as {url: string}).url;
+				if (locked || !URL.canParse(url) || new URL(url).origin !== address.origin) changed = true;
+			}
+		});
+		const check = () => {
+			signal.throwIfAborted();
+			if (changed) throw new Error("Document changed");
+		};
+		try {
+			await this.cdp.send("Network.enable");
+			check();
+			if (navigate) await this.goto(address.href);
+			locked = true;
+			check();
+			const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
+				"Page.createIsolatedWorld", { frameId: this.targetId, worldName: this.actionWorld },
+			);
+			if (!this.actionContext?.uniqueId || executionContextId !== this.actionContext.id) throw new Error("Document changed");
+			const uniqueContextId = this.actionContext.uniqueId;
+			const bound = new ZeroExtPage(this.targetId, this.cdp, this.closeFn, {
+				uniqueContextId, origin: address.origin, check, stop,
+			});
+			await run(bound);
+			check();
+		} finally {
+			await this.cdp.send("Network.disable").catch(() => {});
+			off();
+			check();
+		}
+	}
+
+	async eval<T = unknown>(expression: string, timeoutMs?: number): Promise<T> {
+		const guard = this.batch;
+		guard?.check();
 		const res = await this.cdp.send<{ result?: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>("Runtime.evaluate", {
-			expression,
+			uniqueContextId: guard?.uniqueContextId,
+			expression: guard ? `(() => {
+				if (location.origin !== ${JSON.stringify(guard.origin)}) throw Error("Document changed");
+				return (${expression});
+			})()` : expression,
 			returnByValue: true,
 			awaitPromise: true,
+		}, timeoutMs).catch(error => {
+			guard?.stop();
+			throw error;
 		});
+		guard?.check();
 		if (res.exceptionDetails) {
 			throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "page evaluation failed");
 		}
