@@ -15,6 +15,17 @@ node dist/index.js doctor
 
 Use `node dist/index.js` in place of `lsu` when running from source. On macOS and Linux, discovery prefers Ardia when its application or native engine is installed. Otherwise it uses the next Chromium browser listed by `lsu doctor`. Set `LSU_BROWSER_BIN` (or `LSC_BROWSER_BIN`) to choose a browser executable explicitly. Use the app binary on macOS, not the automation CLI. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LSU_HELPER_BIN` (or `LOCAL_STUDIO_COMPUTER_BIN`) to select a specific build.
 
+## Choose desktop access before starting
+
+**Local LSU defaults to Full Access (YOLO)** with a matching Linux or macOS helper and no saved policy. This applies to desktop commands, the REPL and local stdio MCP. Agents can use personal windows and launch apps outside the restricted workspace. Run only trusted scripts and MCP clients. OS permissions, background input checks and app restrictions still apply. Remote connectors stay capped at Default.
+
+To limit access before the first call, choose `default` for restricted apps and workspaces or `read_only` to prevent edits.
+
+- Linux reads `hands.json` under `LOCAL_STUDIO_BROWSER_DIR`, otherwise `$LOCAL_STUDIO_DATA_DIR/browser` or `~/.local-studio/browser`. Create the folder if needed. A new file can contain `{"access":"read_only"}`. In an existing file, edit just the `access` field and keep the app list.
+- On macOS, run `defaults write local-studio-computer agentAccessMode read_only`. To choose another mode, replace `read_only` with `default` or `full`.
+
+Use `full` to restore Full Access. Run `lsu windows` and check `data.access` after a change. Older helpers can retain their previous mode. A missing access field does not confirm Full. Local LSU opens private browser tabs without a site prompt. Desktop Read Only does not restrict browser scripts.
+
 ## Pick a fast route
 
 Keep the user's requested route and check approval for the action, account and target. Use only tools with the required access and authentication. For a local repository, one CLI command can show every changed file. For a hosted project, a connected MCP tool can return the same information without a checkout. Choose the faster complete operation, including verification. Stop at a denial or sign-in prompt. Check the current value before retrying a write with an uncertain outcome.

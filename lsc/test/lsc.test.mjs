@@ -140,10 +140,38 @@ test("lsc repl runs computer use calls and hands/stop against helper", async () 
 	assert.equal(parsed.result.stopped, true);
 });
 
-for (const connector of [true, false]) test("lsc mcp native access and tool surface, connector=" + connector, async () => {
+function accessHelper(t) {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-access-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const helper = join(dir, "access.mjs");
+	writeFileSync(helper, readFileSync(fakeHands, "utf8").replace(
+		'const mode = process.env.FAKE_HANDS_ACCESS ?? "full";',
+		`const marker = process.env.LSU_LOCAL_DEFAULT_ACCESS;
+		if (connector && marker !== undefined) throw Error("local policy leaked to connector");
+		const mode = process.env.FAKE_HANDS_ACCESS ?? marker ?? "default";`,
+	));
+	return helper;
+}
+
+test("only a local LSU launch requests Full and the helper still decides access", async t => {
+	const env = { LSU_HELPER_BIN: accessHelper(t), LSU_LOCAL_DEFAULT_ACCESS: undefined, FAKE_HANDS_ACCESS: undefined };
+	const windows = async extra => JSON.parse((await runCli(["windows"], {...env, ...extra})).stdout).data;
+	assert.equal((await windows()).access, "full");
+	for (const access of ["read_only", "default"]) {
+		assert.equal((await windows({FAKE_HANDS_ACCESS:access})).access, access);
+	}
+	const code = "return [(await windows()).data.access, process.env.LSU_LOCAL_DEFAULT_ACCESS ?? null]";
+	assert.deepEqual(JSON.parse((await runCli(["repl","--json","-e",code],env)).stdout).result, ["full",null]);
+	const older = join(dirname(env.LSU_HELPER_BIN), "older.mjs");
+	writeFileSync(older, readFileSync(fakeHands, "utf8").replace("access, windows: []", "windows: []"));
+	const unconfirmed = await windows({LSU_HELPER_BIN:older});
+	assert.equal(unconfirmed.access, undefined);
+});
+
+for (const connector of [true, false]) test("lsc mcp native access and tool surface, connector=" + connector, async t => {
 	const child = spawn(process.execPath, [cliBin, "mcp", ...(connector ? ["--connector"] : [])], {
 		stdio: ["pipe", "pipe", "pipe"],
-		env: { ...process.env, LOCAL_STUDIO_COMPUTER_BIN: fakeHands },
+		env: { ...process.env, LSU_HELPER_BIN: accessHelper(t), FAKE_HANDS_ACCESS: undefined, LSU_LOCAL_DEFAULT_ACCESS: connector ? "full" : undefined },
 	});
 	const lines = [];
 	const waiters = [];
@@ -204,10 +232,10 @@ for (const connector of [true, false]) test("lsc mcp native access and tool surf
 		assert.ok(names.includes("computer_stop"), "includes computer_stop");
 		assert.ok(names.includes("computer_windows"), "includes computer_windows");
 		assert.ok(names.includes("computer_wait_for"), "includes computer_wait_for");
+		send({jsonrpc:"2.0", id:4, method:"tools/call", params:{name:"computer_windows",arguments:{}}});
+		assert.equal(JSON.parse((await nextMsg(4)).result.content[0].text).data.access, connector ? "default" : "full");
 		if (connector) {
 			assert.equal(names.some(n => n.startsWith("browse_") || n === "computer_close"), false);
-			send({jsonrpc:"2.0", id:4, method:"tools/call", params:{name:"computer_windows",arguments:{}}});
-			assert.equal(JSON.parse((await nextMsg(4)).result.content[0].text).data.access, "default");
 			return;
 		}
 		assert.ok(names.includes("browse_open"), "includes browse_open");

@@ -19,6 +19,13 @@ function helpText(): string {
 Background computer use and zero-extension browser control for agents.
 Private headless tabs. Zero browser extensions.
 
+Local desktop default: Full Access (YOLO) on supported helpers. Agents can use personal
+windows and launch unconfined apps. Check the effective access with lsu windows.
+To restrict access first, set access to read_only or default in hands.json
+(usually ~/.local-studio/browser/hands.json on Linux). On macOS, run
+  defaults write local-studio-computer agentAccessMode read_only
+Connectors are capped at Default. OS permissions still apply.
+
 ${ROUTE_GUIDE}
 
 ${c.bold("Core commands:")}

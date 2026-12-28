@@ -500,7 +500,9 @@ export class ComputerClient {
 		const isScript = /\.[mc]?js$/i.test(helper);
 		this.child = spawn(isScript ? process.execPath : helper, isScript ? [helper, ...args] : args, {
 			stdio: ["pipe", "pipe", "pipe"],
-			env: mode === "connector" ? connectorHelperEnv() : process.env,
+			// Only the standalone local launch requests this fallback. Native settings
+			// stay authoritative and connectors receive only their allowlisted environment.
+			env: mode === "connector" ? connectorHelperEnv() : { ...process.env, LSU_LOCAL_DEFAULT_ACCESS: "full" },
 		});
 		if (mode === "local") {
 			this.child.unref();

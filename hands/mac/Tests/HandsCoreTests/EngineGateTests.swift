@@ -33,6 +33,65 @@ final class EngineGateTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    func testLocalPreferencesRequireConfirmedAbsenceAndRereadBothSources() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("local-studio-computer.plist")
+        var live: Any?
+        let mode = SavedAccessMode(localUse: true) { SavedAccessMode.preference(at: file, current: live) }
+        XCTAssertEqual(mode.current, .full)
+        try Data("broken".utf8).write(to: file)
+        XCTAssertEqual(mode.current, .readOnly)
+        func write(_ value: Any) throws {
+            try PropertyListSerialization.data(fromPropertyList: [AgentAccessMode.defaultsKey: value],
+                                               format: .binary, options: 0).write(to: file, options: .atomic)
+        }
+        try write("read_only")
+        XCTAssertEqual(mode.current, .readOnly)
+        live = "full"
+        XCTAssertEqual(mode.current, .readOnly)
+        try write("full")
+        XCTAssertEqual(mode.current, .full)
+        live = "default"
+        XCTAssertEqual(mode.current, .standard)
+        live = nil
+        try write(false)
+        XCTAssertEqual(mode.current, .readOnly)
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: dir.appendingPathComponent("missing"))
+        XCTAssertEqual(mode.current, .readOnly)
+        try fm.removeItem(at: file)
+        try write("default")
+        let target = dir.appendingPathComponent("linked.plist")
+        try fm.moveItem(at: file, to: target)
+        try fm.createSymbolicLink(at: file, withDestinationURL: target)
+        XCTAssertEqual(mode.current, .standard)
+        try fm.removeItem(at: file)
+        try fm.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertEqual(mode.current, .readOnly)
+    }
+
+    func testLocalUseDefaultsToFullButHonorsSavedModesAndConnectorCap() {
+        var saved: String?
+        let local = SavedAccessMode(localUse: true) { saved }
+        XCTAssertEqual(local.current, .full)
+        XCTAssertEqual(local.current.forRemote, .standard)
+        saved = "read_only"
+        XCTAssertEqual(local.current, .readOnly)
+        XCTAssertEqual(local.current.forRemote, .readOnly)
+        saved = "default"
+        XCTAssertEqual(local.current, .standard)
+        saved = "full"
+        XCTAssertEqual(local.current, .full)
+        XCTAssertEqual(local.current.forRemote, .standard)
+        for invalid in ["", "FULL", "other"] {
+            saved = invalid
+            XCTAssertNotEqual(local.current, .full)
+        }
+    }
+
     func testTheSavedAccessModeIsReadOnEveryCall() {
         var saved: String?
         let mode = SavedAccessMode { saved }

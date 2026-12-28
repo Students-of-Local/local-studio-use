@@ -11,8 +11,10 @@ How it is built:
   nothing moves (`AgentWorkspace.swift`).
 - No window-manager verbs (workspaces, query, events, arrange, move, switch, focus, frame). `close` stays. A connector
   still gets `permission_denied` for every managing verb.
-- No consent sheets yet, so nothing widens access: the mode is Default, or Read Only with
-  `defaults write local-studio-computer agentAccessMode read_only`. Lending answers `needs_lend`.
+- Local LSU starts in Full Access (YOLO) unless you select a mode. Run
+  `defaults write local-studio-computer agentAccessMode read_only` to prevent desktop edits.
+  Use `default` for restricted access or `full` to restore Full Access. Direct helper launches
+  and connectors stay capped at Default. Lending answers `needs_lend`.
 
 ## Install
 
@@ -84,7 +86,7 @@ suite against the signed binary at Default and Read Only. The runner gives the h
 ## Not done yet
 
 - Developer ID signing and notarization, so a grant to the helper survives updates.
-- Consent sheets (lend, allow, Full Access). Until then lending answers `needs_lend` and Full Access can't be chosen.
+- Consent sheets for lending and app access. Until then lending answers `needs_lend`.
 - Right clicks and pop-up menus (`click` with `button: right`, `select` or `click` on a pop-up button): the menu would open
   on the person's screen, so they are refused until a window manager shows an agent workspace.
 - Copies an agent left open when its helper ends stay open, and the next helper doesn't count them as the agent's.

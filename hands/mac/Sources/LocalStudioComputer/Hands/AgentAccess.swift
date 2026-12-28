@@ -1,16 +1,22 @@
 import Foundation
 import HandsCore
 
-/// The agent access mode, read by the hands on any thread. Local Studio's helper has no Settings window and no consent
-/// sheet yet, so nothing here widens access: the saved value (`defaults write local-studio-computer agentAccessMode read_only`)
-/// can narrow it to Read Only, and anything else, Full Access included, reads as Default.
+/// Recheck the saved policy on every call so live narrowing applies to existing sessions.
 final class AgentAccess {
     static let shared = AgentAccess()
-    /// Read from the saved value on every call, so Read Only stops a helper that is already running.
-    private let saved = SavedAccessMode { UserDefaults.standard.string(forKey: AgentAccessMode.defaultsKey) }
+    private let saved: SavedAccessMode
 
     private init() {
-        if current != .standard { Trace.log("agent access at launch: \(current.rawValue) (saved)") }
+        let local = ProcessInfo.processInfo.environment["LSU_LOCAL_DEFAULT_ACCESS"] == "full"
+        let file = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences/local-studio-computer.plist")
+        saved = SavedAccessMode(localUse: local) {
+            let value = UserDefaults.standard.object(forKey: AgentAccessMode.defaultsKey)
+            if local { return SavedAccessMode.preference(at: file, current: value) }
+            guard let value else { return nil }
+            return value as? String ?? "read_only"
+        }
+        if current != .standard { Trace.log("agent access at launch: \(current.rawValue)") }
     }
 
     var current: AgentAccessMode { saved.current }

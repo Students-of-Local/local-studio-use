@@ -99,7 +99,7 @@ pub fn shots_dir() -> PathBuf {
 }
 
 /// `hands.json` in the config folder: `{"access": "read_only" | "default" | "full", "apps": ["gedit", "/opt/x/bin/y"]}`.
-/// A missing file means Default and no extra apps. A file that is there but can't be read or parsed, or whose
+/// Only standalone local LSU requests Full for an absent file. A file that can't be read or parsed, or whose
 /// `access` isn't a string, means Read Only: the person may have chosen it, and a typo or a save in progress never
 /// widens access. `problem` says why, for `windows`.
 #[derive(Clone, Debug)]
@@ -110,7 +110,47 @@ pub struct Settings {
 }
 
 pub fn settings() -> Settings {
-    parse_settings(fs::read_to_string(config_dir().join("hands.json")))
+    let local = env("LSU_LOCAL_DEFAULT_ACCESS").as_deref() == Some("full");
+    if local {
+        // A minimal stdio environment may omit HOME. Never consider the
+        // direct helper's fallback under / an unconfigured user profile.
+        let root = ["LOCAL_STUDIO_BROWSER_DIR", "LOCAL_STUDIO_DATA_DIR", "HOME"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|value| !value.is_empty());
+        if root.as_deref().and_then(std::ffi::OsStr::to_str).is_none() {
+            return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+    }
+    settings_at(&config_dir().join("hands.json"), local)
+}
+
+fn settings_at(path: &std::path::Path, local_use: bool) -> Settings {
+    let read = fs::read_to_string(path);
+    if local_use && matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        // Honor an explicit policy at a relative path, but its absence
+        // may only reflect a different working directory.
+        if !path.is_absolute() {
+            return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        // A dangling link also gives ENOENT. Require a genuinely absent file
+        // beneath an existing directory, even on a fresh install with no config dir.
+        for ancestor in path.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(_) if ancestor != path && ancestor.is_dir() => {
+                    return Settings {
+                        mode: Mode::Full,
+                        apps: vec![],
+                        problem: None,
+                    };
+                }
+                _ => break,
+            }
+        }
+        return parse_settings(Err(std::io::ErrorKind::PermissionDenied.into()));
+    }
+    parse_settings(read)
 }
 
 pub fn parse_settings(read: std::io::Result<String>) -> Settings {
@@ -276,6 +316,96 @@ mod tests {
 
     fn read(t: &str) -> std::io::Result<String> {
         Ok(t.to_string())
+    }
+
+    #[test]
+    fn missing_home_and_relative_settings() {
+        if let Ok(expected) = std::env::var("LSU_TEST_EXPECT_ACCESS") {
+            assert_eq!(format!("{:?}", settings().mode), expected);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lsu-relative-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let run = |name: &str, expected: &str| {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(&dir)
+                .env_remove("HOME")
+                .env_remove("USERPROFILE")
+                .env_remove("LOCAL_STUDIO_BROWSER_DIR")
+                .env_remove("LOCAL_STUDIO_DATA_DIR")
+                .env(name, ".")
+                .env("LSU_TEST_EXPECT_ACCESS", expected)
+                .env("LSU_LOCAL_DEFAULT_ACCESS", "full")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+        };
+        run("LSU_TEST_NO_HOME", "ReadOnly");
+        fs::create_dir(dir.join("browser")).unwrap();
+        for (name, path) in [
+            ("LOCAL_STUDIO_BROWSER_DIR", dir.join("hands.json")),
+            ("LOCAL_STUDIO_DATA_DIR", dir.join("browser/hands.json")),
+        ] {
+            run(name, "ReadOnly");
+            for (saved, expected) in [
+                ("full", "Full"),
+                ("default", "Default"),
+                ("read_only", "ReadOnly"),
+            ] {
+                fs::write(&path, format!(r#"{{"access":"{saved}"}}"#)).unwrap();
+                run(name, expected);
+            }
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir.join("browser")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_local_use_defaults_to_full_and_rereads_saved_restrictions() {
+        let dir = std::env::temp_dir().join(format!("lsu-settings-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("hands.json");
+        let current = || settings_at(&path, true).mode;
+        assert_eq!(settings_at(&path, false).mode, Mode::Default);
+        assert_eq!(current(), Mode::Full);
+        assert_eq!(current().for_remote(), Mode::Default);
+        for (saved, expected) in [
+            (r#"{"access":"read_only"}"#, Mode::ReadOnly),
+            (r#"{"access":"default"}"#, Mode::Default),
+            (r#"{"access":"full"}"#, Mode::Full),
+            (r#"{"apps":["editor"]}"#, Mode::Default),
+            (r#"{"access":"bad"}"#, Mode::Default),
+            (r#"{"access":false}"#, Mode::ReadOnly),
+            ("{", Mode::ReadOnly),
+        ] {
+            fs::write(&path, saved).unwrap();
+            assert_eq!(current(), expected);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(current(), Mode::ReadOnly);
+        fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();
+        assert_eq!(current(), Mode::ReadOnly);
+        assert_eq!(settings_at(&path.join("file"), true).mode, Mode::ReadOnly);
+        fs::remove_file(&path).unwrap();
+        let link = dir.join("linked-config");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(settings_at(&link.join("hands.json"), true).mode, Mode::Full);
+        fs::write(&path, r#"{"access":"read_only"}"#).unwrap();
+        assert_eq!(
+            settings_at(&link.join("hands.json"), true).mode,
+            Mode::ReadOnly
+        );
+        fs::remove_file(link).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

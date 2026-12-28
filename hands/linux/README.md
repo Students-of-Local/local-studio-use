@@ -40,8 +40,10 @@ The person's access mode and app list live in `hands.json` in the Local Studio h
 { "access": "default", "apps": ["gnome-text-editor", "/home/me/bin/tool"] }
 ```
 
-- `access`: `read_only`, `default` (the default, and what any other value reads as) or `full`. A connector
-  (`--connector`) never gets more than `default`.
+- Choose `read_only`, `default` or `full`. With no file, local LSU starts in Full Access (YOLO).
+  Launching the helper directly still starts in Default. A file with no access field or an unknown
+  string keeps Default. A connector (`--connector`) never gets more than Default.
+  Use `lsu windows` to check the effective mode before sending input.
 - Under `default`, an agent may use windows on the agent workspace and windows of processes an agent started, and may
   start editors, calculators and viewers (`DEFAULT_APPS` in `src/engine.rs`, by command or desktop file, never by a
   path) plus the apps in `apps`. The person's own windows are `outside_agent_workspace`, and so are those of an app
@@ -65,7 +67,7 @@ The person's access mode and app list live in `hands.json` in the Local Studio h
   with the accessibility bus passed by address. Most editors and viewers run one copy per session bus, so the person's
   own later launch of the same app starts their own copy instead of opening in the agent's.
 - A `hands.json` that is there but can't be read or parsed means Read Only until it is fixed, and `windows` says why
-  (`settings_problem`). A missing file means Default.
+  (`settings_problem`). Relative overrides honor existing settings. A missing relative file or unknown settings location means Read Only.
 - `lend` and `return` answer `needs_lend`: Linux has no lend sheet yet.
 
 An action on an app the person is using (its window has focus) waits up to `wait` seconds, then answers `in_use`.
