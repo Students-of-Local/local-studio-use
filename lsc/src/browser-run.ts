@@ -27,7 +27,8 @@ export function parseRun(url: string, tokens: string[]) {
 export class BrowserGate {
 	private active = 0;
 	private batch = false;
-	private stopped = false;
+	private halted = false;
+	get stopped() { return this.halted; }
 
 	enter(batch: boolean) {
 		if (this.stopped) throw new Error("Browser stopped. Restart this MCP session and inspect state before retrying.");
@@ -40,7 +41,7 @@ export class BrowserGate {
 		};
 	}
 
-	stop = () => { this.stopped = true; };
+	stop = () => { this.halted = true; };
 }
 
 export async function drive(page: ZeroExtPage, plan: ReturnType<typeof parseRun>, navigate: boolean,
@@ -61,9 +62,12 @@ export async function drive(page: ZeroExtPage, plan: ReturnType<typeof parseRun>
 					while (true) {
 						const remaining = Math.ceil(end - performance.now());
 						if (remaining <= 0) throw new Error("Text timed out");
-						if (await doc.eval<boolean>(`Boolean(document.body?.getClientRects().length && getComputedStyle(document.body).visibility === "visible" &&
-							document.body.innerText.includes(${text}))`, remaining)) break;
-						await delay(Math.min(40, remaining), undefined, { signal });
+						const found = await doc.eval<boolean>(`Boolean(document.documentElement?.getClientRects().length &&
+							document.documentElement.innerText.includes(${text}))`, remaining);
+						const left = end - performance.now();
+						if (left <= 0) throw new Error("Text timed out");
+						if (found) break;
+						await delay(Math.min(40, Math.ceil(left)), undefined, { signal });
 					}
 				}
 				done++;

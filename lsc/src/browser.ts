@@ -104,6 +104,8 @@ interface CdpTarget {
 
 }
 
+class TransportLoss extends Error {}
+
 class CdpConnection {
 	private ws: WebSocket;
 	private nextId = 1;
@@ -111,7 +113,7 @@ class CdpConnection {
 	private eventListeners = new Set<(method: string, params: Record<string, unknown>, sessionId?: string) => void>();
 	private closed = false;
 
-	private constructor(ws: WebSocket) {
+	private constructor(ws: WebSocket, private readonly onLoss?: () => void) {
 		this.ws = ws;
 		ws.on("message", (raw) => {
 			let msg: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: unknown; error?: { message?: string } };
@@ -134,9 +136,10 @@ class CdpConnection {
 		});
 		ws.on("close", () => {
 			this.closed = true;
+			if (this.pending.size) this.onLoss?.();
 			for (const p of this.pending.values()) {
 				clearTimeout(p.timer);
-				p.reject(new Error("CDP connection closed"));
+				p.reject(new TransportLoss("CDP connection closed"));
 			}
 			this.pending.clear();
 		});
@@ -151,7 +154,7 @@ class CdpConnection {
 		return () => this.eventListeners.delete(fn);
 	}
 
-	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
+	static connect(wsUrl: string, onLoss?: () => void, timeoutMs = 8_000): Promise<CdpConnection> {
 		return new Promise((resolve, reject) => {
 			const ws = new WebSocket(wsUrl);
 			const timer = setTimeout(() => {
@@ -160,7 +163,7 @@ class CdpConnection {
 			}, timeoutMs);
 			ws.once("open", () => {
 				clearTimeout(timer);
-				resolve(new CdpConnection(ws));
+				resolve(new CdpConnection(ws, onLoss));
 			});
 			ws.once("error", (err) => {
 				clearTimeout(timer);
@@ -170,12 +173,16 @@ class CdpConnection {
 	}
 
 	send<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000, sessionId?: string): Promise<T> {
-		if (this.closed) return Promise.reject(new Error("CDP connection closed"));
+		if (this.closed) {
+			this.onLoss?.();
+			return Promise.reject(new TransportLoss("CDP connection closed"));
+		}
 		const id = this.nextId++;
 		return new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`CDP timeout on ${method}`));
+				this.onLoss?.();
+				reject(new TransportLoss(`CDP timeout on ${method}`));
 			}, timeoutMs);
 			timer.unref?.();
 			this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
@@ -186,7 +193,8 @@ class CdpConnection {
 			} catch (err) {
 				this.pending.delete(id);
 				clearTimeout(timer);
-				reject(err instanceof Error ? err : new Error("CDP send failed"));
+				this.onLoss?.();
+				reject(new TransportLoss("CDP send failed", {cause: err}));
 			}
 		});
 	}
@@ -361,7 +369,7 @@ export class ZeroExtPage {
 		private readonly cdp: CdpClient,
 
 		private readonly closeFn: () => Promise<void>,
-		private readonly batch?: { uniqueContextId: string; origin: string; check(): void; stop(): void },
+		private readonly batch?: { uniqueContextId: string; origin: string; check(): void },
 	) {}
 
 	async init(): Promise<void> {
@@ -386,7 +394,8 @@ export class ZeroExtPage {
 			}
 			if (event === "Page.frameNavigated" && !(params.frame as {parentId?: string}).parentId && locked) changed = true;
 			if (params.frameId !== this.targetId) return;
-			if (event === "Page.frameStartedNavigating" && locked && params.navigationType !== "sameDocument") changed = true;
+			if (event === "Page.frameStartedNavigating" && locked && params.navigationType !== "sameDocument" &&
+				params.navigationType !== "historySameDocument") changed = true;
 			if (event === "Network.requestWillBeSent" && params.type === "Document") {
 				const url = (params.request as {url: string}).url;
 				if (locked || !URL.canParse(url) || new URL(url).origin !== address.origin) changed = true;
@@ -408,13 +417,21 @@ export class ZeroExtPage {
 			if (!this.actionContext?.uniqueId || executionContextId !== this.actionContext.id) throw new Error("Document changed");
 			const uniqueContextId = this.actionContext.uniqueId;
 			const bound = new ZeroExtPage(this.targetId, this.cdp, this.closeFn, {
-				uniqueContextId, origin: address.origin, check, stop,
+				uniqueContextId, origin: address.origin, check,
 			});
 			await run(bound);
 			check();
+		} catch (error) {
+			if (error instanceof TransportLoss) stop();
+			throw error;
 		} finally {
-			await this.cdp.send("Network.disable").catch(() => {});
-			off();
+			try {
+				await this.cdp.send("Network.disable");
+			} catch (error) {
+				if (error instanceof TransportLoss) { stop(); throw error; }
+			} finally {
+				off();
+			}
 			check();
 		}
 	}
@@ -430,10 +447,7 @@ export class ZeroExtPage {
 			})()` : expression,
 			returnByValue: true,
 			awaitPromise: true,
-		}, timeoutMs).catch(error => {
-			guard?.stop();
-			throw error;
-		});
+		}, timeoutMs);
 		guard?.check();
 		if (res.exceptionDetails) {
 			throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "page evaluation failed");
@@ -890,6 +904,8 @@ function navigationUrl(input: string): string {
 }
 
 export class ZeroExtBrowser {
+	constructor(private readonly onLoss?: () => void) {}
+
 	private starting?: Promise<CdpConnection>;
 	private connected?: CdpConnection;
 	private cleaning?: Promise<void>;
@@ -950,7 +966,7 @@ export class ZeroExtBrowser {
 			child.once("exit", code => {clearTimeout(timer); reject(new Error("Headless browser exited: " + code));});
 		});
 		if (this.closed) throw new Error("Browser session closed");
-		this.connected = await CdpConnection.connect(address);
+		this.connected = await CdpConnection.connect(address, this.onLoss);
 		if (this.closed || child.exitCode !== null || child.signalCode !== null) {
 			this.connected.close();
 			throw new Error("Browser exited during startup");

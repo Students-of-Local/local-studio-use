@@ -264,7 +264,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 	const computer = includeComputer ? new LocalComputer(undefined, opts.connector) : undefined;
 	const permissionGuide = computer && !opts.connector && process.platform === "darwin";
 	const browserGate = new BrowserGate();
-	const browser = includeBrowse ? new ZeroExtBrowser() : undefined;
+	const browser = includeBrowse ? new ZeroExtBrowser(browserGate.stop) : undefined;
 
 	const server = new Server(
 		{
@@ -473,10 +473,9 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 					}
 				}
 			} catch (err) {
-				return {
-					content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-					isError: true,
-				};
+				const message = browserGate.stopped ? "Browser stopped. Restart this MCP session and inspect state before retrying."
+					: err instanceof Error ? err.message : String(err);
+				return { content: [{ type: "text", text: message }], isError: true };
 			} finally {
 				leave?.();
 			}
