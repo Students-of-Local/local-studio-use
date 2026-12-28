@@ -264,7 +264,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 	const computer = includeComputer ? new LocalComputer(undefined, opts.connector) : undefined;
 	const permissionGuide = computer && !opts.connector && process.platform === "darwin";
 	const browserGate = new BrowserGate();
-	const browser = includeBrowse ? new ZeroExtBrowser(browserGate.stop) : undefined;
+	const browser = includeBrowse ? new ZeroExtBrowser(browserGate) : undefined;
 
 	const server = new Server(
 		{

@@ -62,8 +62,9 @@ export async function drive(page: ZeroExtPage, plan: ReturnType<typeof parseRun>
 					while (true) {
 						const remaining = Math.ceil(end - performance.now());
 						if (remaining <= 0) throw new Error("Text timed out");
-						const found = await doc.eval<boolean>(`Boolean(document.documentElement?.getClientRects().length &&
-							document.documentElement.innerText.includes(${text}))`, remaining);
+						const found = await doc.eval<boolean>(`Boolean(document.body &&
+							(document.body.getClientRects().length || (getComputedStyle(document.body).display === "contents" &&
+								document.documentElement.getClientRects().length)) && document.body.innerText.includes(${text}))`, remaining);
 						const left = end - performance.now();
 						if (left <= 0) throw new Error("Text timed out");
 						if (found) break;

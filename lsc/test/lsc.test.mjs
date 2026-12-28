@@ -1577,6 +1577,7 @@ test("browse run validates the whole sequence and keeps the session guarded thro
 		["click", "Save", "typo"], Array(33).fill(["click", "Save"]).flat()]) {
 		assert.throws(() => parseRun(url, tokens), /steps/);
 	}
+	assert.equal(parseRun(url, Array(32).fill(["click", "Save"]).flat()).steps.length, 32);
 	const withUser = new URL(url), withPassword = new URL(url);
 	withUser.username = "example";
 	withPassword.password = "example";
@@ -1646,7 +1647,8 @@ test("browse run edits once, checks visible text, stops at boundaries and recove
 		}
 		if (req.url === "/") visits++;
 		res.setHeader("Content-Type","text/html");
-		res.end(`<label for="subject">Title</label><input id="subject">
+		res.end(`<style>head,title {display:block} style {display:none}</style><title>SAVED</title>
+			<label for="subject">Title</label><input id="subject">
 			<button onclick="fetch('/save?title='+encodeURIComponent(subject.value)).then(r=>r.text()).then(t=>statusLine.textContent=t)">Save</button>
 			<button onclick="history.pushState({},'', '#later');history.back()">Back</button>
 			<button onclick="location.href='/next'">Next</button>
@@ -1695,6 +1697,7 @@ test("browse run edits once, checks visible text, stops at boundaries and recove
 		onSave = undefined;
 		assert.equal(code,1);
 		assert.match(out,/fresh approved session/);
+		assert.equal(parse(out).reason,"Cancelled");
 		assert.equal(saves,2);
 		assert.ok(!readdirSync(dir).some(n => n.startsWith("lsu-browser-")));
 	}
@@ -1712,6 +1715,7 @@ test("browse run edits once, checks visible text, stops at boundaries and recove
 	assert.equal(parse(partial.content[0].text).failedAt,5);
 	assert.equal(stored,"Draft");
 	assert.equal(saves,before+1);
+	// The title is visibly SAVED, but the editor body only says Saved.
 	const pending = batch(["wait","SAVED","click","Save"]);
 	const busy = await call("browse_click",{tab,target:"Save"});
 	assert.match(busy.content[0].text,/busy/);
@@ -1746,7 +1750,7 @@ test("browse run and legacy commands share transport loss and keep acknowledged 
 	const {CdpConnection,BrowserGate,ZeroExtPage,drive,parseRun} = (await import(pathToFileURL(file).href)).default;
 	for (const method of ["legacy","Network.enable","Page.createIsolatedWorld","Runtime.evaluate"]) {
 		const socket = new EventEmitter(), gate = new BrowserGate();
-		const connection = new CdpConnection(socket,gate.stop);
+		const connection = new CdpConnection(socket,gate);
 		socket.send = raw => {
 			const msg = JSON.parse(raw);
 			if (method === "legacy" || msg.method === method) return socket.emit("close");
@@ -1766,13 +1770,48 @@ test("browse run and legacy commands share transport loss and keep acknowledged 
 		for (const batch of [false,true]) assert.throws(()=>gate.enter(batch),/Restart/);
 	}
 	const socket = new EventEmitter(), gate = new BrowserGate();
-	const connection = new CdpConnection(socket,gate.stop);
+	const connection = new CdpConnection(socket,gate);
 	socket.send = raw => socket.emit("message",JSON.stringify({id:JSON.parse(raw).id,error:{message:"No matching frame"}}));
 	await assert.rejects(connection.send("Page.createIsolatedWorld"),/No matching frame/);
 	gate.enter(true)();
-	socket.send = () => {};
+	const first = gate.enter(false), second = gate.enter(false);
+	const sent = [];
+	socket.send = raw => {
+		const {id,method} = JSON.parse(raw);
+		sent.push(method);
+		if (method === "Page.navigate") socket.emit("message",JSON.stringify({id,result:{}}));
+	};
 	const keepAlive = setTimeout(()=>{},500);
-	try { await assert.rejects(connection.send("Runtime.evaluate",{},5),/timeout/); }
-	finally { clearTimeout(keepAlive); }
+	try {
+		const pending = connection.session("second").send("Page.getFrameTree", {});
+		await assert.rejects(connection.send("Runtime.evaluate",{},5),/timeout/);
+		socket.emit("message",JSON.stringify({id:2,result:{}}));
+		await pending;
+		await assert.rejects(connection.session("second").send("Page.navigate",{url:"https://example.org"}),/restart/i);
+		assert.deepEqual(sent,["Page.getFrameTree","Runtime.evaluate"]);
+	} finally { clearTimeout(keepAlive); first(); second(); }
 	assert.throws(()=>gate.enter(false),/Restart/);
+});
+
+test("cancelling while navigation samples the frame prevents a website visit", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	const controller = new AbortController(), sent = [];
+	let acknowledge;
+	const frame = new Promise(resolve => { acknowledge = resolve; });
+	let ready;
+	const requested = new Promise(resolve => { ready = resolve; });
+	const page = new ZeroExtPage("tab", {
+		onEvent: () => () => {},
+		async send(method) {
+			sent.push(method);
+			if (method === "Page.getFrameTree") { ready(); return frame; }
+			if (method === "Page.navigate") throw new Error("Unexpected visit");
+		},
+	}, async()=>{});
+	const run = page.inDocument(new URL("https://example.org"), true, controller.signal, assert.fail, assert.fail);
+	await requested;
+	controller.abort();
+	acknowledge({frameTree:{frame:{id:"tab",loaderId:"initial"}}});
+	await assert.rejects(run, {name:"AbortError"});
+	assert.deepEqual(sent,["Network.enable","Page.getFrameTree","Network.disable"]);
 });
