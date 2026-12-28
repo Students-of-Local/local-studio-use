@@ -1,6 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
+import { RUN_EXAMPLE, drive, parseRun } from "./browser-run.ts";
 import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
 import { COMMAND_NAME, ComputerClient, MCP_SERVER_NAME, findHelper, handsHowTo, runNativeGrant } from "./computer.ts";
 import { runDoctor, runSetup } from "./doctor.ts";
@@ -54,6 +55,8 @@ ${c.bold("Direct background OS computer commands:")}
   ${c.cobalt(`${COMMAND_NAME} call`)} <verb> '<json-args>'
 
 ${c.bold("Zero-extension browser commands (no Chrome extension needed):")}
+  ${c.cobalt(`${COMMAND_NAME} browse run`)} <url> ${RUN_EXAMPLE}
+      One private page. Use approved non-secret values. Stops on failure. Verify before retrying.
   ${c.cobalt(`${COMMAND_NAME} browse read`)} <url> [--selector <css>]
   ${c.cobalt(`${COMMAND_NAME} browse read-urls`)} <url1> <url2> ... [--selector <css>]
   ${c.cobalt(`${COMMAND_NAME} browse snapshot`)} <url> [--all]
@@ -126,11 +129,34 @@ async function runBrowseCommand(args: string[]): Promise<number> {
 		return 0;
 	}
 	const browser = new ZeroExtBrowser();
-	const interrupt = () => { void browser.shutdown().catch(() => {}); };
+	const controller = new AbortController();
+	const interrupt = () => {
+		controller.abort();
+		if (sub !== "run") void browser.shutdown().catch(() => {});
+	};
 	process.once("SIGINT", interrupt);
 	process.once("SIGTERM", interrupt);
 	try {
 		switch (sub) {
+			case "run": {
+				if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+					process.stdout.write(`Usage: ${COMMAND_NAME} browse run <url> ${RUN_EXAMPLE}\n` +
+						"Use fill <label> <value>, click <label>, wait <visible text> or read <#id>.\n" +
+						"Quote multiword labels. Use approved non-secret values. Verify before repeating an edit.\n");
+					return 0;
+				}
+				let plan;
+				try {
+					plan = parseRun(rest[0], rest.slice(1));
+				} catch (error) {
+					process.stderr.write(`${error instanceof Error ? error.message : "Invalid steps"}\n`);
+					return 2;
+				}
+				const result = await browser.withTab("about:blank", page =>
+					drive(page, plan, true, controller.signal, () => {}));
+				process.stdout.write(wrapUntrusted(JSON.stringify(result)) + "\n");
+				return result.ok ? 0 : 1;
+			}
 			case "read": {
 				const sel = flagValue(rest, "--selector");
 				const url = positionalArgs(rest, new Set(["--selector"]))[0];

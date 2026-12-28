@@ -1565,3 +1565,253 @@ test("timed native scripts resume on replies without waiting for the VM polling 
 		return e.code === 1 && /timed out/i.test(reply.error) && reply.logs[0] === "resumed";
 	});
 });
+test("browse run validates the whole sequence and keeps the session guarded through cancellation", async t => {
+	const folder = mkdtempSync(join(tmpdir(), "lsu-run-test-"));
+	t.after(() => rmSync(folder, { recursive: true, force: true }));
+	const file = join(folder, "driver.cjs");
+	buildSync({entryPoints: [join(here, "../src/browser-run.ts")], platform: "node", bundle: true, outfile: file});
+	const { BrowserGate, drive, parseRun } = (await import(pathToFileURL(file).href)).default;
+	const url = "https://example.org";
+	assert.match((await runCli(["browse","run","--help"])).stdout,/fill <label> <value>/);
+	for (const tokens of [[], ["click"], ["fill", "Title"], ["click", " "], ["read", "div["],
+		["click", "Save", "typo"], Array(33).fill(["click", "Save"]).flat()]) {
+		assert.throws(() => parseRun(url, tokens), /steps/);
+	}
+	assert.equal(parseRun(url, Array(32).fill(["click", "Save"]).flat()).steps.length, 32);
+	const withUser = new URL(url), withPassword = new URL(url);
+	withUser.username = "example";
+	withPassword.password = "example";
+	for (const bad of ["about:blank", withUser.href, withPassword.href, "file:///tmp"]) {
+		assert.throws(() => parseRun(bad, ["click", "ok"]), /HTTP/);
+	}
+	const gate = new BrowserGate();
+	const first = gate.enter(false), second = gate.enter(false);
+	second();
+	assert.throws(() => gate.enter(true), /busy/);
+	first();
+	const controller = new AbortController();
+	let clicks = 0, release;
+	const pending = new Promise(resolve => { release = resolve; });
+	const held = gate.enter(true);
+	const { ZeroExtPage } = await browserModule(t);
+	const simulated = evaluate => {
+		let event;
+		return new ZeroExtPage("target", {
+			onEvent: fn => { event = fn; return () => {}; },
+			async send(method, params) {
+				if (method === "Page.createIsolatedWorld") {
+					event("Runtime.executionContextCreated", {context: {name:params.worldName,id:1,uniqueId:"one"}});
+					return {executionContextId:1};
+				}
+				if (method === "Runtime.evaluate") return evaluate();
+			},
+		}, async () => {});
+	};
+	let observed;
+	const written = new Promise(resolve => { observed = resolve; });
+	const page = simulated(async () => { clicks++; observed(); await pending; return {result:{value:{ok:true}}}; });
+	const result = drive(page, parseRun(url, ["click", "Save", "click", "Again"]), false, controller.signal, gate.stop).finally(held);
+	await written;
+	assert.equal(clicks, 1);
+	controller.abort();
+	assert.throws(() => gate.enter(false), /busy/);
+	assert.throws(() => gate.enter(true), /busy/);
+	release();
+	assert.equal((await result).uncertainWrite, true);
+	assert.equal(clicks, 1);
+	gate.enter(false)();
+	const clock = t.mock.method(performance, "now", () => 100);
+	const late = simulated(() => { clock.mock.mockImplementation(() => 5101); return {result:{value:true}}; });
+	const timed = await drive(late,parseRun(url,["wait","Ready"]),false,new AbortController().signal,gate.stop);
+	clock.mock.restore();
+	assert.equal(timed.ok,false);
+	assert.match(timed.reason,/Visible text/);
+});
+
+test("browse run edits once, checks visible text, stops at boundaries and recovers on the retained tab", async t => {
+	const doctor = await runCli(["doctor", "--json"], { LOCAL_STUDIO_COMPUTER_BIN: fakeHands }).catch(e => e);
+	if (!JSON.parse(doctor.stdout).browsers?.length) return t.skip("No Chromium binary installed on this host");
+	let visits = 0, saves = 0, wrong = 0, onSave, stored;
+	const foreign = createServer((req, res) => {
+		if (req.url === "/bounce") { res.writeHead(302, {location: url}); return res.end(); }
+		if (req.url === "/wrong") wrong++;
+		res.end('<button onclick="fetch(\'/wrong\')">Save</button>');
+	});
+	await new Promise(r => foreign.listen(0, "127.0.0.1", r));
+	const other = "http://127.0.0.1:" + foreign.address().port;
+	const server = createServer((req, res) => {
+		if (req.url === "/bounce") { res.writeHead(302, {location: other + "/bounce"}); return res.end(); }
+		if (req.url.startsWith("/save?")) {
+			stored = new URL(req.url, url).searchParams.get("title");
+			saves++; onSave?.(); return res.end("Saved " + stored);
+		}
+		if (req.url === "/") visits++;
+		res.setHeader("Content-Type","text/html");
+		res.end(`<style>head,title {display:block} style {display:none}</style><title>SAVED</title>
+			<label for="subject">Title</label><input id="subject">
+			<button onclick="fetch('/save?title='+encodeURIComponent(subject.value)).then(r=>r.text()).then(t=>statusLine.textContent=t)">Save</button>
+			<button onclick="history.pushState({},'', '#later');history.back()">Back</button>
+			<button onclick="location.href='/next'">Next</button>
+			<button onclick="document.body.style.display='contents';setTimeout(()=>marker.hidden=false,150)">Reveal</button>
+			<button onclick="statusLine.textContent=marker.hidden?'Too early':'Ready'">Check</button>
+			<span id="marker" hidden>Visible now</span><script>onpopstate=()=>statusLine.textContent='Returned'</script>
+			<button onclick="window.open('/popup')">Popup</button><button onclick="location.href='${other}'">Exit</button>
+			<button>Same</button><button>Same</button><div hidden>Saved</div><div id="statusLine">Pending</div>`);
+	});
+	await new Promise(r => server.listen(0, "127.0.0.1", r));
+	t.after(() => { server.close(); foreign.close(); });
+	const url = "http://127.0.0.1:" + server.address().port + "/";
+	const good = ["fill", "Title", "Draft", "click", "Save", "wait", "Saved", "read", "#statusLine"];
+	const cli = async (address, steps) => runCli(["browse","run",address,...steps]).catch(e => e);
+	const parse = text => JSON.parse(text.split("\n")[1]);
+	assert.equal((await cli(url, [...good, "read", "broken["])).code, 2);
+	assert.equal(visits, 0);
+	const success = await cli(url, good);
+	assert.deepEqual(parse(success.stdout), {ok:true,done:4,reads:["Saved Draft"]});
+	assert.equal(saves, 1);
+	assert.equal(stored,"Draft");
+	const back = await cli(url, ["click","Back","wait","Returned","read","#statusLine"]);
+	assert.deepEqual(parse(back.stdout).reads,["Returned"]);
+	const reveal = await cli(url, ["click","Reveal","wait","Visible now","click","Check","read","#statusLine"]);
+	assert.deepEqual(parse(reveal.stdout).reads,["Ready"]);
+	assert.equal((await cli(url, ["click","Next","wait","Save","click","Save"])).code,1);
+	for (const address of [url+"bounce", other]) {
+		const failed = address === other ? await cli(url, ["click","Exit","wait","Save","click","Save"]) : await cli(address,good);
+		assert.equal(failed.code, 1);
+		assert.equal(parse(failed.stdout).ok, false);
+	}
+	const popup = await cli(url, ["click","Popup","click","Save"]);
+	assert.equal(popup.code, 1);
+	assert.match(popup.stdout, /Restart/);
+	assert.equal(wrong, 0);
+	assert.equal(saves, 1);
+	if (process.platform !== "win32") {
+		const dir = mkdtempSync(join(tmpdir(), "lsu-interrupt-"));
+		t.after(() => rmSync(dir, {recursive:true, force:true}));
+		const child = spawn(process.execPath, [cliBin, "browse","run",url,"click","Save","wait","Never","click","Save"],
+			{env:{...process.env,TMPDIR:dir}});
+		let out = "";
+		child.stdout.on("data", data => { out += data; });
+		onSave = () => child.kill("SIGINT");
+		const code = await new Promise(resolve => child.once("exit", resolve));
+		onSave = undefined;
+		assert.equal(code,1);
+		assert.match(out,/fresh approved session/);
+		assert.equal(parse(out).reason,"Cancelled");
+		assert.equal(saves,2);
+		assert.ok(!readdirSync(dir).some(n => n.startsWith("lsu-browser-")));
+	}
+	const before = saves;
+	const client = new Client({name:"browse-test",version:"1"});
+	await client.connect(new StdioClientTransport({command:process.execPath,args:[cliBin,"mcp","--tools","browse"],env:{...process.env}}));
+	t.after(() => client.close());
+	const call = (name,args) => client.callTool({name,arguments:args});
+	const tab = JSON.parse((await call("browse_open",{url})).content[0].text).tab;
+	const batch = steps => call("browse_run",{tab,url,steps});
+	assert.equal((await batch([...good,"read","[bad"])).isError,true);
+	stored = undefined;
+	const partial = await batch([...good,"click","Same","click","Save"]);
+	assert.equal(partial.isError,true);
+	assert.equal(parse(partial.content[0].text).failedAt,5);
+	assert.equal(stored,"Draft");
+	assert.equal(saves,before+1);
+	// The title is visibly SAVED, but the editor body only says Saved.
+	const pending = batch(["wait","SAVED","click","Save"]);
+	const busy = await call("browse_click",{tab,target:"Save"});
+	assert.match(busy.content[0].text,/busy/);
+	const late = await pending;
+	assert.equal(late.isError,true);
+	assert.match(late.content[0].text,/Visible text/);
+	assert.deepEqual(parse((await batch(["read","#statusLine"])).content[0].text).reads,["Saved Draft"]);
+	assert.equal(saves,before+1);
+	await call("browse_navigate",{tab,url:other});
+	assert.equal((await batch(["click","Save"])).isError,true);
+	assert.equal(wrong,0);
+	await call("browse_navigate",{tab,url});
+	assert.equal((await batch(["click","Popup","click","Save"])).isError,true);
+	assert.match((await call("browse_click",{tab,target:"Save"})).content[0].text,/Restart/);
+	assert.match((await batch(good)).content[0].text,/Restart/);
+	assert.equal(saves,before+1);
+	await client.close();
+	const fresh = new Client({name:"browse-restart",version:"1"});
+	await fresh.connect(new StdioClientTransport({command:process.execPath,args:[cliBin,"mcp","--tools","browse"],env:{...process.env}}));
+	t.after(() => fresh.close());
+	const opened = await fresh.callTool({name:"browse_open",arguments:{url}});
+	const restarted = await fresh.callTool({name:"browse_run",arguments:{tab:JSON.parse(opened.content[0].text).tab,url,steps:good}});
+	assert.deepEqual(parse(restarted.content[0].text).reads,["Saved Draft"]);
+	assert.equal(saves,before+2);
+});
+
+test("browse run and legacy commands share transport loss and keep acknowledged errors recoverable", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-transport-"));
+	t.after(() => rmSync(dir, {recursive:true,force:true}));
+	const file = join(dir, "transport.cjs");
+	buildSync({stdin:{contents:readFileSync(join(here,"../src/browser.ts"),"utf8")+"\nexport { CdpConnection }; export { BrowserGate, drive, parseRun } from './browser-run.ts';",resolveDir:join(here,"../src"),loader:"ts"},platform:"node",bundle:true,outfile:file});
+	const {CdpConnection,BrowserGate,ZeroExtPage,drive,parseRun} = (await import(pathToFileURL(file).href)).default;
+	for (const method of ["legacy","Network.enable","Page.createIsolatedWorld","Runtime.evaluate"]) {
+		const socket = new EventEmitter(), gate = new BrowserGate();
+		const connection = new CdpConnection(socket,gate);
+		socket.send = raw => {
+			const msg = JSON.parse(raw);
+			if (method === "legacy" || msg.method === method) return socket.emit("close");
+			if (msg.method === "Page.createIsolatedWorld") socket.emit("message",JSON.stringify({
+				sessionId:"fixture",method:"Runtime.executionContextCreated",
+				params:{context:{name:msg.params.worldName,id:1,uniqueId:"one"}},
+			}));
+			socket.emit("message",JSON.stringify({id:msg.id,result:{executionContextId:1}}));
+		};
+		const page = new ZeroExtPage("tab",connection.session("fixture"),async()=>{});
+		if (method==="legacy") await assert.rejects(page.click("Save"), /closed/i);
+		else {
+			const interrupted = await drive(page,parseRun("https://example.org",["click","Save"]),false,new AbortController().signal,gate.stop);
+			assert.equal(interrupted.uncertainWrite,method==="Runtime.evaluate");
+			assert.match(interrupted.reason,/Restart/);
+		}
+		for (const batch of [false,true]) assert.throws(()=>gate.enter(batch),/Restart/);
+	}
+	const socket = new EventEmitter(), gate = new BrowserGate();
+	const connection = new CdpConnection(socket,gate);
+	socket.send = raw => socket.emit("message",JSON.stringify({id:JSON.parse(raw).id,error:{message:"No matching frame"}}));
+	await assert.rejects(connection.send("Page.createIsolatedWorld"),/No matching frame/);
+	gate.enter(true)();
+	const first = gate.enter(false), second = gate.enter(false);
+	const sent = [];
+	socket.send = raw => {
+		const {id,method} = JSON.parse(raw);
+		sent.push(method);
+		if (method === "Page.navigate") socket.emit("message",JSON.stringify({id,result:{}}));
+	};
+	const keepAlive = setTimeout(()=>{},500);
+	try {
+		const pending = connection.session("second").send("Page.getFrameTree", {});
+		await assert.rejects(connection.send("Runtime.evaluate",{},5),/timeout/);
+		socket.emit("message",JSON.stringify({id:2,result:{}}));
+		await pending;
+		await assert.rejects(connection.session("second").send("Page.navigate",{url:"https://example.org"}),/restart/i);
+		assert.deepEqual(sent,["Page.getFrameTree","Runtime.evaluate"]);
+	} finally { clearTimeout(keepAlive); first(); second(); }
+	assert.throws(()=>gate.enter(false),/Restart/);
+});
+
+test("cancelling while navigation samples the frame prevents a website visit", async t => {
+	const { ZeroExtPage } = await browserModule(t);
+	const controller = new AbortController(), sent = [];
+	let acknowledge;
+	const frame = new Promise(resolve => { acknowledge = resolve; });
+	let ready;
+	const requested = new Promise(resolve => { ready = resolve; });
+	const page = new ZeroExtPage("tab", {
+		onEvent: () => () => {},
+		async send(method) {
+			sent.push(method);
+			if (method === "Page.getFrameTree") { ready(); return frame; }
+			if (method === "Page.navigate") throw new Error("Unexpected visit");
+		},
+	}, async()=>{});
+	const run = page.inDocument(new URL("https://example.org"), true, controller.signal, assert.fail, assert.fail);
+	await requested;
+	controller.abort();
+	acknowledge({frameTree:{frame:{id:"tab",loaderId:"initial"}}});
+	await assert.rejects(run, {name:"AbortError"});
+	assert.deepEqual(sent,["Network.enable","Page.getFrameTree","Network.disable"]);
+});

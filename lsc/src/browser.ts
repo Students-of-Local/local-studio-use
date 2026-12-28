@@ -104,6 +104,10 @@ interface CdpTarget {
 
 }
 
+class TransportLoss extends Error {}
+
+type SessionGate = { readonly stopped: boolean; stop(): void };
+
 class CdpConnection {
 	private ws: WebSocket;
 	private nextId = 1;
@@ -111,7 +115,7 @@ class CdpConnection {
 	private eventListeners = new Set<(method: string, params: Record<string, unknown>, sessionId?: string) => void>();
 	private closed = false;
 
-	private constructor(ws: WebSocket) {
+	private constructor(ws: WebSocket, private readonly gate?: SessionGate) {
 		this.ws = ws;
 		ws.on("message", (raw) => {
 			let msg: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: unknown; error?: { message?: string } };
@@ -134,9 +138,10 @@ class CdpConnection {
 		});
 		ws.on("close", () => {
 			this.closed = true;
+			if (this.pending.size) this.gate?.stop();
 			for (const p of this.pending.values()) {
 				clearTimeout(p.timer);
-				p.reject(new Error("CDP connection closed"));
+				p.reject(new TransportLoss("CDP connection closed"));
 			}
 			this.pending.clear();
 		});
@@ -151,7 +156,7 @@ class CdpConnection {
 		return () => this.eventListeners.delete(fn);
 	}
 
-	static connect(wsUrl: string, timeoutMs = 8_000): Promise<CdpConnection> {
+	static connect(wsUrl: string, gate?: SessionGate, timeoutMs = 8_000): Promise<CdpConnection> {
 		return new Promise((resolve, reject) => {
 			const ws = new WebSocket(wsUrl);
 			const timer = setTimeout(() => {
@@ -160,7 +165,7 @@ class CdpConnection {
 			}, timeoutMs);
 			ws.once("open", () => {
 				clearTimeout(timer);
-				resolve(new CdpConnection(ws));
+				resolve(new CdpConnection(ws, gate));
 			});
 			ws.once("error", (err) => {
 				clearTimeout(timer);
@@ -170,12 +175,20 @@ class CdpConnection {
 	}
 
 	send<T = unknown>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000, sessionId?: string): Promise<T> {
-		if (this.closed) return Promise.reject(new Error("CDP connection closed"));
+		if (this.closed) {
+			this.gate?.stop();
+			return Promise.reject(new TransportLoss("CDP connection closed"));
+		}
+		// Another ordinary call may have lost its reply since this call was admitted.
+		if (this.gate?.stopped && method !== "Browser.close") {
+			return Promise.reject(new TransportLoss("Browser stopped. Restart this MCP session."));
+		}
 		const id = this.nextId++;
 		return new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`CDP timeout on ${method}`));
+				this.gate?.stop();
+				reject(new TransportLoss(`CDP timeout on ${method}`));
 			}, timeoutMs);
 			timer.unref?.();
 			this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
@@ -186,7 +199,8 @@ class CdpConnection {
 			} catch (err) {
 				this.pending.delete(id);
 				clearTimeout(timer);
-				reject(err instanceof Error ? err : new Error("CDP send failed"));
+				this.gate?.stop();
+				reject(new TransportLoss("CDP send failed", {cause: err}));
 			}
 		});
 	}
@@ -353,12 +367,15 @@ export class ZeroExtPage {
 	private lastSnapLines: string[] = [];
 	private nextRef = 0;
 	private navigation = 0;
+	private readonly actionWorld = "lsu-actions-" + randomBytes(12).toString("hex");
+	private actionContext?: { id: number; uniqueId: string };
 
 	constructor(
 		public readonly targetId: string,
 		private readonly cdp: CdpClient,
 
 		private readonly closeFn: () => Promise<void>,
+		private readonly batch?: { uniqueContextId: string; origin: string; check(): void },
 	) {}
 
 	async init(): Promise<void> {
@@ -368,12 +385,77 @@ export class ZeroExtPage {
 		]);
 	}
 
-	async eval<T = unknown>(expression: string): Promise<T> {
+	/** Give one batch a document-specific execution context. Never fall through to a new page. */
+	async inDocument(address: URL, navigate: boolean, signal: AbortSignal, stop: () => void,
+		run: (doc: ZeroExtPage) => Promise<void>): Promise<void> {
+		let changed = false, locked = !navigate;
+		const off = this.cdp.onEvent((event, params) => {
+			if (event === "Page.windowOpen") {
+				changed = true;
+				stop();
+			}
+			if (event === "Runtime.executionContextCreated") {
+				const ctx = params.context as { id: number; name: string; uniqueId: string };
+				if (ctx.name === this.actionWorld) this.actionContext = ctx;
+			}
+			if (event === "Page.frameNavigated" && !(params.frame as {parentId?: string}).parentId && locked) changed = true;
+			if (params.frameId !== this.targetId) return;
+			if (event === "Page.frameStartedNavigating" && locked && params.navigationType !== "sameDocument" &&
+				params.navigationType !== "historySameDocument") changed = true;
+			if (event === "Network.requestWillBeSent" && params.type === "Document") {
+				const url = (params.request as {url: string}).url;
+				if (locked || !URL.canParse(url) || new URL(url).origin !== address.origin) changed = true;
+			}
+		});
+		const check = () => {
+			signal.throwIfAborted();
+			if (changed) throw new Error("Document changed");
+		};
+		try {
+			check();
+			await this.cdp.send("Network.enable");
+			check();
+			if (navigate) await this.goto(address.href, undefined, check);
+			locked = true;
+			check();
+			const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
+				"Page.createIsolatedWorld", { frameId: this.targetId, worldName: this.actionWorld },
+			);
+			if (!this.actionContext?.uniqueId || executionContextId !== this.actionContext.id) throw new Error("Document changed");
+			const uniqueContextId = this.actionContext.uniqueId;
+			const bound = new ZeroExtPage(this.targetId, this.cdp, this.closeFn, {
+				uniqueContextId, origin: address.origin, check,
+			});
+			await run(bound);
+			check();
+		} catch (error) {
+			if (error instanceof TransportLoss) stop();
+			throw error;
+		} finally {
+			try {
+				await this.cdp.send("Network.disable");
+			} catch (error) {
+				if (error instanceof TransportLoss) { stop(); throw error; }
+			} finally {
+				off();
+			}
+			check();
+		}
+	}
+
+	async eval<T = unknown>(expression: string, timeoutMs?: number): Promise<T> {
+		const guard = this.batch;
+		guard?.check();
 		const res = await this.cdp.send<{ result?: { value?: T }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>("Runtime.evaluate", {
-			expression,
+			uniqueContextId: guard?.uniqueContextId,
+			expression: guard ? `(() => {
+				if (location.origin !== ${JSON.stringify(guard.origin)}) throw Error("Document changed");
+				return (${expression});
+			})()` : expression,
 			returnByValue: true,
 			awaitPromise: true,
-		});
+		}, timeoutMs);
+		guard?.check();
 		if (res.exceptionDetails) {
 			throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "page evaluation failed");
 		}
@@ -385,9 +467,10 @@ export class ZeroExtPage {
 		return frameTree.frame;
 	}
 
-	async goto(url: string, waitMs?: number): Promise<{ url: string; title: string }> {
+	async goto(url: string, waitMs?: number, check?: () => void): Promise<{ url: string; title: string }> {
 		const full = navigationUrl(url);
 		const request = ++this.navigation;
+		check?.();
 		const previous = await this.mainFrame();
 		if (request !== this.navigation) throw new Error("Navigation superseded");
 		// A redirect can outpace the first frame-tree sample. Watch only this tab's main frame.
@@ -405,10 +488,12 @@ export class ZeroExtPage {
 			commits.push(frame.loaderId);
 		});
 		try {
+			check?.();
 			const nav = await this.cdp.send<{ errorText?: string; loaderId?: string; frameId: string; isDownload?: boolean }>("Page.navigate", { url: full });
 			if (nav.errorText || nav.isDownload) throw new Error("Navigation failed: " + (nav.errorText || "download"));
 			const deadline = Date.now() + 15_000;
 			const remaining = () => {
+				check?.();
 				if (restored) throw new Error("Navigation returned to an earlier document");
 				if (request !== this.navigation) throw new Error("Navigation superseded");
 				const ms = deadline - Date.now();
@@ -829,6 +914,8 @@ function navigationUrl(input: string): string {
 }
 
 export class ZeroExtBrowser {
+	constructor(private readonly gate?: SessionGate) {}
+
 	private starting?: Promise<CdpConnection>;
 	private connected?: CdpConnection;
 	private cleaning?: Promise<void>;
@@ -889,7 +976,7 @@ export class ZeroExtBrowser {
 			child.once("exit", code => {clearTimeout(timer); reject(new Error("Headless browser exited: " + code));});
 		});
 		if (this.closed) throw new Error("Browser session closed");
-		this.connected = await CdpConnection.connect(address);
+		this.connected = await CdpConnection.connect(address, this.gate);
 		if (this.closed || child.exitCode !== null || child.signalCode !== null) {
 			this.connected.close();
 			throw new Error("Browser exited during startup");
@@ -956,7 +1043,7 @@ export class ZeroExtBrowser {
 			await session.send("Emulation.setDeviceMetricsOverride", {
 				width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
 			});
-			if (targetUrl !== "about:blank") await page.goto(targetUrl);
+			if (targetUrl !== "about:blank") await page.goto(targetUrl, undefined, () => signal?.throwIfAborted());
 			if (this.closed) throw new Error("Browser session closed");
 			signal?.throwIfAborted();
 			if (!temporary) {
