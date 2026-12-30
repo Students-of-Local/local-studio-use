@@ -10,7 +10,6 @@
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
 ### Changed
-- Browser waits react to page changes and can find selectors inside open shadow roots.
 - Local LSU defaults to Full Access (YOLO) on Linux and macOS when no desktop policy is saved. Set `read_only` or `default` before starting to limit access. Remote connectors stay capped at Default.
 - Timed console scripts resume when an app replies, avoiding a timer delay on every native call.
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.

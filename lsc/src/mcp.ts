@@ -182,7 +182,7 @@ const BROWSE_TOOLS = [
 	},
 	{
 		name: "browse_wait_for",
-		description: "Wait in this document for a CSS selector (including open shadow roots) or case-insensitive rendered body text. With gone=true both must be absent.",
+		description: "Wait for a CSS selector or page text to appear (or disappear with gone=true) in a browser tab.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -456,7 +456,6 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						const res = await page.waitFor(String(args.target ?? ""), {
 							gone: Boolean(args.gone),
-							signal: extra.signal,
 							timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
 						});
 						return { content: [{ type: "text", text: JSON.stringify(res) }] };
