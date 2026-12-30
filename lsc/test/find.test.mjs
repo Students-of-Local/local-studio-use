@@ -13,7 +13,8 @@ import cart from "../../cli/test/dom-bench/pages/31-aria-hidden-decoy.mjs";
 import files from "../../cli/test/dom-bench/pages/51-name-past-read-cap.mjs";
 
 const cli = join(process.env.LSC_CLI_OUT_DIR || join(import.meta.dirname, "../dist"), "index.js");
-const run = args => promisify(execFile)(process.execPath, [cli, ...args], { timeout: 30000 });
+const run = args => promisify(execFile)(process.execPath, [cli, ...args], { timeout: 30000 })
+	.catch(error => { if (error.stdout) error.message += error.stdout; throw error; });
 const parse = text => {
 	assert.match(text, /^<page-data nonce="[a-f0-9]+">\n.*\n<\/page-data>$/s);
 	return JSON.parse(text.split("\n")[1]);
@@ -39,7 +40,10 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 		assert.ok(!reply.isError, reply.content[0].text);
 		return reply.content[0].text;
 	};
-	const open = async fixture => JSON.parse(await ok("browse_open", {url:origin+"/"+fixture.id})).tab;
+	const open = async fixture => {
+		const text = await ok("browse_open", {url:origin+"/"+fixture.id});
+		return (text.startsWith("<page-data ") ? parse(text) : JSON.parse(text)).tab;
+	};
 	const find = async (tab,query,opts={}) => parse(await ok("browse_find",{tab,query,...opts}));
 	const check = async (fixture,tab) => assert.equal(await fixture.check({
 		eval: async expression => parse(await ok("browse_eval",{tab,expression})),
@@ -79,7 +83,14 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 		<input type=submit value="Save changes"><input type=button value="Save changes"><button><img alt="Save changes"></button>
 		<select multiple aria-label=Regions></select><select size=5 aria-label=Regions></select>
 		<select aria-label=Regions></select><div role=listbox aria-label=Regions>Areas</div>
-		<button style="clip-path:inset(100%)">Real</button><button>${"a".repeat(161)} Publish</button>
+		<button style="clip-path:inset(100%)">Real</button>
+		<div style="height:0;overflow:hidden"><button>Real</button></div>
+		<div style="height:10px;overflow:hidden"><div role="futurewidget button">Partial fruit</div></div>
+		<button style="clip-path:inset(0 100% 0 0)">Real</button>
+		<div style="clip-path:inset(50% 0)"><button>Real</button></div>
+		<button style="clip-path:inset(0 15% 0 0)">Status:Ready</button>
+		<input list=cities aria-label=City><input type=search list=cities aria-label=City><datalist id=cities></datalist>
+		<input aria-label=City><input type=search aria-label=City><button>${"a".repeat(161)} Publish</button>
 		<a href="/old" id=old onmousemove="window.moved=true">Products</a>
 		<button onmouseenter="document.getElementById('menu').hidden=false">Options</button>
 		<div hidden id=menu><div role=menuitemcheckbox>Archived</div><div role=menuitemradio>Newest</div>
@@ -93,7 +104,12 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 	assert.equal((await find(controls,"Regions",{role:"listbox"})).total,3);
 	assert.equal((await find(controls,"Regions",{role:"combobox"})).total,1);
 	assert.equal((await find(controls,"Real")).total,1);
+	assert.equal((await find(controls,"Partial fruit",{role:"button"})).total,1);
 	assert.match((await find(controls,"Publish")).matches[0].name,/Publish$/);
+	assert.equal((await find(controls,"Ready")).matches[0].name,"Status:Ready");
+	for(const [role,count] of [["combobox",2],["textbox",1],["searchbox",1]]) {
+		assert.equal((await find(controls,"City",{role})).total,count);
+	}
 	const old = (await find(controls,"Products")).matches[0];
 	await ok("browse_eval",{tab:controls,expression:"old.removeAttribute('href');old.textContent='Unavailable';window.moved=false"});
 	assert.equal((await call("browse_hover",{tab:controls,ref:old.ref})).isError,true);
@@ -135,6 +151,17 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 	assert.deepEqual(parse(await ok("browse_eval",{tab:quirks,expression:"[window.moved,window.changes]"})),[true,0]);
 
 	const script = `return await withTab("${origin}/${files.id}", async page => {
+		await page.eval("window.link=document.createElement('a');link.href='/old';link.textContent='Old link';link.onmousemove=()=>window.moved=true;document.body.prepend(link)")
+		const ref=(await page.snapshot()).refs[0].ref
+		await page.eval("link.href='/new';link.textContent='New link'")
+		const reject=ref=>page.hover(ref).then(()=>false,()=>true)
+		if(!await reject(ref)) throw Error("hovered repurposed snapshot link")
+		const current=(await page.find("New link")).matches[0].ref
+		await page.eval("link.href='/other';link.textContent='Other link'")
+		const fresh=(await page.find("Other link")).matches[0].ref
+		if(current===fresh || !await reject(current) || await page.eval('!!window.moved')) throw Error("reused old link")
+		await page.hover(fresh)
+		await page.eval("link.remove()")
 		const old = await page.snapshot()
 		const hits = await page.find("File 699", {role:"button", limit:1})
 		await page.hover(hits.matches[0].ref)
@@ -147,6 +174,9 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 		const hidden = await page.find("secret")
 		if (await page.eval('lookups') > 3) throw Error("rescanned the same section for every control")
 		const send = (await page.find("Send")).matches[0]
+		await page.eval("document.designMode='on'")
+		if((await page.find("Team")).total) throw Error("matched design mode contents")
+		await page.eval("document.designMode='off'")
 		await page.eval("window.clicks=0; onclick=()=>clicks++; document.body.insertAdjacentHTML('beforeend','<div id=cover style=position:fixed;inset:0></div>')")
 		const attempt = () => page.hover(send.ref).then(() => "ok", e => e.message)
 		const covered = await attempt()

@@ -277,14 +277,14 @@ const refFor = (el, initial) => {
 };
 const editorText = el => el.childElementCount ? el.innerText : el.textContent;
 const labelText = (label, omit) => {
-	if (!label || label.closest(omit)) return '';
+	if (!label || label.isContentEditable || label.closest(omit)) return '';
 	if (!label.firstElementChild || (!label.querySelector(omit) && !label.querySelector('img[alt]'))) return label.innerText ?? label.textContent ?? '';
 	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
 	let text = '';
 	while (walker.nextNode()) {
 		const node = walker.currentNode;
 		const element = node.nodeType === 3 ? node.parentElement : node;
-		if (!element.closest(omit) && element.checkVisibility({checkVisibilityCSS:true})) {
+		if (!element.isContentEditable && !element.closest(omit) && element.checkVisibility({checkVisibilityCSS:true})) {
 			if (node.nodeType === 3) text += node.data;
 			else if (node.localName === 'img') text += ' ' + node.alt + ' ';
 		}
@@ -316,28 +316,41 @@ interface FindResult {
 
 const CONTROL_HELPERS = `
 ${DEEP_DOM_HELPERS}
-const candidates = interactiveSelector + ',summary,' +
-	'button link textbox checkbox radio switch tab menuitem combobox option searchbox slider listbox menuitemcheckbox menuitemradio spinbutton treeitem'.split(' ').map(r => '[role~="'+r+'" i]').join(',');
+const controlRoles = 'button link textbox checkbox radio switch tab menuitem combobox option searchbox slider listbox menuitemcheckbox menuitemradio spinbutton treeitem'.split(' ');
+const candidates = interactiveSelector + ',summary,' + controlRoles.map(r => '[role~="'+r+'" i]').join(',');
 const parent = el => el.assignedSlot || el.parentElement || el.getRootNode().host;
+const insetEmpty = (path, box) => {
+	const inset = /^inset\\(([^)]+)\\)/.exec(path);
+	if (!inset) return false;
+	const [top,right=top,bottom=top,left=right] = inset[1].split(' round ')[0].split(' ');
+	const offset = (v, size) => parseFloat(v) * (v.endsWith('%') ? size/100 : 1);
+	return offset(top,box.height) + offset(bottom,box.height) >= box.height ||
+		offset(left,box.width) + offset(right,box.width) >= box.width;
+};
 const available = el => {
 	if (!el.getClientRects().length || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
 	for (let node = el; node; node = parent(node)) {
 		if (node.matches('[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return false;
 		const style = getComputedStyle(node);
+		if (node !== el && (['hidden','clip'].includes(style.overflowX) || ['hidden','clip'].includes(style.overflowY))) {
+			const box = node.getBoundingClientRect(), r = el.getBoundingClientRect();
+			if (['hidden','clip'].includes(style.overflowX) && Math.min(box.right,r.right) <= Math.max(box.left,r.left)) return false;
+			if (['hidden','clip'].includes(style.overflowY) && Math.min(box.bottom,r.bottom) <= Math.max(box.top,r.top)) return false;
+		}
 		if (style.clipPath !== 'none' || style.clip !== 'auto') {
 			const box = node.getBoundingClientRect();
-			if (!box.width || !box.height || /^inset\\((?:100|[5-9]\\d)%\\)$|^circle\\(0px/.test(style.clipPath) ||
+			if (!box.width || !box.height || insetEmpty(style.clipPath,box) || /^circle\\(0px/.test(style.clipPath) ||
 				/^rect\\(0px,? 0px,? 0px,? 0px\\)/.test(style.clip)) return false;
 		}
 	}
 	return !el.matches(':disabled,[disabled]');
 };
-const omit = 'input, textarea, select, script, style, output, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="combobox" i]';
-const clean = s => (s || '').replace(/(?:\\b[a-z][a-z0-9+.-]{0,31}:|\\/\\/|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
+const omit = 'input, textarea, select, script, style, output, [aria-hidden=true i], [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="combobox" i]';
+const clean = s => (s || '').replace(/(?:\\b(?:[a-z][a-z0-9+.-]{0,31}:)?\\/\\/|(?:mailto|tel|data|javascript|sms|blob|file|about):|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
 const label = el => labelledBy(el, omit) || el.getAttribute('aria-label');
 const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
 const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
-const roleOf = el => (el.getAttribute('role')?.trim().split(/\\s+/)[0] || (el.localName === 'input' ? inputs[el.type] || 'textbox' :
+const roleOf = el => (el.getAttribute('role')?.toLowerCase().trim().split(/\\s+/).find(r => controlRoles.includes(r)) || (el.localName === 'input' ? (el.list && /^(text|search|url|email|tel)$/.test(el.type) ? 'combobox' : inputs[el.type] || 'textbox') :
 	el.localName === 'select' && (el.multiple || el.size > 1) ? 'listbox' :
 	el.isContentEditable ? 'textbox' : roles[el.localName] || el.localName)).toLowerCase();
 const nameOf = el => clean(label(el) || labelText(findLabel(el), omit) ||
@@ -356,6 +369,12 @@ const contextOf = el => {
 };
 const identity = el => JSON.stringify([roleOf(el), nameOf(el), contextOf(el), el.getAttribute('href')]);
 const identities = globalThis.__lsuControls ??= new WeakMap();
+const controlRef = (el, initial) => {
+	const key = identity(el);
+	if (identities.has(el) && identities.get(el) !== key) globalThis.__lsuIds?.delete(el);
+	identities.set(el, key);
+	return refFor(el, initial);
+};
 `;
 
 // Observe parsing only in a private world. A script can schedule work and remove
@@ -632,7 +651,7 @@ export class ZeroExtPage {
 		const interactiveOnly = opts.interactive ?? true;
 		const max = opts.max ?? 200;
 		const res = await this.eval<{ url: string; title: string; refs: { ref: string; role: string; name: string; value?: string }[] }>(`(() => {
-			${DEEP_DOM_HELPERS}
+			${CONTROL_HELPERS}
 			const sel = ${interactiveOnly}
 				? interactiveSelector
 				: fieldSelector + ', h1, h2, h3, a[href], button, select, label, [role]';
@@ -645,7 +664,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				const style = getComputedStyle(el);
 				if (style.visibility === 'hidden' || style.display === 'none') continue;
-				const ref = refFor(el, ${this.nextRef});
+				const ref = controlRef(el, ${this.nextRef});
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
 				const labelEl = findLabel(el);
 				const name = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
@@ -701,9 +720,8 @@ export class ZeroExtPage {
 			}
 			ranked.sort((a,b) => b.score - a.score || b.visible - a.visible);
 			const matches = ranked.slice(0, ${limit}).map(({el, role, name, context}) => {
-				identities.set(el, identity(el));
 				const shorten = s => s.length <= 160 ? s : s.slice(0, 79) + '…' + s.slice(-80);
-				return {ref: refFor(el, ${this.nextRef}), role, name:shorten(name), context:shorten(context)};
+				return {ref: controlRef(el, ${this.nextRef}), role, name:shorten(name), context:shorten(context)};
 			});
 			return {total: ranked.length, truncated: ranked.length > matches.length, matches};
 		})()`);
@@ -743,11 +761,14 @@ export class ZeroExtPage {
 		// Hidden tabs can defer a move until Chromium's five-second input timeout.
 		// Request a single frame after dispatch, discard the pixel and await the actual
 		// input acknowledgement. Focus emulation would send visibility events to the site.
-		const [move] = await Promise.allSettled([
-			this.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: point.x, y: point.y}),
-			this.cdp.send("Page.captureScreenshot", {clip: {x: 0, y: 0, width: 1, height: 1, scale: 1}}),
-		]);
-		if (move.status === "rejected") throw move.reason;
+		// Visible tabs usually acknowledge within a frame. A redundant frame request
+		// after scrolling can itself stall for seconds, so only nudge a pending move.
+		const move = this.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: point.x, y: point.y});
+		const nudge = setTimeout(() => {
+			void this.cdp.send("Page.captureScreenshot", {clip: {x:0, y:0, width:1, height:1, scale:1}}).catch(() => {});
+		}, 48);
+		try { await move; } finally { clearTimeout(nudge); }
+		signal?.throwIfAborted();
 		// A bare :hover only matches links in quirks mode.
 		if (!await this.eval(`(() => {
 			${resolve}
