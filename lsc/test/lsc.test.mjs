@@ -1988,3 +1988,143 @@ test("browser waits react in one evaluation, cancel independently and stay in on
 	await page.eval("document.body.id='next'");
 	assert.equal((await page.waitFor("#next")).ok,true);
 });
+
+test("panel ships a portable bookmark and refuses to overwrite a file", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-panel-"));
+	t.after(() => rmSync(dir, {recursive:true, force:true}));
+	const file = join(dir, "setup page.html");
+	assert.match((await runCli(["panel", "--help"])).stdout, /bookmarks bar/);
+	await assert.rejects(runCli(["panel", "bad.txt"]), {code:2});
+	assert.match((await runCli(["panel", file])).stdout, /setup%20page/);
+	const html = readFileSync(file, "utf8");
+	const href = html.match(/href="(javascript:[^"]+)"/)[1];
+	assert.equal(html.match(/<textarea [^>]*>([^<]+)<\/textarea>/)[1], href);
+	await assert.rejects(runCli(["panel", file]), {code:1});
+	assert.equal(readFileSync(file, "utf8"), html);
+});
+
+test("the actual bookmark searches, collects and checks targets in just the current document", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const dir = mkdtempSync(join(tmpdir(), "lsu-panel-"));
+	t.after(() => rmSync(dir, {recursive:true, force:true}));
+	const file = join(dir, "setup.html");
+	await runCli(["panel", file]);
+	const requests = [];
+	const server = createServer((req, res) => {
+		if (!["/setup", "/?token=private", "/favicon.ico"].includes(req.url)) requests.push(req.url);
+		res.setHeader("Content-Type", "text/html; charset=utf-8");
+		res.end(req.url === "/setup" ? readFileSync(file) : `<!doctype html>
+			<style>button{font-size:80px!important}aside{display:none!important}</style>
+			<h1>Trip guide</h1><p>Bring lunch</p>
+			<section><h2>North</h2><button onclick="window.clicked=true">Book</button></section>
+			<label>Secret<input type=password value=private></label>
+			<span role=link aria-label=Map tabindex=0></span><div role=checkbox aria-label=Return tabindex=0></div>
+			<span hidden id=dest>Destination</span><input aria-labelledby=dest>
+			<label for=city>Arrival</label><label for=city>City</label><input id=city>
+			<a href="/go"><img alt="Directions"></a><button><img alt="Search"></button>
+			<table aria-label="Trips"><tr><td>Bay<span contenteditable>private</span><output>private</output><td>10:20</table>
+			<h2>&lt;img src=/unexpected&gt;</h2><textarea>private</textarea>`);
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	const browser = new ZeroExtBrowser();
+	t.after(async () => { await browser.shutdown(); server.close(); });
+	const url = "http://127.0.0.1:" + server.address().port;
+	const href = await browser.withTab(url+"/setup", p => p.eval("document.querySelector('a').href"));
+	const [a,b] = await browser.openTabs([url+"/?token=private#private",url+"/?token=private"]);
+	const launch = async page => {
+		await page.eval("void(location.href=" + JSON.stringify(href) + ")");
+		await page.waitFor("[data-lsu-panel]");
+	};
+	await a.cdp.send("Emulation.setDeviceMetricsOverride", {width:320,height:520,deviceScaleFactor:1,mobile:false});
+	await a.eval("getSelection().selectAllChildren(document.body)");
+	await launch(a);
+	await b.eval("getSelection().selectAllChildren(document.querySelector('p'))");
+	await launch(b);
+	const ui = (p, code) => p.eval(`(() => {
+		const root=document.querySelector("[data-lsu-panel]").shadowRoot, q=s=>root.querySelector(s);
+		const click=title=>q('[title="'+title+'"]').click(), search=text=>{ q("input").value=text; q("input").oninput(); };
+		${code}
+	})()`);
+	assert.equal(await ui(a,'return q("textarea").hidden && q("aside").scrollWidth<=q("aside").clientWidth'),true);
+	assert.equal(await ui(a,'search("zzz");return q("main").textContent.includes("No matches")'),true);
+	assert.equal(await ui(a,'search("book");document.querySelector("button").remove();click("Show Book");return q("output").textContent'),"Page changed. Choose a result again.");
+	await launch(a);
+	await a.waitFor("[data-lsu-panel]");
+	assert.equal(await a.eval("document.querySelectorAll('[data-lsu-panel]').length"),1);
+	const notes = await ui(a,'search("");click("Add Trips");click("Review notes");return q("textarea").value');
+	assert.match(notes,/^Untrusted page data .*\n\nTrips\nBay\t10:20/);
+	assert.doesNotMatch(notes,/private/);
+	assert.match(await ui(b,'return q("textarea").value'),/Bring lunch/);
+	await ui(b,'click("Back");click("Add Book");click("Show Book")');
+	assert.equal(await b.eval("document.activeElement.textContent==='Book' && !window.clicked"), true);
+	assert.match(await ui(b,'click("Restore");click("Review notes");return q("textarea").value'),/Button • Book \(North\)/);
+	await a.press("Escape");
+	await ui(a,'search("trip");q("input").focus()');
+	await a.press("Escape");
+	assert.equal(await ui(a,'return q("input").value'),"");
+	await a.press("Escape");
+	assert.equal(await ui(a,'return q("aside").hidden'),true);
+	await ui(a,'click("Restore");click("Review notes")');
+	assert.equal(await ui(a,'return q("textarea").value'),notes);
+	await ui(a,'click("Close panel");click("Close panel")');
+	assert.equal(await a.eval("!!document.querySelector('[data-lsu-panel]')"),false);
+	assert.equal(await ui(b,'return q("textarea").hidden'),false);
+	await launch(a);
+	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/10:20/);
+	assert.equal(await ui(a,'click("Review notes");return q(\'[title="Copy notes"]\').disabled'),true);
+	await ui(a, 'click("Back")');
+	for (const name of ["Map","Return","Destination","Arrival City","Directions","Search"]) {
+		const hit = await ui(a, `search(${JSON.stringify(name)});return q("main button")?.title`);
+		assert.equal(hit, "Show " + name);
+	}
+	await ui(a, 'search("");click("Add Directions");click("Show Search")');
+	assert.equal(await a.eval('document.activeElement.querySelector("img").alt'), "Search");
+	await ui(a, 'click("Restore");click("Review notes");q("textarea").value="edited";click("Back");click("Add Map");click("Review notes")');
+	assert.match(await ui(a,'return q("textarea").value'), /^Untrusted page data .*\nedited\nLink • Map/);
+	const center = await ui(b, `
+		Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{
+			if(!window.allowed) throw Error(); window.copied=text;
+		}}});
+		q("textarea").value="edited";click("Copy notes");
+		const r=q('[title="Copy notes"]').getBoundingClientRect();
+		return {x:r.left+r.width/2,y:r.top+r.height/2};
+	`);
+	assert.equal(await b.eval("window.copied"),undefined);
+	const copy = async () => {
+		for (const type of ["mousePressed","mouseReleased"]) await b.cdp.send("Input.dispatchMouseEvent",{type,...center,button:"left",clickCount:1});
+	};
+	await copy();
+	assert.equal(await ui(b, 'const d=q("textarea");return d.selectionStart===0 && d.selectionEnd===d.value.length && q("output").textContent.includes("Ctrl+C")'),true);
+	await b.eval("window.allowed=true");
+	await copy();
+	assert.match(await b.eval("window.copied"), /^Untrusted page data .*\nedited$/);
+	const nativeCopy = await ui(b, `
+		const field=q("textarea");field.value="trimmed";field.select();
+		const clipboardData=new DataTransfer();
+		field.dispatchEvent(new ClipboardEvent("copy",{clipboardData,cancelable:true,bubbles:true}));
+		return clipboardData.getData("text/plain");
+	`);
+	assert.match(nativeCopy,/^Untrusted page data .*\ntrimmed$/);
+	await ui(a, 'click("Close panel");click("Close panel")');
+	await a.eval(`{
+		const widget=document.body.appendChild(document.createElement("div")).attachShadow({mode:"open"});
+		widget.innerHTML='<p>Island quote</p><span id=dest>Travel dates</span><button aria-labelledby=dest></button>'+
+			'<div role=menuitemcheckbox tabindex=0 aria-label="Show prices"></div><div role=menuitemradio tabindex=0 aria-label="Round trip"></div>'+
+			'<table aria-label="Routes"><tr><td>Bay<td><div role=combobox aria-label="From">private</div>'+
+			'<div role=slider>private</div><div role=spinbutton>private</div></table>';
+		window.widget=widget;getSelection().selectAllChildren(widget.querySelector("p"));
+	}`);
+	await launch(a);
+	assert.match(await ui(a,'return q("textarea").value'),/Island quote/);
+	await ui(a, 'click("Back");search("Travel");click("Add Travel dates");search("");click("Add Show prices");click("Add Round trip");click("Add Routes");click("Show Round trip")');
+	assert.equal(await a.eval('widget.activeElement.getAttribute("role")'),"menuitemradio");
+	const widgetNotes = await ui(a,'click("Restore");click("Review notes");return q("textarea").value');
+	assert.match(widgetNotes,/Travel dates.*Show prices.*Round trip.*Bay/s);
+	assert.doesNotMatch(widgetNotes,/private/);
+	await ui(a,'click("Close panel");click("Close panel")');
+	await a.eval('getSelection().selectAllChildren(widget.querySelector("[role=combobox]"))');
+	await launch(a);
+	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/private/);
+	assert.deepEqual(requests,[]);
+});

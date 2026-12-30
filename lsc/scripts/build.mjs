@@ -22,6 +22,15 @@ const compiled = process.env.LSC_CLI_COMPILED === "1" || process.env.LOCAL_STUDI
 
 mkdirSync(outDir, { recursive: true });
 
+// Embed the browser program separately so the bookmark also works with a compiled CLI.
+const mark = readFileSync(join(repoRoot, "docs/brand/mark.svg"), "utf8").trim();
+const panel = await build({
+	entryPoints: [join(root, "src/page-panel.js")],
+	target: "es2022", bundle: true, minify: true, write: false,
+	define: { __MARK_PATH__: JSON.stringify(mark.match(/ d="([^"]+)"/)[1]) },
+});
+const bookmark = "javascript:void%20" + encodeURIComponent(panel.outputFiles[0].text.trim().replace(/;$/, ""));
+
 await build({
 	absWorkingDir: root,
 	entryPoints: { index: join(root, "src/index.ts") },
@@ -37,7 +46,7 @@ await build({
 	sourcemap: !compiled,
 	minify: compiled,
 	legalComments: "none",
-	define: { __LSC_BUILD__: JSON.stringify(info) },
+	define: { __LSC_BUILD__: JSON.stringify(info), __BOOKMARK__: JSON.stringify(bookmark), __MARK__: JSON.stringify(mark) },
 	logLevel: "info",
 });
 

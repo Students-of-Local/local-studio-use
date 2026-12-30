@@ -6,6 +6,7 @@ import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
 import { COMMAND_NAME, ComputerClient, MCP_SERVER_NAME, findHelper, handsHowTo, runNativeGrant } from "./computer.ts";
 import { runDoctor, runSetup } from "./doctor.ts";
 import { type ToolScope, runMcpServer } from "./mcp.ts";
+import { writePanel } from "./panel.ts";
 import { runRepl } from "./repl.ts";
 import { REPL_HELP, ROUTE_GUIDE } from "./routing.ts";
 import { banner, c } from "./ui.ts";
@@ -30,6 +31,8 @@ Connectors are capped at Default. OS permissions still apply.
 ${ROUTE_GUIDE}
 
 ${c.bold("Core commands:")}
+  ${c.cobalt(`${COMMAND_NAME} panel`)} [file.html]
+      Create a bookmarks-bar tool for finding controls and collecting text in your current tab.
   ${c.cobalt(`${COMMAND_NAME} repl`)} [-e <code> | -f <file>] [--timeout <ms>] [--json]
       Run trusted JS for desktop apps and private tabs. See lsu repl --help for a console example.
   ${c.cobalt(`${COMMAND_NAME} mcp`)} [--connector] [--tools both|computer|browse]
@@ -236,6 +239,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 	}
 
 	switch (cmd) {
+		case "panel":
+			return writePanel(rest);
 		case "repl": {
 			if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
 				process.stdout.write(REPL_HELP);

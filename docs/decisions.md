@@ -2531,3 +2531,7 @@ ask for a fresh read. An HTML id change alone still allows recovery.
 Start the timer after the final disconnect and outstanding calls. Reconnect to reset it. Creation records
 and deadlines survive worker restarts in session storage. Browser restarts and extension updates clear both.
 Recheck ownership and activity before each close. See `test/bridge-clients.test.mjs` and `cli/test/sessions.test.mjs`.
+
+## D79. A bookmark opens a panel in the current document
+
+Use a self-contained bookmark for explicit access to a trusted page. The site can read and alter the panel. Keep it separate from private agent tabs and native tools, with no listener or automatic transfer. Review and copy plain text to hand work to an agent. Closing the panel discards its notes.
