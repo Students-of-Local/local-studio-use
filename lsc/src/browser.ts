@@ -276,7 +276,7 @@ const refFor = (el, initial) => {
 	return ref;
 };
 const editorText = el => el.childElementCount ? el.innerText : el.textContent;
-const labelText = (label, omit) => {
+const labelText = (label, omit, referenced = false) => {
 	if (!label || label.isContentEditable || label.closest(omit)) return '';
 	if (!label.firstElementChild || (!label.querySelector(omit) && !label.querySelector('img[alt]'))) return label.innerText ?? label.textContent ?? '';
 	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -284,7 +284,7 @@ const labelText = (label, omit) => {
 	while (walker.nextNode()) {
 		const node = walker.currentNode;
 		const element = node.nodeType === 3 ? node.parentElement : node;
-		if (!element.isContentEditable && !element.closest(omit) && element.checkVisibility({checkVisibilityCSS:true})) {
+		if (!element.isContentEditable && !element.closest(omit) && (referenced || element.checkVisibility({checkVisibilityCSS:true}))) {
 			if (node.nodeType === 3) text += node.data;
 			else if (node.localName === 'img') text += ' ' + node.alt + ' ';
 		}
@@ -296,7 +296,7 @@ const labelledBy = (el, omit = 'input, textarea, select, script, style') => {
 	if (!ids) return '';
 	const root = el.getRootNode();
 	const parts = [];
-	for (const id of new Set(ids.split(/\\s+/))) parts.push(labelText(root.getElementById(id), omit));
+	for (const id of new Set(ids.split(/\\s+/))) parts.push(labelText(root.getElementById(id), omit, true));
 	return parts.join(' ').replace(/\\s+/g, ' ').trim();
 };
 const findLabel = (el) => {

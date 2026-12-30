@@ -79,6 +79,8 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 		<section><h2>Work</h2><div class=host></div></section>
 		<script>for(const el of document.querySelectorAll('.host'))
 			el.attachShadow({mode:'open'}).innerHTML='<div role=toolbar><button>Delete</button></div>'</script>
+		<span id=terms hidden>Accept terms<textarea>private-fixture</textarea></span>
+		<input type=checkbox aria-labelledby=terms>
 		<section><h2>Call tel:+15551234567</h2><button>Contact mailto:private@example.org</button></section>
 		<input type=submit value="Save changes"><input type=button value="Save changes"><button><img alt="Save changes"></button>
 		<select multiple aria-label=Regions></select><select size=5 aria-label=Regions></select>
@@ -99,6 +101,7 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 	const controls = await open({id:"controls"});
 	assert.equal((await find(controls,"Delete Work",{limit:1})).matches[0].context,"Work");
 	assert.equal((await find(controls,"private 15551234567")).total,0);
+	assert.equal((await find(controls,"Accept terms")).matches[0].name,"Accept terms");
 	assert.equal((await find(controls,"Contact")).matches[0].name,"Contact");
 	assert.equal((await find(controls,"Save changes",{role:"button"})).total,3);
 	assert.equal((await find(controls,"Regions",{role:"listbox"})).total,3);
