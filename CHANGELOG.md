@@ -6,15 +6,18 @@
 - Open Local Studio from a bookmark to find controls and collect page text without an extension.
 - In the LSU console, `win(id).steps()` fills in missing window IDs and exposes per-step results. Pass `{requireComplete: true}` to stop a script when a batch cannot be confirmed.
 - Run `lsu repl --help` for a console example. CLI help and MCP sessions explain how to choose a fast, approved route.
+- Desktop scripts can check a named status message after an edit without repeating the action.
 - On Windows, browser discovery also checks per-user Chrome and Edge installs and 64-bit Edge.
 - Your agent can show you which icon to drag into Mac Settings and check access afterward.
 
 ### Changed
+- Browser waits react to page changes and can find selectors inside open shadow roots.
 - Local LSU defaults to Full Access (YOLO) on Linux and macOS when no desktop policy is saved. Set `read_only` or `default` before starting to limit access. Remote connectors stay capped at Default.
 - Timed console scripts resume when an app replies, avoiding a timer delay on every native call.
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
 
 ### Fixed
+- A late reply to a browser text check no longer forces a session restart. The match must still arrive within five seconds. A pending read has up to five seconds to reply before the browser stops.
 - On Linux, a GTK field can keep the same reference across a cached snapshot and a live read even when the toolkit gives its role a different display name.
 - Browser forms and scripts can find and edit plain-text and rich-text fields, including a field labeled Body. Canceled edits now report an error.
 - Fast browser sessions retry cleanup when a late browser process is still writing to the temporary profile.

@@ -1,3 +1,4 @@
+import { searchPages } from "./search.ts";
 // Each session owns one headless Chromium process and a fresh temporary profile.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -362,11 +363,90 @@ function navigationRead(waitMs?: number): string {
 	})`;
 }
 
+// Runs in an isolated world. Share no JS state with the site or with other waits.
+function waitExpression(target: string, gone: boolean, key: string, timeout: number): string {
+	return `new Promise(resolve => {
+		const q = ${JSON.stringify(target)}, lower = q.toLowerCase();
+		const key = ${JSON.stringify(key)};
+		const roots = new Set([document]);
+		let tick, fallback, deadline, next = 0, selector = true;
+		const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+		const methods = root => root === document ? Document.prototype : DocumentFragment.prototype;
+		let added = false;
+		const observer = new MutationObserver(records => {
+			// A connected chain can generate one record per ancestor. Discover its
+			// open roots once per scheduled check instead of rescanning each subtree.
+			added ||= selector && records.some(record => record.addedNodes.length &&
+				Array.prototype.some.call(record.addedNodes, node => node instanceof Element));
+			if (!tick) tick = setTimeout(check, Math.max(0, next - performance.now()));
+		});
+		function reachable(root) {
+			while (root instanceof ShadowRoot && root.mode === "open") root = root.host.getRootNode();
+			return root === document;
+		}
+		function visit(el) {
+			const root = shadow.call(el);
+			if (root && !roots.has(root)) discover(root);
+		}
+		function finish(ok) {
+			observer.disconnect();
+			clearTimeout(tick);
+			clearInterval(fallback);
+			clearTimeout(deadline);
+			delete globalThis[key];
+			resolve(ok);
+		}
+		function discover(root) {
+			roots.add(root);
+			observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true});
+			if (!selector) return;
+			for (const el of methods(root).querySelectorAll.call(root, '*')) visit(el);
+		}
+		function present() {
+			if (selector) {
+				try {
+					for (const root of roots) {
+						if (!reachable(root)) roots.delete(root);
+						else if (methods(root).querySelector.call(root, q)) return true;
+					}
+				} catch { selector = false; }
+			}
+			return (document.body?.innerText || '').toLowerCase().includes(lower);
+		}
+		function check(fresh = false) {
+			clearTimeout(tick);
+			tick = undefined;
+			next = performance.now() + 32;
+			if (added && !fresh) return refresh();
+			if (present() === ${gone}) return;
+			// A replacement may already hold a matching control in a new shadow root.
+			if (${gone} && !fresh && selector) return refresh();
+			finish(true);
+		}
+		// Neither attaching a shadow root to an existing host nor setting .checked
+		// has to emit a mutation. Rebuild the root list periodically for these cases.
+		function refresh() {
+			added = false;
+			observer.disconnect();
+			roots.clear();
+			discover(document);
+			check(true);
+		}
+		if (!${gone} && present()) return resolve(true);
+		globalThis[key] = () => finish(false);
+		deadline = setTimeout(globalThis[key], ${timeout});
+		fallback = setInterval(refresh, 200);
+		refresh();
+	})`;
+}
+
 /** Target-bound zero-extension browser tab with Ardia-style ergonomic helpers. */
 export class ZeroExtPage {
 	private lastSnapLines: string[] = [];
 	private nextRef = 0;
 	private navigation = 0;
+	private unwatchWaitWorld?: () => void;
+	private waitContext?: { id: number; uniqueId: string };
 	private readonly actionWorld = "lsu-actions-" + randomBytes(12).toString("hex");
 	private actionContext?: { id: number; uniqueId: string };
 
@@ -547,6 +627,10 @@ export class ZeroExtPage {
 
 	async title(): Promise<string> {
 		return this.eval<string>("document.title");
+	}
+
+	search(query: string, opts: {limit?:number} = {}) {
+		return searchPages([this.targetId], async () => this, query, opts.limit);
 	}
 
 	/** Readable page text folding nav/footer chrome cleanly. */
@@ -826,22 +910,56 @@ export class ZeroExtPage {
 		await this.cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key });
 	}
 
-	async waitFor(selectorOrText: string, opts: { timeoutMs?: number; gone?: boolean } = {}): Promise<{ ok: boolean; elapsedMs: number }> {
-		const started = Date.now();
-		const deadline = started + (opts.timeoutMs ?? 5_000);
-		const gone = opts.gone ?? false;
-		let step = 30;
-		while (Date.now() < deadline) {
-			const present = await this.eval<boolean>(`(() => {
-				const q = ${JSON.stringify(selectorOrText)};
-				try { if (document.querySelector(q)) return true; } catch {}
-				return (document.body?.innerText || '').toLowerCase().includes(q.toLowerCase());
-			})()`);
-			if (gone ? !present : present) return { ok: true, elapsedMs: Date.now() - started };
-			await new Promise((r) => setTimeout(r, step));
-			step = Math.min(step * 2, 120);
+	async waitFor(selectorOrText: string, opts: { timeoutMs?: number; gone?: boolean; signal?: AbortSignal } = {}): Promise<{ ok: boolean; elapsedMs: number }> {
+		const started = performance.now();
+		const { timeoutMs = 5000, signal } = opts;
+		if (typeof selectorOrText !== "string") throw new Error("Expected a selector or text");
+		const timeout = new Error(`waitFor("${selectorOrText}") timed out after ${timeoutMs} ms`);
+		if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2147483647) throw timeout;
+		signal?.throwIfAborted();
+		const key = "lsuWait" + randomBytes(12).toString("hex");
+		const worldName = this.actionWorld + "-wait";
+		let uniqueContextId: string | undefined;
+		let stop!: (error: Error) => void;
+		const interrupted = new Promise<never>((_, reject) => { stop = reject; });
+		const abort = () => stop(new Error("Wait cancelled"));
+		const timer = setTimeout(() => stop(timeout), timeoutMs);
+		signal?.addEventListener("abort", abort, {once:true});
+		const changed = new Error("Document changed during wait");
+		// Chromium can recreate this world during navigation before the next wait starts.
+		this.unwatchWaitWorld ??= this.cdp.onEvent((method, params) => {
+			if (method !== "Runtime.executionContextCreated") return;
+			const ctx = params.context as {id:number; name:string; uniqueId:string; auxData?:{frameId?:string}};
+			if (ctx.name === worldName && ctx.auxData?.frameId === this.targetId) this.waitContext = ctx;
+		});
+		const off = this.cdp.onEvent((method, params) => {
+			if (method === "Page.frameNavigated" && !(params.frame as {parentId?:string}).parentId) stop(changed);
+		});
+		const world = this.cdp.send<{executionContextId:number}>("Page.createIsolatedWorld", {frameId:this.targetId, worldName});
+		try {
+			const {executionContextId} = await Promise.race([interrupted, world]);
+			if (!this.waitContext?.uniqueId || executionContextId !== this.waitContext.id) throw changed;
+			const left = Math.ceil(timeoutMs - (performance.now() - started));
+			if (left <= 0) throw timeout;
+			uniqueContextId = this.waitContext.uniqueId;
+			const result = await Promise.race([interrupted, this.cdp.send<{result?:{value?:boolean}; exceptionDetails?:unknown}>("Runtime.evaluate", {
+				uniqueContextId, expression: waitExpression(selectorOrText, Boolean(opts.gone), key, left),
+				awaitPromise: true, returnByValue: true,
+			}, Math.min(2147483647, left + 5000))]);
+			const elapsed = performance.now() - started;
+			signal?.throwIfAborted();
+			if (result.exceptionDetails || typeof result.result?.value !== "boolean") throw new Error("Wait evaluation failed. Check the document.");
+			if (!result.result.value || elapsed > timeoutMs) throw timeout;
+			uniqueContextId = undefined;
+			return {ok:true, elapsedMs:Math.round(elapsed)};
+		} finally {
+			off();
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+			if (uniqueContextId) void this.cdp.send("Runtime.evaluate", {
+				uniqueContextId, expression: `globalThis[${JSON.stringify(key)}]?.()`,
+			}).catch(() => {});
 		}
-		throw new Error(`waitFor("${selectorOrText}") timed out after ${opts.timeoutMs ?? 5_000} ms`);
 	}
 
 	/** Captures PNG screenshot, optionally overlaying Local Studio cobalt Set-of-Marks badges cleanly. */
@@ -900,6 +1018,7 @@ export class ZeroExtPage {
 
 	async close(): Promise<void> {
 		await this.closeFn();
+		this.unwatchWaitWorld?.();
 		this.cdp.close();
 	}
 }
