@@ -684,6 +684,16 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	const snapDiff = await call(11, "browse_snapshot", { tab, diff: true });
 	assert.match(snapDiff.content[0].text, /\(no changes\)|\+ \[@e/);
 
+	// Cancel only one concurrent wait. A leaked request would keep the exclusive batch busy.
+	child.stdin.write(JSON.stringify({jsonrpc:"2.0",id:13,method:"tools/call",
+		params:{name:"browse_wait_for",arguments:{tab,target:"#missing"}}}) + "\n");
+	const live = call(14, "browse_wait_for", {tab, target:"#ready"});
+	await call(15, "browse_eval", {tab, expression:"true"});
+	child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:13}}) + "\n");
+	await call(16, "browse_eval", {tab, expression:"document.body.id='ready'"});
+	assert.equal(JSON.parse((await live).content[0].text).ok,true);
+	assert.ok(!(await call(17,"browse_run",{tab,url:base,steps:["read","#ready"]})).isError);
+
 	const closedRes = await call(12, "browse_close", { tab });
 	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });
@@ -1814,4 +1824,65 @@ test("cancelling while navigation samples the frame prevents a website visit", a
 	acknowledge({frameTree:{frame:{id:"tab",loaderId:"initial"}}});
 	await assert.rejects(run, {name:"AbortError"});
 	assert.deepEqual(sent,["Network.enable","Page.getFrameTree","Network.disable"]);
+});
+
+test("browser waits react in one evaluation, cancel independently and stay in one document", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	const first = new AbortController();
+	const pending = page.waitFor("#cancel", {signal:first.signal});
+	first.abort();
+	await assert.rejects(pending, /cancel/i);
+	await page.eval("void 0");
+	const send = page.cdp.send;
+	let evaluations = 0;
+	page.cdp.send = (method,...args) => {
+		if (method === "Runtime.evaluate") evaluations++;
+		return send(method,...args);
+	};
+	await page.eval(`document.body.innerHTML='<input type=checkbox><div id=host></div><div id=noise></div>';
+		window.busy=setInterval(()=>noise.textContent=Date.now(), 4);
+		setTimeout(()=>document.body.append("Saved: [OK"), 130); void 0`);
+	evaluations = 0;
+	assert.equal((await page.waitFor("saved: [ok")).ok,true);
+	assert.equal(evaluations,1);
+	await page.eval("clearInterval(busy); setTimeout(()=>document.querySelector('input').checked=true, 30); void 0");
+	await page.waitFor("input:checked");
+	await page.eval(`setTimeout(()=>{
+		const root=host.attachShadow({mode:"open"});
+		root.innerHTML="<div></div>";
+		root.firstChild.attachShadow({mode:"open"}).innerHTML='<button id="inside"></button>';
+	},30); void 0`);
+	await page.waitFor("#inside");
+	const stillThere = assert.rejects(page.waitFor("#inside",{gone:true,timeoutMs:140}), /timed out/);
+	await page.eval(`setTimeout(()=>{
+		host.remove();
+		document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'}).innerHTML='<i id="inside"></i>';
+	},40); void 0`);
+	await stillThere;
+	await page.eval(`document.body.innerHTML="#Inside"; void 0`);
+	await assert.rejects(page.waitFor("#inside",{gone:true,timeoutMs:70}), /timed out/);
+	await page.eval("document.body.lastChild.remove()");
+	await page.waitFor("#inside",{gone:true});
+	const active = async () => (await send("Runtime.evaluate", {uniqueContextId:page.waitContext.uniqueId,
+		expression:"Object.keys(globalThis).filter(k=>k.startsWith('lsuWait')).length", returnByValue:true})).result.value;
+	assert.equal(await active(),0);
+	const controller = new AbortController();
+	const cancelled = assert.rejects(page.waitFor("#absent",{signal:controller.signal}), /cancel/i);
+	const live = page.waitFor("#result");
+	await page.eval("void 0");
+	assert.equal(await active(),2);
+	controller.abort();
+	await cancelled;
+	assert.equal(await active(),1);
+	await page.eval("document.body.id='result'");
+	assert.equal((await live).ok,true);
+	assert.equal(await active(),0);
+	const replaced = assert.rejects(page.waitFor("#next"), /Document changed|context.*destroyed|target navigated/i);
+	await Promise.all([replaced, page.eval("void 0").then(() => page.goto("about:blank"))]);
+	await page.eval("document.body.id='next'");
+	assert.equal((await page.waitFor("#next")).ok,true);
 });
