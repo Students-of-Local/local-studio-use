@@ -276,25 +276,22 @@ const refFor = (el, initial) => {
 	return ref;
 };
 const editorText = el => el.childElementCount ? el.innerText : el.textContent;
-const labelledBy = (el) => {
+const labelText = (label, omit) => {
+	if (!label || label.closest(omit)) return '';
+	if (!label.querySelector(omit)) return label.innerText ?? label.textContent ?? '';
+	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+	let text = '';
+	while (walker.nextNode()) {
+		if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
+	}
+	return text;
+};
+const labelledBy = (el, omit = 'input, textarea, select, script, style') => {
 	const ids = el.getAttribute('aria-labelledby')?.trim();
 	if (!ids) return '';
 	const root = el.getRootNode();
 	const parts = [];
-	for (const id of new Set(ids.split(/\\s+/))) {
-		const label = root.getElementById(id);
-		const omit = 'input, textarea, select, script, style';
-		if (!label || label.closest(omit)) continue;
-		if (!label.querySelector(omit)) parts.push(label.innerText ?? label.textContent ?? '');
-		else {
-			const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
-			let text = '';
-			while (walker.nextNode()) {
-				if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
-			}
-			parts.push(text);
-		}
-	}
+	for (const id of new Set(ids.split(/\\s+/))) parts.push(labelText(root.getElementById(id), omit));
 	return parts.join(' ').replace(/\\s+/g, ' ').trim();
 };
 const findLabel = (el) => {
@@ -303,6 +300,22 @@ const findLabel = (el) => {
 		? root.querySelector('label[for="' + CSS.escape(el.id) + '"]')
 		: null;
 	return byFor || el.closest('label');
+};
+`;
+
+interface FindResult {
+	total: number;
+	truncated: boolean;
+	matches: { ref: string; role: string; name: string; context: string }[];
+}
+
+const CONTROL_HELPERS = `
+${DEEP_DOM_HELPERS}
+const available = el => {
+	for (let node = el; node; node = node.getRootNode().host) {
+		if (node.closest(':disabled,[disabled],[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return false;
+	}
+	return el.getClientRects().length && el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
 };
 `;
 
@@ -612,6 +625,101 @@ export class ZeroExtPage {
 		const diff = this.lastSnapLines.length ? [...added, ...removed].join("\n") || "(no changes)" : lines.join("\n");
 		this.lastSnapLines = lines;
 		return { url: res.url, title: res.title, text: lines.join("\n"), diff, refs: res.refs };
+	}
+
+	/** Rank in the page before limiting the reply. Do not disturb the snapshot diff baseline. */
+	async find(query: string, opts: { role?: string; limit?: number } = {}): Promise<FindResult> {
+		const { role, limit = 10 } = opts;
+		if (typeof query !== "string" || !query.trim() || query.length > 200) throw new Error("Use 1 to 200 characters for query");
+		if (role !== undefined && (typeof role !== "string" || !/^[a-z][a-z0-9-]{0,39}$/i.test(role))) throw new Error("Use one role such as button");
+		if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error("Use a limit from 1 to 50");
+		const result = await this.eval<FindResult>(`(() => {
+			${CONTROL_HELPERS}
+			const query = ${JSON.stringify(query.trim().toLowerCase())};
+			const filter = ${JSON.stringify(role?.toLowerCase() ?? "")};
+			const words = [...new Set(query.split(/\\s+/))];
+			const omit = 'input, textarea, select, script, style, [contenteditable], [role="textbox"], [role="searchbox"]';
+			const clean = s => (s || '').replace(/(?:[a-z][a-z0-9+.-]{0,31}:\\/\\/|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim().slice(0, 160);
+			const label = el => labelledBy(el, omit) || el.getAttribute('aria-label');
+			const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
+			const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
+			const ranked = [];
+			for (const el of queryAllDeep(document, interactiveSelector + ',summary,[role=option],[role=searchbox],[role=slider]')) {
+				const tag = el.tagName.toLowerCase();
+				const role = (el.getAttribute('role')?.trim().split(/\\s+/)[0] || (tag === 'input' ? inputs[el.type] || 'textbox' :
+					el.isContentEditable ? 'textbox' : roles[tag] || tag)).toLowerCase().slice(0, 40);
+				if (!/^[a-z][a-z0-9-]*$/.test(role) || (filter && role !== filter) || !available(el)) continue;
+				const name = clean(label(el) || labelText(findLabel(el), omit) || labelText(el, omit) ||
+					el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title'));
+				const group = el.closest('section,fieldset,article,tr,[role=row],[role=group],[role=toolbar],[role=dialog]');
+				const context = group ? clean(label(group) || labelText(group.querySelector(
+					':scope > :is(legend,h1,h2,h3,h4,h5,h6,[role=heading],th,[role=rowheader],td)'), omit)) : '';
+				const lower = name.toLowerCase(), near = context.toLowerCase();
+				const tokens = lower.split(/[^\\p{L}\\p{N}]+/u);
+				let score = lower === query ? 200 : lower.includes(query) ? 80 : 0;
+				for (const word of words) {
+					if (tokens.includes(word)) score += 30;
+					else if (lower.includes(word)) score += 10;
+					if (near.includes(word)) score += 6;
+				}
+				if (!score && query !== role) continue;
+				if (words.includes(role)) score += 12;
+				const r = el.getBoundingClientRect();
+				if (r.width < 1 || r.height < 1) continue;
+				const visible = r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+				ranked.push({el, score, visible, role, name, context});
+			}
+			ranked.sort((a,b) => b.score - a.score || b.visible - a.visible);
+			const matches = ranked.slice(0, ${limit}).map(({el, role, name, context}) =>
+				({ref: refFor(el, ${this.nextRef}), role, name, context}));
+			return {total: ranked.length, truncated: ranked.length > matches.length, matches};
+		})()`);
+		for (const item of result.matches) this.nextRef = Math.max(this.nextRef, Number(item.ref.slice(2)));
+		return result;
+	}
+
+	/** A browser pointer move, not a synthetic DOM event. Recheck the same ref after page handlers run. */
+	async hover(ref: string, signal?: AbortSignal): Promise<void> {
+		if (typeof ref !== "string" || !/^@e[1-9]\d{0,15}$/.test(ref)) throw new Error("Use a control ref from find or snapshot");
+		const resolve = `
+			${CONTROL_HELPERS}
+			const ref = ${JSON.stringify(ref)};
+			const hits = queryAllDeep(document, '[data-lsu-ref="'+ref+'"]').filter(el => globalThis.__lsuIds?.get(el) === ref);
+			const el = hits.length === 1 && hits[0];
+			const over = (x,y) => {
+				for (let node = el; node; node = node.getRootNode().host) {
+					if (!node.contains(node.getRootNode().elementFromPoint(x,y))) return false;
+				}
+				return true;
+			};
+		`;
+		signal?.throwIfAborted();
+		const point = await this.eval<{x:number; y:number} | null>(`(() => {
+			${resolve}
+			if (!el || !available(el)) return null;
+			el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+			const rect = el.getBoundingClientRect();
+			const x = (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
+			const y = (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
+			return over(x,y) ? {x,y} : null;
+		})()`);
+		if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) throw new Error("Stale, unavailable or covered control. Find it again.");
+		signal?.throwIfAborted();
+		// Hidden tabs can defer a move until Chromium's five-second input timeout.
+		// Request a single frame after dispatch, discard the pixel and await the actual
+		// input acknowledgement. Focus emulation would send visibility events to the site.
+		const [move] = await Promise.allSettled([
+			this.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: point.x, y: point.y}),
+			this.cdp.send("Page.captureScreenshot", {clip: {x: 0, y: 0, width: 1, height: 1, scale: 1}}),
+		]);
+		if (move.status === "rejected") throw move.reason;
+		// A bare :hover only matches links in quirks mode.
+		if (!await this.eval(`(() => {
+			${resolve}
+			return !!el && available(el) && el.matches('[data-lsu-ref]:hover') && over(${point.x},${point.y});
+		})()`)) {
+			throw new Error("Hover unconfirmed. Inspect this tab before trying again.");
+		}
 	}
 
 	/** Extracts every visible form field with its `@eN` ref, label, current value, and `<select>` options. */
