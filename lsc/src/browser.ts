@@ -319,50 +319,61 @@ ${DEEP_DOM_HELPERS}
 const controlRoles = 'button link textbox checkbox radio switch tab menuitem combobox option searchbox slider listbox menuitemcheckbox menuitemradio spinbutton treeitem'.split(' ');
 const candidates = interactiveSelector + ',summary,' + controlRoles.map(r => '[role~="'+r+'" i]').join(',');
 const parent = el => el.assignedSlot || el.parentElement || el.getRootNode().host;
-const insetEmpty = (path, box) => {
-	const inset = /^inset\\(([^)]+)\\)/.exec(path);
-	if (!inset) return false;
-	const [top,right=top,bottom=top,left=right] = inset[1].split(' round ')[0].split(' ');
-	const offset = (v, size) => parseFloat(v) * (v.endsWith('%') ? size/100 : 1);
-	return offset(top,box.height) + offset(bottom,box.height) >= box.height ||
-		offset(left,box.width) + offset(right,box.width) >= box.width;
-};
 const available = el => {
-	if (!el.getClientRects().length || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+	if (el.matches(':disabled,[disabled]') || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return null;
+	let {left,top,right,bottom} = el.getBoundingClientRect();
 	for (let node = el; node; node = parent(node)) {
-		if (node.matches('[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return false;
+		if (node.matches('[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return null;
 		const style = getComputedStyle(node);
-		if (node !== el && (['hidden','clip'].includes(style.overflowX) || ['hidden','clip'].includes(style.overflowY))) {
-			const box = node.getBoundingClientRect(), r = el.getBoundingClientRect();
-			if (['hidden','clip'].includes(style.overflowX) && Math.min(box.right,r.right) <= Math.max(box.left,r.left)) return false;
-			if (['hidden','clip'].includes(style.overflowY) && Math.min(box.bottom,r.bottom) <= Math.max(box.top,r.top)) return false;
+		const x = node !== el && /^(hidden|clip)$/.test(style.overflowX);
+		const y = node !== el && /^(hidden|clip)$/.test(style.overflowY);
+		if (!x && !y && style.clipPath === 'none' && style.clip === 'auto') continue;
+		const box = node.getBoundingClientRect();
+		if (x) {
+			const l = box.left + node.clientLeft;
+			left = Math.max(left,l); right = Math.min(right,l+node.clientWidth);
 		}
-		if (style.clipPath !== 'none' || style.clip !== 'auto') {
-			const box = node.getBoundingClientRect();
-			if (!box.width || !box.height || insetEmpty(style.clipPath,box) || /^circle\\(0px/.test(style.clipPath) ||
-				/^rect\\(0px,? 0px,? 0px,? 0px\\)/.test(style.clip)) return false;
+		if (y) {
+			const t = box.top + node.clientTop;
+			top = Math.max(top,t); bottom = Math.min(bottom,t+node.clientHeight);
 		}
+		const inset = /^inset\\(([^)]+)\\)/.exec(style.clipPath);
+		if (inset) {
+			const [t,r=t,b=t,l=r] = inset[1].split(' round ')[0].split(' ');
+			const offset = (v, size) => parseFloat(v) * (v.endsWith('%') ? size/100 : 1);
+			top = Math.max(top,box.top+offset(t,box.height)); bottom = Math.min(bottom,box.bottom-offset(b,box.height));
+			left = Math.max(left,box.left+offset(l,box.width)); right = Math.min(right,box.right-offset(r,box.width));
+		}
+		if (/^circle\\(0px/.test(style.clipPath) || /^rect\\(0px,? 0px,? 0px,? 0px\\)/.test(style.clip)) return null;
 	}
-	return !el.matches(':disabled,[disabled]');
+	return right > left && bottom > top ? {left,top,right,bottom} : null;
 };
 const omit = 'input, textarea, select, script, style, output, [aria-hidden=true i], [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="combobox" i]';
-const clean = s => (s || '').replace(/(?:\\b(?:[a-z][a-z0-9+.-]{0,31}:)?\\/\\/|(?:mailto|tel|data|javascript|sms|blob|file|about):|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
-const label = el => labelledBy(el, omit) || el.getAttribute('aria-label');
+const clean = s => (s || '').replace(/(?:(?:\\b[a-z][a-z0-9+.-]{0,31}:)?\\/\\/|(?:mailto|tel|data|javascript|sms|blob|file|about):|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
+const label = el => labelledBy(el, omit.replace('[aria-hidden=true i], ','')) || el.getAttribute('aria-label');
 const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
 const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
 const roleOf = el => (el.getAttribute('role')?.toLowerCase().trim().split(/\\s+/).find(r => controlRoles.includes(r)) || (el.localName === 'input' ? (el.list && /^(text|search|url|email|tel)$/.test(el.type) ? 'combobox' : inputs[el.type] || 'textbox') :
 	el.localName === 'select' && (el.multiple || el.size > 1) ? 'listbox' :
 	el.isContentEditable ? 'textbox' : roles[el.localName] || el.localName)).toLowerCase();
-const nameOf = el => clean(label(el) || labelText(findLabel(el), omit) ||
+const nameOf = el => label(el) || Array.from(el.labels || [], item => labelText(item,omit)).join(' ').trim() ||
 	(el.matches('input:is([type=submit],[type=button],[type=reset])') && el.value) ||
-	labelText(el, omit) || el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title'));
+	labelText(el, omit) || el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
 const contexts = new WeakMap();
 const contextOf = el => {
 	for (let group = parent(el); group; group = parent(group)) {
 		if (!group.matches('section,fieldset,article,tr,[role=row],[role=group],[role=toolbar],[role=dialog]')) continue;
-		const context = contexts.get(group) ?? clean(label(group) || labelText(group.querySelector(':scope > :is(th,[role=rowheader])') ||
-			group.querySelector(':scope > :is(legend,h1,h2,h3,h4,h5,h6,[role=heading],td)'), omit));
-		contexts.set(group, context);
+		let context = contexts.get(group);
+		if (context === undefined) {
+			context = label(group) || '';
+			for (const selector of ['th,[role=rowheader]', 'legend,h1,h2,h3,h4,h5,h6,[role=heading],td']) {
+				if (context) break;
+				for (const item of group.querySelectorAll(':scope > :is('+selector+')')) {
+					if (available(item) && (context = labelText(item,omit).trim())) break;
+				}
+			}
+			contexts.set(group, context);
+		}
 		if (context) return context;
 	}
 	return '';
@@ -700,7 +711,7 @@ export class ZeroExtPage {
 			for (const el of queryAllDeep(document, candidates)) {
 				const role = roleOf(el);
 				if (!/^[a-z][a-z0-9-]{0,39}$/.test(role) || (filter && role !== filter) || !available(el)) continue;
-				const name = nameOf(el), context = contextOf(el);
+				const name = clean(nameOf(el)), context = clean(contextOf(el));
 				const lower = name.toLowerCase(), near = context.toLowerCase();
 				const tokens = lower.split(/[^\\p{L}\\p{N}]+/u);
 				let score = lower === query ? 200 : lower.includes(query) ? 80 : 0;
@@ -751,7 +762,8 @@ export class ZeroExtPage {
 			${resolve}
 			if (!el || !available(el)) return null;
 			el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
-			const rect = el.getBoundingClientRect();
+			const rect = available(el);
+			if (!rect) return null;
 			const x = (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
 			const y = (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
 			return over(x,y) ? {x,y} : null;

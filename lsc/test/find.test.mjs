@@ -76,9 +76,14 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 	const web = await open(menu);
 	pages.set("/controls", `<!doctype html>
 		<section><h2>Workshop</h2><div class=host></div></section>
-		<section><h2>Work</h2><div class=host></div></section>
+		<section><h2 hidden>Secret</h2><h2>Work</h2><div class=host></div></section>
 		<script>for(const el of document.querySelectorAll('.host'))
 			el.attachShadow({mode:'open'}).innerHTML='<div role=toolbar><button>Delete</button></div>'</script>
+		<div style="height:120px;clip-path:inset(0 0 50% 0)"><div style="height:80px"></div><button>Real</button></div>
+		<section><h2>//example.org/private-path Route</h2><button id=raw>Contact2 //example.org/private-path</button></section>
+		<span id=caption aria-hidden=true>Share article</span><button aria-labelledby=caption></button>
+		<button style="width:100px;clip-path:inset(0 60% 0 0)" onmouseenter="document.getElementById('fee').hidden=false">Cost</button>
+		<button hidden id=fee>Fees</button>
 		<span id=terms hidden>Accept terms<textarea>private-fixture</textarea></span>
 		<input type=checkbox aria-labelledby=terms>
 		<section><h2>Call tel:+15551234567</h2><button>Contact mailto:private@example.org</button></section>
@@ -102,6 +107,13 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 	assert.equal((await find(controls,"Delete Work",{limit:1})).matches[0].context,"Work");
 	assert.equal((await find(controls,"private 15551234567")).total,0);
 	assert.equal((await find(controls,"Accept terms")).matches[0].name,"Accept terms");
+	const raw = (await find(controls,"Contact2")).matches[0];
+	assert.deepEqual([raw.name,raw.context],["Contact2","Route"]);
+	await ok("browse_eval",{tab:controls,expression:"raw.textContent='Contact2 //example.org/other'"});
+	assert.equal((await call("browse_hover",{tab:controls,ref:raw.ref})).isError,true);
+	assert.equal((await find(controls,"Share article")).matches[0].name,"Share article");
+	await ok("browse_hover",{tab:controls,ref:(await find(controls,"Cost")).matches[0].ref});
+	assert.equal((await find(controls,"Fees")).total,1);
 	assert.equal((await find(controls,"Contact")).matches[0].name,"Contact");
 	assert.equal((await find(controls,"Save changes",{role:"button"})).total,3);
 	assert.equal((await find(controls,"Regions",{role:"listbox"})).total,3);
@@ -173,7 +185,7 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 			'<label>Login<input value=secret-login></label><textarea>secret-body</textarea><select><option>secret-amount</option></select>' +
 			'<div contenteditable id=edit>secret-editor</div><button aria-labelledby=edit>Send</button>' +
 			'<button disabled>secret-off</button><button style="opacity:0">secret-hidden</button></section>'\`)
-		await page.eval("window.lookups=0;const section=document.querySelector('section');section.insertAdjacentHTML('beforeend','<button>Extra</button>'.repeat(700));const select=section.querySelector.bind(section);section.querySelector=(...args)=>{lookups++;return select(...args)}")
+		await page.eval("window.lookups=0;const section=document.querySelector('section');section.insertAdjacentHTML('beforeend','<button>Extra</button>'.repeat(700));const select=section.querySelectorAll.bind(section);section.querySelectorAll=(...args)=>{lookups++;return select(...args)}")
 		const hidden = await page.find("secret")
 		if (await page.eval('lookups') > 3) throw Error("rescanned the same section for every control")
 		const send = (await page.find("Send")).matches[0]
