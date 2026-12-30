@@ -63,7 +63,7 @@ interface DevicesFile {
 }
 
 /** The devices file, or undefined when it exists but can't be read as JSON. A missing file is an empty list. */
-function readDevices(): DevicesFile | undefined {
+export function readDevices(): DevicesFile | undefined {
 	try {
 		const data = readJsonFile<Partial<DevicesFile>>(devicesFile(), {});
 		if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;

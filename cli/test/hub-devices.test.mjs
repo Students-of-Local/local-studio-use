@@ -3,7 +3,10 @@
 // Run with --experimental-strip-types: it imports src/link-protocol.ts for the frame parsers.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { parseDeviceFrame, parseHubFrame } from "../src/link-protocol.ts";
 import { oldParseHubFrame } from "./helpers/old-hub-frame-parser.mjs";
 import { addDevice, cli, connect, createToken, DEFAULT_CAP, endProcess, fakeDevice, freePort, machine, rawTools, sleep, startHub, teardown, tempRoot } from "./helpers/hub-fixture.mjs";
@@ -12,8 +15,8 @@ const root = tempRoot("local-studio-hubdevices-");
 const cleanup = [];
 after(() => teardown(cleanup, root));
 
-async function hubFor(name) {
-	const hub = await startHub(root, name);
+async function hubFor(name, options) {
+	const hub = await startHub(root, name, options);
 	cleanup.push(() => hub.stop());
 	return hub;
 }
@@ -38,6 +41,49 @@ async function waitFor(check, what, timeoutMs = 15_000) {
 	throw new Error(`timed out waiting for ${what}`);
 }
 const PLATFORM = { darwin: "macOS", linux: "Linux", win32: "Windows" }[process.platform] ?? process.platform;
+
+test("a removal sweep uses one registry snapshot for all live links", async () => {
+	// In this hub process alone, simulate a file becoming unreadable after
+	// the first read of a sweep. Leave other reads and all timers running.
+	const preload = join(root, "sweep.mjs");
+	const probe = join(root, "probe");
+	writeFileSync(probe, "idle");
+	writeFileSync(preload, `
+		import fs from "node:fs";
+		import { syncBuiltinESMExports } from "node:module";
+		import { basename } from "node:path";
+		const read = fs.readFileSync, interval = globalThis.setInterval;
+		const probe = ${JSON.stringify(probe)};
+		let reads;
+		fs.readFileSync = function (path, ...args) {
+			if (reads !== undefined && typeof path === "string" && basename(path) === "hub-devices.json" && ++reads > 1)
+				throw new Error("registry became unreadable");
+			return read(path, ...args);
+		};
+		syncBuiltinESMExports();
+		globalThis.setInterval = (fn, ms, ...args) => interval(function (...values) {
+			if (ms !== 1000 || read(probe, "utf8") !== "armed") return fn.apply(this, values);
+			reads = 0;
+			try { return fn.apply(this, values); }
+			finally {
+				if (reads) fs.writeFileSync(probe, String(reads));
+				reads = undefined;
+			}
+		}, ms, ...args);
+	`);
+	const hub = await hubFor("snapshot", { env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` } });
+	const first = await fakeFor(hub, "first");
+	const second = await fakeFor(hub, "second");
+	writeFileSync(probe, "armed");
+	const reads = await waitFor(() => Number(readFileSync(probe, "utf8")), "a removal sweep with both devices");
+	assert.equal(reads, 1);
+	assert.equal(first.ws.readyState, first.ws.OPEN);
+	assert.equal(second.ws.readyState, second.ws.OPEN);
+	assert.equal(hub.run(["hub", "remove", "first"]).code, 0);
+	await waitFor(() => first.closedCode(), "a fresh sweep to notice removal");
+	assert.equal(first.closedCode(), 4001);
+	assert.equal(second.ws.readyState, second.ws.OPEN);
+});
 
 const ROSTER = {
 	t: "roster",

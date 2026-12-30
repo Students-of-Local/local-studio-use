@@ -22,11 +22,11 @@ import { LockTimeoutError } from "./files.ts";
 import {
 	authenticateDevice,
 	type DeviceRecord,
-	devicesReadable,
 	HubStateError,
 	type LiveDevice,
 	loadDevices,
 	mintConnectCode,
+	readDevices,
 	redeemConnectCode,
 	touchDevice,
 	writeLive,
@@ -1142,9 +1142,10 @@ export async function startHub(options: HubOptions): Promise<HubHandle> {
 	// A device removed with `local-studio-browser hub remove` (another process) loses its link within a second.
 	timers.push(
 		setInterval(() => {
-			// A file that can't be read is not a revocation: keep the links until it can.
-			if (!devicesReadable()) return;
-			const known = new Map(loadDevices().devices.map((d) => [d.id, d.sha256]));
+			// Use one snapshot. A failed second read could otherwise look like every device was removed.
+			const registry = readDevices();
+			if (!registry) return;
+			const known = new Map(registry.devices.map((d) => [d.id, d.sha256]));
 			for (const link of [...links.values()]) {
 				if (known.get(link.device.id) === link.device.sha256) continue;
 				// Gone from the list at once; the socket closes now, or is cut a second later if the device doesn't answer.
