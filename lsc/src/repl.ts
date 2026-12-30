@@ -82,15 +82,82 @@ function completed(result: unknown, tools: string[], window: number): boolean {
 		(line.verified === true || (tools[i] === "wait_for" && line.verified === undefined)));
 }
 
+const protectedText = /password|secure|protected|hidden|offscreen/i;
+
+function textTarget(window: number, label: unknown, role: unknown) {
+	if (!Number.isSafeInteger(window) || typeof label !== "string" || !label.trim() ||
+		(role !== undefined && (typeof role !== "string" || !role.trim()))) {
+		throw new Error("Use a window ID, a nonempty accessible name and an optional role.");
+	}
+	if (/password|passcode/i.test(label) || (role && protectedText.test(role))) {
+		throw new Error("Choose a non-sensitive text control.");
+	}
+	return { window, name: label, ...(role === undefined ? {} : { role }), limit: 2 };
+}
+
+// A find value can be just a preview. Read the live title and text using the full
+// reference from this find, never a bare row from a concurrent window's snapshot.
+async function readText(call: NativeCall, target: ReturnType<typeof textTarget>): Promise<string> {
+	const {window, name, role} = target;
+	function checked(data: unknown): data is Args {
+		return record(data) && data.error == null && (!("truncated" in data) || data.truncated === false) &&
+			(!("complete" in data) || data.complete === true) &&
+			!("window" in data && data.window !== window) &&
+			!("target" in data && (!record(data.target) || data.target.window !== window));
+	}
+	function payload(reply: unknown) {
+		if (!checked(reply) || reply.ok !== true || !checked(reply.data)) {
+			throw new Error("Incomplete desktop read. Inspect the window.");
+		}
+		return reply.data;
+	}
+	const data = payload(await call("find", target));
+	const row = Array.isArray(data.matches) && data.matches.length === 1 ? data.matches[0] : null;
+	if (data.window !== window || data.count !== 1 || !checked(row) || (row.name ?? row.title) !== name ||
+		typeof row.role !== "string" || !row.role.trim() || (role !== undefined && row.role !== role)) {
+		throw new Error("Expected one exact desktop match. Check the name, role and window.");
+	}
+	if (row.visible === false || row.hidden || row.offscreen || row.secure || row.protected || row.password ||
+		protectedText.test([row.role, row.subrole, row.states].join(" "))) {
+		throw new Error("Cannot read a protected or hidden control.");
+	}
+	const ref = row.ref ?? row.ref_id;
+	if (typeof ref !== "string" || !/^@s[a-z0-9]+:e[1-9]\d*$/.test(ref) ||
+		ref.slice(1, ref.indexOf(":")) !== data.snapshot_id || ("ref_id" in row && row.ref_id !== ref)) {
+		throw new Error("Expected a reference from the current desktop read.");
+	}
+	async function get(property: string) {
+		const item = payload(await call("get", {ref, property}));
+		if ((item.ref ?? item.ref_id) !== ref || ("ref_id" in item && item.ref_id !== ref) ||
+			item.property !== property || typeof item.value !== "string") throw new Error("Unconfirmed desktop text.");
+		return item.value;
+	}
+	if (await get("title") !== name) throw new Error("Desktop control changed. Check the window.");
+	return get("text");
+}
+
+function expectedText(window: number, opts: Args) {
+	if (!("expectText" in opts)) return;
+	const expected = opts.expectText;
+	if (!record(expected) || Object.keys(expected).some(k => !["label", "role", "text"].includes(k))) {
+		throw new Error("Use expectText: {label, role?, text}.");
+	}
+	const { label, role, text } = expected;
+	if (typeof text !== "string" || !text.trim()) throw new Error("Expect nonempty desktop text.");
+	return { target: textTarget(window, label, role), text };
+}
+
 async function windowSteps(call: NativeCall, window: number, list: Args[], opts: Args = {}) {
 	if (!Number.isSafeInteger(window) || !Array.isArray(list) || !record(opts)) {
 		throw new Error("Use a safe integer window ID, a step list and an options object.");
 	}
 	const { requireComplete, wait } = opts;
-	if (Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait") ||
+	const expected = expectedText(window, opts);
+	if (expected && requireComplete !== true) throw new Error("expectText requires requireComplete: true.");
+	if (Object.keys(opts).some(key => key !== "requireComplete" && key !== "wait" && key !== "expectText") ||
 		(requireComplete !== undefined && typeof requireComplete !== "boolean") ||
 		(wait !== undefined && !(typeof wait === "number" && Number.isInteger(wait) && wait >= 0 && wait <= 120))) {
-		throw new Error("Use requireComplete (boolean) and wait (0 to 120 seconds) as step options.");
+		throw new Error("Use requireComplete (boolean), wait (0 to 120 seconds) and optional expectText.");
 	}
 	// Construct the wire list ourselves. A custom toJSON or a hidden target must
 	// never turn an explicit window or ref into an implicit one.
@@ -127,6 +194,14 @@ async function windowSteps(call: NativeCall, window: number, list: Args[], opts:
 	if (requireComplete && !completed(result, steps.map(s => stepName(s.tool)), window)) {
 		throw Object.assign(new Error("Batch not confirmed. Inspect the window before retrying. Earlier actions may have landed."), { result });
 	}
+	if (expected) {
+		try {
+			if (await readText(call, expected.target) !== expected.text) throw new Error("Desktop text did not match.");
+		} catch (cause) {
+			const why = cause instanceof Error ? cause.message : String(cause);
+			throw Object.assign(new Error(`Batch ran. Inspect the window before retrying. ${why}`, {cause}), {result});
+		}
+	}
 	return result;
 }
 
@@ -143,6 +218,10 @@ function createWindowHandle(call: NativeCall, windowId: number | string) {
 		snap: (opts: Record<string, unknown> = {}) => call("snapshot", { window: wid, ...opts }),
 		snapshot: (opts: Record<string, unknown> = {}) => call("snapshot", { window: wid, ...opts }),
 		find: (query: string, opts: Record<string, unknown> = {}) => call("find", { window: wid, text: query, ...opts }),
+		readText: async (label: string, opts: Args = {}) => {
+			if (!record(opts) || Object.keys(opts).some(key => key !== "role")) throw new Error("Use readText(label, {role}).");
+			return readText(call, textTarget(wid, label, opts.role));
+		},
 		get: (ref: string, opts: Record<string, unknown> = {}) => call("get", { ref, ...opts }),
 		click: (target: string | Record<string, unknown>, opts: Record<string, unknown> = {}) =>
 			typeof target === "string"

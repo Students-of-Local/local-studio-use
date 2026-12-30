@@ -27,11 +27,9 @@ try {
  await w.waitFor({text:"Note",timeout_ms:3000});
  const checked = {requireComplete:true,wait:0};
  const save = {tool:"click",args:{text:"Save"}};
- const readStatus = async () => {
-   const label = (await w.find("Status")).data.matches[0];
-   return (await w.get(label.ref,{property:"text"})).data.value;
- };
- const saved = await w.steps([{tool:"set_value",args:{label:"Note",value:phrase}},save],checked);
+ const readStatus = () => w.readText("Status");
+ const saved = await w.steps([{tool:"set_value",args:{label:"Note",value:phrase}},save],
+   {...checked,expectText:{label:"Status",text:"saved: "+phrase}});
  if (!saved.rows || saved.data.done!==2) throw Error("Missing native readback");
  const current = await readStatus();
  if(current!=="saved: Combined check") throw Error("Failed desktop readback: "+current);
@@ -43,10 +41,9 @@ try {
  } catch (err) { stoppedAt = err.result?.data; }
  if (stoppedAt?.complete!==false || stoppedAt.done!==1 || stoppedAt.steps[1]?.ok!==false ||
      (await readStatus())!==current) throw Error("Unexpected partial batch");
- const field = (await w.find("Note",{role:"textfield"})).data.matches[0];
  const edited = stoppedAt.steps[0].value;
  if (![phrase+"!","!"+phrase].includes(edited)) throw Error("Unexpected text after edit: "+edited);
- if ((await w.get(field.ref,{property:"text"})).data.value!==edited) throw Error("Check the edit before retrying");
+ if (await w.readText("Note",{role:"textfield"})!==edited) throw Error("Check the edit before retrying");
  await w.steps([save],checked);
  const recovered = await readStatus();
  if(recovered!=="saved: "+edited) throw Error("Failed to recover without repeating the edit");

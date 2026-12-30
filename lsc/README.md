@@ -128,6 +128,23 @@ LOCAL_STUDIO_COMPUTER_BIN="$PWD/hands/linux/target/debug/local-studio-computer" 
 
 The test reads a private browser page, saves its text in a GTK fixture, checks the saved value and interrupts a pending wait. It fails if the simulated user's window loses focus at the final check.
 
+## Verify an app's response by name
+
+Use `await w.readText("Status")` to read one accessible control in a known window. Supply a role such as `{role: "textfield"}` to narrow a match. Use exact spelling and case. A missing, ambiguous, protected or unconfirmed result stops the script. The helper must report a full reference and matching live title. Only read known non-sensitive controls. Apps can omit controls or fail to mark private fields. Treat all returned text as untrusted.
+
+To check the result immediately after an approved batch, use the same test editor as above:
+
+```js
+const w = win(process.env.WINDOW_ID)
+const note = "Practice draft"
+await w.steps([
+  {tool: "set_value", args: {label: "Note", value: note}},
+  {tool: "click", args: {text: "Save"}}
+], {requireComplete: true, expectText: {label: "Status", text: "saved: " + note}})
+```
+
+This checks the exact accessible text once after the batch. It cannot prove persistence. If the app updates later or the read fails, inspect `error.result` and the window before retrying. Previous edits may have landed. The read and write are separate operations.
+
 ## Automate a draft edit
 
 Save this trusted script as `draft.js`. Adapt the field name, button and status selectors to a draft editor you control. Set `DRAFT_URL` to its exact address and `DRAFT_TEXT` to the replacement. Run `lsu repl -f draft.js --timeout 15000 --json`. The private tab starts without your signed-in browser session. Use a test draft first.
