@@ -70,6 +70,41 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 		assert.equal((await call("browse_find",args)).isError,true);
 	}
 	const web = await open(menu);
+	pages.set("/controls", `<!doctype html>
+		<section><h2>Workshop</h2><div class=host></div></section>
+		<section><h2>Work</h2><div class=host></div></section>
+		<script>for(const el of document.querySelectorAll('.host'))
+			el.attachShadow({mode:'open'}).innerHTML='<div role=toolbar><button>Delete</button></div>'</script>
+		<section><h2>Call tel:+15551234567</h2><button>Contact mailto:private@example.org</button></section>
+		<input type=submit value="Save changes"><input type=button value="Save changes"><button><img alt="Save changes"></button>
+		<select multiple aria-label=Regions></select><select size=5 aria-label=Regions></select>
+		<select aria-label=Regions></select><div role=listbox aria-label=Regions>Areas</div>
+		<button style="clip-path:inset(100%)">Real</button><button>${"a".repeat(161)} Publish</button>
+		<a href="/old" id=old onmousemove="window.moved=true">Products</a>
+		<button onmouseenter="document.getElementById('menu').hidden=false">Options</button>
+		<div hidden id=menu><div role=menuitemcheckbox>Archived</div><div role=menuitemradio>Newest</div>
+			<div role=treeitem>Root</div><div role=spinbutton aria-label=Seats>12</div></div>
+		<div style="height:3000px"></div><button>Real</button>`);
+	const controls = await open({id:"controls"});
+	assert.equal((await find(controls,"Delete Work",{limit:1})).matches[0].context,"Work");
+	assert.equal((await find(controls,"private 15551234567")).total,0);
+	assert.equal((await find(controls,"Contact")).matches[0].name,"Contact");
+	assert.equal((await find(controls,"Save changes",{role:"button"})).total,3);
+	assert.equal((await find(controls,"Regions",{role:"listbox"})).total,3);
+	assert.equal((await find(controls,"Regions",{role:"combobox"})).total,1);
+	assert.equal((await find(controls,"Real")).total,1);
+	assert.match((await find(controls,"Publish")).matches[0].name,/Publish$/);
+	const old = (await find(controls,"Products")).matches[0];
+	await ok("browse_eval",{tab:controls,expression:"old.removeAttribute('href');old.textContent='Unavailable';window.moved=false"});
+	assert.equal((await call("browse_hover",{tab:controls,ref:old.ref})).isError,true);
+	assert.equal(parse(await ok("browse_eval",{tab:controls,expression:"window.moved"})),false);
+	const options = (await find(controls,"Options")).matches[0];
+	await ok("browse_hover",{tab:controls,ref:options.ref});
+	for (const [role, query] of [["menuitemcheckbox","Archived"],["menuitemradio","Newest"],["treeitem","Root"],["spinbutton","Seats"]]) {
+		assert.equal((await find(controls,query,{role})).total,1,role);
+	}
+
+
 	assert.equal((await find(web,"Pricing link")).total,0);
 	assert.equal((await find(web,"Pricing")).total,0);
 	const products = (await find(web,"Products menu link",{role:"link"})).matches[0];
@@ -108,7 +143,9 @@ test("find and hover solve legacy browser tasks in private tabs with no extensio
 			'<label>Login<input value=secret-login></label><textarea>secret-body</textarea><select><option>secret-amount</option></select>' +
 			'<div contenteditable id=edit>secret-editor</div><button aria-labelledby=edit>Send</button>' +
 			'<button disabled>secret-off</button><button style="opacity:0">secret-hidden</button></section>'\`)
+		await page.eval("window.lookups=0;const section=document.querySelector('section');section.insertAdjacentHTML('beforeend','<button>Extra</button>'.repeat(700));const select=section.querySelector.bind(section);section.querySelector=(...args)=>{lookups++;return select(...args)}")
 		const hidden = await page.find("secret")
+		if (await page.eval('lookups') > 3) throw Error("rescanned the same section for every control")
 		const send = (await page.find("Send")).matches[0]
 		await page.eval("window.clicks=0; onclick=()=>clicks++; document.body.insertAdjacentHTML('beforeend','<div id=cover style=position:fixed;inset:0></div>')")
 		const attempt = () => page.hover(send.ref).then(() => "ok", e => e.message)

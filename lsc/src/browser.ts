@@ -278,11 +278,16 @@ const refFor = (el, initial) => {
 const editorText = el => el.childElementCount ? el.innerText : el.textContent;
 const labelText = (label, omit) => {
 	if (!label || label.closest(omit)) return '';
-	if (!label.querySelector(omit)) return label.innerText ?? label.textContent ?? '';
-	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+	if (!label.firstElementChild || (!label.querySelector(omit) && !label.querySelector('img[alt]'))) return label.innerText ?? label.textContent ?? '';
+	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
 	let text = '';
 	while (walker.nextNode()) {
-		if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
+		const node = walker.currentNode;
+		const element = node.nodeType === 3 ? node.parentElement : node;
+		if (!element.closest(omit) && element.checkVisibility({checkVisibilityCSS:true})) {
+			if (node.nodeType === 3) text += node.data;
+			else if (node.localName === 'img') text += ' ' + node.alt + ' ';
+		}
 	}
 	return text;
 };
@@ -311,12 +316,46 @@ interface FindResult {
 
 const CONTROL_HELPERS = `
 ${DEEP_DOM_HELPERS}
+const candidates = interactiveSelector + ',summary,' +
+	'button link textbox checkbox radio switch tab menuitem combobox option searchbox slider listbox menuitemcheckbox menuitemradio spinbutton treeitem'.split(' ').map(r => '[role~="'+r+'" i]').join(',');
+const parent = el => el.assignedSlot || el.parentElement || el.getRootNode().host;
 const available = el => {
-	for (let node = el; node; node = node.getRootNode().host) {
-		if (node.closest(':disabled,[disabled],[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return false;
+	if (!el.getClientRects().length || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+	for (let node = el; node; node = parent(node)) {
+		if (node.matches('[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return false;
+		const style = getComputedStyle(node);
+		if (style.clipPath !== 'none' || style.clip !== 'auto') {
+			const box = node.getBoundingClientRect();
+			if (!box.width || !box.height || /^inset\\((?:100|[5-9]\\d)%\\)$|^circle\\(0px/.test(style.clipPath) ||
+				/^rect\\(0px,? 0px,? 0px,? 0px\\)/.test(style.clip)) return false;
+		}
 	}
-	return el.getClientRects().length && el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+	return !el.matches(':disabled,[disabled]');
 };
+const omit = 'input, textarea, select, script, style, output, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="combobox" i]';
+const clean = s => (s || '').replace(/(?:\\b[a-z][a-z0-9+.-]{0,31}:|\\/\\/|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
+const label = el => labelledBy(el, omit) || el.getAttribute('aria-label');
+const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
+const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
+const roleOf = el => (el.getAttribute('role')?.trim().split(/\\s+/)[0] || (el.localName === 'input' ? inputs[el.type] || 'textbox' :
+	el.localName === 'select' && (el.multiple || el.size > 1) ? 'listbox' :
+	el.isContentEditable ? 'textbox' : roles[el.localName] || el.localName)).toLowerCase();
+const nameOf = el => clean(label(el) || labelText(findLabel(el), omit) ||
+	(el.matches('input:is([type=submit],[type=button],[type=reset])') && el.value) ||
+	labelText(el, omit) || el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title'));
+const contexts = new WeakMap();
+const contextOf = el => {
+	for (let group = parent(el); group; group = parent(group)) {
+		if (!group.matches('section,fieldset,article,tr,[role=row],[role=group],[role=toolbar],[role=dialog]')) continue;
+		const context = contexts.get(group) ?? clean(label(group) || labelText(group.querySelector(':scope > :is(th,[role=rowheader])') ||
+			group.querySelector(':scope > :is(legend,h1,h2,h3,h4,h5,h6,[role=heading],td)'), omit));
+		contexts.set(group, context);
+		if (context) return context;
+	}
+	return '';
+};
+const identity = el => JSON.stringify([roleOf(el), nameOf(el), contextOf(el), el.getAttribute('href')]);
+const identities = globalThis.__lsuControls ??= new WeakMap();
 `;
 
 // Observe parsing only in a private world. A script can schedule work and remove
@@ -638,29 +677,20 @@ export class ZeroExtPage {
 			const query = ${JSON.stringify(query.trim().toLowerCase())};
 			const filter = ${JSON.stringify(role?.toLowerCase() ?? "")};
 			const words = [...new Set(query.split(/\\s+/))];
-			const omit = 'input, textarea, select, script, style, [contenteditable], [role="textbox"], [role="searchbox"]';
-			const clean = s => (s || '').replace(/(?:[a-z][a-z0-9+.-]{0,31}:\\/\\/|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim().slice(0, 160);
-			const label = el => labelledBy(el, omit) || el.getAttribute('aria-label');
-			const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
-			const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
 			const ranked = [];
-			for (const el of queryAllDeep(document, interactiveSelector + ',summary,[role=option],[role=searchbox],[role=slider]')) {
-				const tag = el.tagName.toLowerCase();
-				const role = (el.getAttribute('role')?.trim().split(/\\s+/)[0] || (tag === 'input' ? inputs[el.type] || 'textbox' :
-					el.isContentEditable ? 'textbox' : roles[tag] || tag)).toLowerCase().slice(0, 40);
-				if (!/^[a-z][a-z0-9-]*$/.test(role) || (filter && role !== filter) || !available(el)) continue;
-				const name = clean(label(el) || labelText(findLabel(el), omit) || labelText(el, omit) ||
-					el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title'));
-				const group = el.closest('section,fieldset,article,tr,[role=row],[role=group],[role=toolbar],[role=dialog]');
-				const context = group ? clean(label(group) || labelText(group.querySelector(
-					':scope > :is(legend,h1,h2,h3,h4,h5,h6,[role=heading],th,[role=rowheader],td)'), omit)) : '';
+			for (const el of queryAllDeep(document, candidates)) {
+				const role = roleOf(el);
+				if (!/^[a-z][a-z0-9-]{0,39}$/.test(role) || (filter && role !== filter) || !available(el)) continue;
+				const name = nameOf(el), context = contextOf(el);
 				const lower = name.toLowerCase(), near = context.toLowerCase();
 				const tokens = lower.split(/[^\\p{L}\\p{N}]+/u);
 				let score = lower === query ? 200 : lower.includes(query) ? 80 : 0;
 				for (const word of words) {
 					if (tokens.includes(word)) score += 30;
 					else if (lower.includes(word)) score += 10;
-					if (near.includes(word)) score += 6;
+					if (near === word) score += 24;
+					else if (near.split(/[^\\p{L}\\p{N}]+/u).includes(word)) score += 16;
+					else if (near.includes(word)) score += 6;
 				}
 				if (!score && query !== role) continue;
 				if (words.includes(role)) score += 12;
@@ -670,8 +700,11 @@ export class ZeroExtPage {
 				ranked.push({el, score, visible, role, name, context});
 			}
 			ranked.sort((a,b) => b.score - a.score || b.visible - a.visible);
-			const matches = ranked.slice(0, ${limit}).map(({el, role, name, context}) =>
-				({ref: refFor(el, ${this.nextRef}), role, name, context}));
+			const matches = ranked.slice(0, ${limit}).map(({el, role, name, context}) => {
+				identities.set(el, identity(el));
+				const shorten = s => s.length <= 160 ? s : s.slice(0, 79) + '…' + s.slice(-80);
+				return {ref: refFor(el, ${this.nextRef}), role, name:shorten(name), context:shorten(context)};
+			});
 			return {total: ranked.length, truncated: ranked.length > matches.length, matches};
 		})()`);
 		for (const item of result.matches) this.nextRef = Math.max(this.nextRef, Number(item.ref.slice(2)));
@@ -685,7 +718,9 @@ export class ZeroExtPage {
 			${CONTROL_HELPERS}
 			const ref = ${JSON.stringify(ref)};
 			const hits = queryAllDeep(document, '[data-lsu-ref="'+ref+'"]').filter(el => globalThis.__lsuIds?.get(el) === ref);
-			const el = hits.length === 1 && hits[0];
+			const target = hits.length === 1 && hits[0];
+			const el = target && target.matches(candidates) && (!identities.has(target) ||
+				identities.get(target) === identity(target)) && target;
 			const over = (x,y) => {
 				for (let node = el; node; node = node.getRootNode().host) {
 					if (!node.contains(node.getRootNode().elementFromPoint(x,y))) return false;
