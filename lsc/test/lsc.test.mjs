@@ -2165,5 +2165,32 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 	assert.ok((await ui(a,'q("main section button:last-child").click();return q("textarea").value')).includes(original));
 	const stale=await ui(a,'document.querySelector("#long").textContent="Changed";q("main section button:last-child").click();return q("output").textContent');
 	assert.match(stale,/Page changed/);
+	await a.eval(`document.body.insertAdjacentHTML("beforeend",
+		'<p>Coast<span style="display:contents">line<span hidden>private</span></span></p>' +
+		'<button>Sea<span style="display:contents">plane</span></button>' +
+		'<h2>Air<span style="display:contents">port</span></h2>' +
+		'<blockquote role="heading" aria-label="Schedule"><p>Ferry departs at noon</p></blockquote>' +
+		'<p>' + 'İ'.repeat(30) + 'Ferryboat</p>' +
+		'<p>' + 'W'.repeat(24) + 'Lighthouse</p>' +
+		'<p>' + 'a'.repeat(12001) + 'Breakwater</p><p>' + 'a'.repeat(12001) + '<b>Breakwater</b></p>')`);
+	for (const name of ["Coastline","Seaplane","Airport","Schedule","Ferry departs at noon"]) {
+		const hit=await ui(a,`search(${JSON.stringify(name)});return q("main button")?.title`);
+		assert.equal(hit,"Show "+name);
+	}
+	const added=await ui(a,'search("coastline");click("Add Coastline");search("ferry departs");click("Add Ferry departs at noon");return q("textarea").value');
+	assert.match(added,/Text • Coastline\n[\s\S]*Text • Ferry departs at noon/);
+	assert.doesNotMatch(added,/private/);
+	assert.match(await ui(a,'search("ferryboat");return q("main button").title'),/Ferryboat$/);
+	const matchVisible=await ui(a,`
+		search("lighthouse");
+		const button=q("main button"),text=button.lastChild,range=document.createRange();
+		range.setStart(text,text.data.indexOf("Lighthouse"));range.setEnd(text,text.data.length);
+		const bounds=button.getBoundingClientRect();
+		return [...range.getClientRects()].every(rect=>rect.left>=bounds.left && rect.right<=bounds.right && rect.bottom<=bounds.bottom);
+	`);
+	assert.equal(matchVisible,true);
+	assert.equal(await ui(a,'search("breakwater");return q("main").querySelectorAll("section").length'),2);
+	assert.match(await ui(a,'q("main section button:last-child").click();return q("output").textContent'),/Too much text/);
+	assert.equal(await ui(a,'return q("textarea").value'),added);
 	assert.deepEqual(requests,[]);
 });
