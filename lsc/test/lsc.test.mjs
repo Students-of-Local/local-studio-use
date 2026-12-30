@@ -684,6 +684,16 @@ test("lsu mcp drives browse_navigate, browse_select, browse_press, browse_wait_f
 	const snapDiff = await call(11, "browse_snapshot", { tab, diff: true });
 	assert.match(snapDiff.content[0].text, /\(no changes\)|\+ \[@e/);
 
+	// Cancel only one concurrent wait. A leaked request would keep the exclusive batch busy.
+	child.stdin.write(JSON.stringify({jsonrpc:"2.0",id:13,method:"tools/call",
+		params:{name:"browse_wait_for",arguments:{tab,target:"#missing"}}}) + "\n");
+	const live = call(14, "browse_wait_for", {tab, target:"#ready"});
+	await call(15, "browse_eval", {tab, expression:"true"});
+	child.stdin.write(JSON.stringify({jsonrpc:"2.0",method:"notifications/cancelled",params:{requestId:13}}) + "\n");
+	await call(16, "browse_eval", {tab, expression:"document.body.id='ready'"});
+	assert.equal(JSON.parse((await live).content[0].text).ok,true);
+	assert.ok(!(await call(17,"browse_run",{tab,url:base,steps:["read","#ready"]})).isError);
+
 	const closedRes = await call(12, "browse_close", { tab });
 	assert.equal(JSON.parse(closedRes.content[0].text).closed, true);
 });
@@ -1814,4 +1824,115 @@ test("cancelling while navigation samples the frame prevents a website visit", a
 	acknowledge({frameTree:{frame:{id:"tab",loaderId:"initial"}}});
 	await assert.rejects(run, {name:"AbortError"});
 	assert.deepEqual(sent,["Network.enable","Page.getFrameTree","Network.disable"]);
+});
+
+test("browser waits react in one evaluation, cancel independently and stay in one document", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const page = await browser.openTab();
+	const first = new AbortController();
+	const send = page.cdp.send;
+	let release;
+	page.cdp.send = () => new Promise(resolve => { release = resolve; });
+	const pending = page.waitFor("#absent", {signal:first.signal, timeoutMs:500});
+	first.abort();
+	await assert.rejects(pending, {message:"Wait cancelled"});
+	release({});
+	page.cdp.send = send;
+	await page.waitFor("body");
+	const inspect = expression => send("Runtime.evaluate", {uniqueContextId:page.waitContext.uniqueId,expression,returnByValue:true});
+	await inspect("globalThis.savedInterval=setInterval; globalThis.setInterval=()=>0; void 0");
+	await page.eval(`document.body.innerHTML='<form><input name="shadowRoot"><input name="shadowRoot"></form>'`);
+	const inserted = page.waitFor("#inserted",{timeoutMs:1000});
+	await page.eval("void 0");
+	assert.equal((await inspect("Object.keys(globalThis).some(k=>k.startsWith('lsuWait'))")).result.value,true);
+	await page.eval(`setTimeout(()=>{
+		const outer=document.createElement("div"), inner=document.createElement("div");
+		outer.attachShadow({mode:"open"}).append(inner);
+		inner.attachShadow({mode:"open"}).innerHTML='<button id="inserted"></button>';
+		document.body.append(outer);
+	},40); void 0`);
+	await inserted;
+	await page.eval(`document.body.innerHTML='<form name="querySelectorAll"></form><form name="querySelector"></form>'`);
+	await inspect(`globalThis.scanned = 0;
+		for (const proto of [Document.prototype, Element.prototype]) {
+			const all = proto.querySelectorAll;
+			proto.querySelectorAll = function(...args) {
+				const result = all.apply(this,args); scanned += result.length; return result;
+			};
+		} void 0`);
+	const nested = page.waitFor("#nested-ready",{timeoutMs:1000});
+	await page.eval(`setTimeout(()=>{
+		let leaf=document.body;
+		for(let i=0;i<150;i++) leaf=leaf.appendChild(document.createElement('div'));
+		leaf.attachShadow({mode:'open'}).innerHTML='<b id="nested-ready"></b>';
+	},40);void 0`);
+	await nested;
+	assert.ok((await inspect('scanned')).result.value < 500, "rescanned nested mutations");
+	const removed = page.waitFor("#nested-ready",{gone:true,timeoutMs:1000});
+	await page.eval("setTimeout(()=>document.body.lastChild.remove(),40);void 0");
+	await removed;
+	for (const destination of ["frame.contentDocument.body", "closedHost.attachShadow({mode:'closed'})"]) {
+		await page.eval(`document.body.innerHTML='<iframe id="frame"></iframe><div id="closedHost"></div><div id="moving"></div>';
+			window.testRoot=moving.attachShadow({mode:"open"}); testRoot.innerHTML='<button id="here"></button>'`);
+		const gone = page.waitFor("#here",{gone:true,timeoutMs:1000});
+		const absent = assert.rejects(page.waitFor("#there",{timeoutMs:250}), /timed out/);
+		await page.eval(`setTimeout(()=>{
+			${destination}.append(testRoot.host);
+			testRoot.appendChild(document.createElement("button")).id="there";
+		},40); void 0`);
+		await Promise.all([gone,absent]);
+	}
+	await inspect("globalThis.setInterval=globalThis.savedInterval; delete globalThis.savedInterval");
+	page.cdp.send = (method,params,...rest) => params.awaitPromise ? Promise.resolve({exceptionDetails:{text:"Uncaught"}}) : send(method,params,...rest);
+	await assert.rejects(page.waitFor("body"), /Wait evaluation failed/);
+	let evaluations = 0;
+	page.cdp.send = (method,...args) => {
+		if (method === "Runtime.evaluate") evaluations++;
+		return send(method,...args);
+	};
+	await page.eval(`document.body.innerHTML='<input type=checkbox><div id=host></div><div id=noise></div>';
+		window.busy=setInterval(()=>noise.textContent=Date.now(), 4);
+		setTimeout(()=>document.body.append("Saved: [OK"), 130); void 0`);
+	evaluations = 0;
+	assert.equal((await page.waitFor("saved: [ok")).ok,true);
+	assert.equal(evaluations,1);
+	await page.eval("clearInterval(busy); setTimeout(()=>document.querySelector('input').checked=true, 30); void 0");
+	await page.waitFor("input:checked");
+	await page.eval(`setTimeout(()=>{
+		const root=host.attachShadow({mode:"open"});
+		root.innerHTML="<div></div>";
+		root.firstChild.attachShadow({mode:"open"}).innerHTML='<button id="inside"></button>';
+	},30); void 0`);
+	await page.waitFor("#inside");
+	const stillThere = assert.rejects(page.waitFor("#inside",{gone:true,timeoutMs:140}), /timed out/);
+	await page.eval(`setTimeout(()=>{
+		host.remove();
+		document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'}).innerHTML='<i id="inside"></i>';
+	},40); void 0`);
+	await stillThere;
+	await page.eval(`document.body.innerHTML="#Inside"; void 0`);
+	await assert.rejects(page.waitFor("#inside",{gone:true,timeoutMs:70}), /timed out/);
+	await page.eval("document.body.lastChild.remove()");
+	await page.waitFor("#inside",{gone:true});
+	const active = async () => (await send("Runtime.evaluate", {uniqueContextId:page.waitContext.uniqueId,
+		expression:"Object.keys(globalThis).filter(k=>k.startsWith('lsuWait')).length", returnByValue:true})).result.value;
+	assert.equal(await active(),0);
+	const controller = new AbortController();
+	const cancelled = assert.rejects(page.waitFor("#absent",{signal:controller.signal}), /cancel/i);
+	const live = page.waitFor("#result");
+	await page.eval("void 0");
+	assert.equal(await active(),2);
+	controller.abort();
+	await cancelled;
+	assert.equal(await active(),1);
+	await page.eval("document.body.id='result'");
+	assert.equal((await live).ok,true);
+	assert.equal(await active(),0);
+	const replaced = assert.rejects(page.waitFor("#next"), /Document changed|context.*destroyed|target navigated/i);
+	await Promise.all([replaced, page.eval("void 0").then(() => page.goto("about:blank"))]);
+	await page.eval("document.body.id='next'");
+	assert.equal((await page.waitFor("#next")).ok,true);
 });
