@@ -38,6 +38,8 @@ async function exercise(t, code) {
 			if (scenario === "foreign") row.ref="@s8:e2";
 			if (scenario === "wrong") data.window=13;
 			if (scenario === "flag") row.secret=true;
+			if (scenario === "stateMap") row.states={secret:true};
+			if (scenario === "nested") row.states=[{hidden:true}];
 			if (scenario === "state") row.states=["secret"];
 			if (scenario === "secure") row.role="securetextfield";
 			if (scenario === "protectedState") row.states=["protected"];
@@ -48,7 +50,7 @@ async function exercise(t, code) {
 		}
 		if (name === "get") {
 			const {ref,property}=input;
-			if (scenario === "stale" || scenario === "denied") return err(scenario,"read refused","never");
+			if (scenario === "multipart" || scenario === "stale" || scenario === "denied") return err(scenario,"read refused","never");
 			if (scenario === "softDenial") return err("permission_denied","read refused","never");
 			if (property === "title") {
 				const title = {ref,property,value:scenario === "renamed" ? "new" : scenario};
@@ -58,6 +60,9 @@ async function exercise(t, code) {
 			}
 			if (scenario === "textConflict") return {...ok({ref,property,value:"ready"}),snapshot_id:"s8"};
 			const item = {ref,property,value:scenario === "empty" ? "" : scenario === "long" ? "x".repeat(800) : "ready"};
+			if (scenario === "otherName") item.name="Other";
+			if (scenario === "otherRole") item.role="button";
+			if (scenario === "notOK") item.ok=false;
 			if (scenario === "textFlag") item.secure=true;
 			if (scenario === "badRef") item.ref="@s9:e3";
 			if (scenario === "badWindow") item.target={window:99};
@@ -66,7 +71,7 @@ async function exercise(t, code) {
 			if (scenario === "clipped") item.truncated=true;
 			return ok(item);
 		}`).replace('isError: !envelope.ok', 'isError: scenario !== "softDenial" && !envelope.ok')
-		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="extra" ? [{type:"text",text:7}] : [])]'));
+		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="multipart" && !envelope.ok ? [{type:"text",text:"contact owner"}] : scenario==="extra" ? [{type:"text",text:7}] : [])]'));
 	const {stdout} = await promisify(execFile)(process.execPath, [cli,"repl","--json","--timeout","10000","-e",code], {
 		env:{...process.env,LSU_HELPER_BIN:helper,LOG:log}, timeout:15000,
 	}).catch(e=>{throw new Error(e.stdout || e.message)});
@@ -76,8 +81,8 @@ async function exercise(t, code) {
 }
 
 test("readText requires one exact scoped match, then reads the live property instead of the preview",async t=>{
-	const invalid = ["flag","state","extra","missing","duplicate","short","cut","foreign","wrong","secure","protectedState","hidden","offscreen","partial","case"];
-	const late = ["titleFlag","titleConflict","textFlag","textConflict","renamed","stale","badRef","badWindow","badText","absent","clipped"];
+	const invalid = ["flag","state","stateMap","nested","extra","missing","duplicate","short","cut","foreign","wrong","secure","protectedState","hidden","offscreen","partial","case"];
+	const late = ["otherName","otherRole","notOK","titleFlag","titleConflict","textFlag","textConflict","renamed","stale","badRef","badWindow","badText","absent","clipped"];
 	const {calls,result} = await exercise(t,`
 		const w=win(12), failed=[];
 		for(const label of ${JSON.stringify([...invalid,...late])}) {
@@ -110,21 +115,24 @@ test("expectText checks a completed batch once, holds the original intent and pr
 		const pending=run("save",{...checked,expectText});
 		Object.assign(expectText,{label:"changed",role:"button",text:"no"});
 		await pending;
-		for (const label of ["partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]) {
+		for (const label of ["partial","failed","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]) {
 			try {await run(label,{...checked,expectText:{label,text:label==="Status"?"saved":"ready"}})}
 			catch(e) {errors.push([label,e.result?.data?.done,e.message,e.cause?.message])}
 		}
 		return errors
 	`);
 	assert.deepEqual(result.slice(0,9),Array(9).fill("invalid"));
-	assert.deepEqual(result.slice(9).map(r=>r[0]),["partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]);
-	for(const [,done,message,cause] of result.slice(-6)) {
+	assert.deepEqual(result.slice(9).map(r=>r[0]),["partial","failed","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]);
+	for(const [,done,message,cause] of result.slice(-7)) {
 		assert.equal(done,1); assert.match(message,/before retrying/); assert.ok(cause);
 	}
+	assert.match(result.at(-4)[3],/read refused.*\ncontact owner/);
+	assert.deepEqual(calls.filter(c=>c.name==="get").map(c=>c.input.property),
+		["title","text","title","text","title","text","title","text","title","title","title","title","text"]);
 	assert.match(result.at(-2)[3],/read refused/);
 	assert.match(result.at(-3)[3],/read refused/);
 	assert.deepEqual(calls.filter(c=>c.name==="run_steps").map(c=>c.input.steps[0].args.text),
-		["ordinary","save","partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]);
-	assert.deepEqual(calls.filter(c=>c.name==="find").map(c=>c.input.name),["Status","Status","textFlag","textConflict","softDenial","denied","clipped"]);
+		["ordinary","save","partial","failed","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]);
+	assert.deepEqual(calls.filter(c=>c.name==="find").map(c=>c.input.name),["Status","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]);
 	assert.equal(calls[2].input.role,"statictext");
 });

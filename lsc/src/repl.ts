@@ -101,7 +101,8 @@ async function readText(call: NativeCall, target: ReturnType<typeof textTarget>)
 	const {window, name, role} = target;
 	let snapshot: unknown;
 	function checked(data: unknown): data is Args {
-		return record(data) && data.error == null && data.visible !== false &&
+		return record(data) && data.error == null && (!("ok" in data) || data.ok === true) && data.visible !== false &&
+			(!("states" in data) || (Array.isArray(data.states) && data.states.every(s => typeof s === "string"))) &&
 			!data.hidden && !data.offscreen && !data.secure && !data.protected && !data.password && !data.secret &&
 			!protectedText.test([data.role, data.subrole, data.states].join(" ")) &&
 			(snapshot === undefined || !("snapshot_id" in data) || data.snapshot_id === snapshot) && (!("truncated" in data) || data.truncated === false) &&
@@ -127,13 +128,19 @@ async function readText(call: NativeCall, target: ReturnType<typeof textTarget>)
 		typeof row.role !== "string" || !row.role.trim() || (role !== undefined && row.role !== role)) {
 		throw new Error("Expected one exact desktop match. Check the name, role and window.");
 	}
+	const matchedRole = row.role;
 	const ref = row.ref ?? row.ref_id;
 	if (typeof ref !== "string" || !/^@s[a-z0-9]+:e[1-9]\d*$/.test(ref) ||
 		ref.slice(1, ref.indexOf(":")) !== data.snapshot_id || ("ref_id" in row && row.ref_id !== ref)) {
 		throw new Error("Expected a reference from the current desktop read.");
 	}
 	async function get(property: string) {
-		const item = payload(await call("get", {ref, property}, true));
+		const response = await call("get", {ref, property}, true);
+		const item = payload(response);
+		for (const part of [response, item]) {
+			if (!record(part) || ("name" in part && part.name !== name) || ("title" in part && part.title !== name) ||
+				("role" in part && part.role !== matchedRole)) throw new Error("Desktop control changed. Check the window.");
+		}
 		if ((item.ref ?? item.ref_id) !== ref || ("ref_id" in item && item.ref_id !== ref) ||
 			item.property !== property || typeof item.value !== "string") throw new Error("Unconfirmed desktop text.");
 		return item.value;
@@ -323,7 +330,7 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		try {
 			const client = await ensureComputer();
 			const res = await client.call(verb, args, abort.signal);
-			if (singleText && (!Array.isArray(res.content) || res.content.length !== 1 ||
+			if (singleText && !res.isError && (!Array.isArray(res.content) || res.content.length !== 1 ||
 				res.content[0]?.type !== "text" || typeof res.content[0].text !== "string")) {
 				throw new Error("Expected a single desktop text response.");
 			}
