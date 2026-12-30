@@ -5,6 +5,8 @@
 
 Local Studio Use (`lsu`) is a single command line tool and MCP server for background desktop work and private browser sessions. Use [`lsu`](lsc/README.md) for both. It launches Ardia or Chromium with a temporary profile and needs no browser extension. Desktop work uses the native helper in [`hands/`](hands/). For search, crawl, and archive work, use Local Studio Search (`lss`).
 
+Run [`lsu panel`](lsc/README.md#open-the-panel-in-your-own-tab) to add a bookmark for trusted sites. Find controls, collect quotes and tables, and review the text before sharing it with an agent or app.
+
 ## Start from source
 
 Build the CLI with Node.js 22. For desktop work, build the native helper for [macOS](hands/mac/README.md) or [Linux](hands/linux/README.md) and make it available on PATH.

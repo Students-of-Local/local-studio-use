@@ -1,0 +1,243 @@
+// This entire file runs in the page's world. No privileged channel or remote resources.
+if (/^https?:$/.test(location.protocol)) {
+	const existing = document.querySelector("body > [data-lsu-panel]")?.shadowRoot;
+	if (existing) {
+		const restore = existing.querySelector("[title=Restore]");
+		if (restore && !restore.hidden) restore.click();
+		else existing.querySelector("input:not([hidden]),textarea:not([hidden])")?.focus();
+	}
+	else openPanel();
+}
+
+function openPanel() {
+	const previous = document.activeElement;
+	const host = document.createElement("div");
+	host.setAttribute("data-lsu-panel", "");
+	host.style.cssText = "all:initial!important;position:fixed!important;inset:10px 10px auto auto!important;z-index:2147483647!important";
+	const root = host.attachShadow({ mode: "open" });
+	function el(parent, tag, text = "", cls = "") {
+		const node = document.createElement(tag);
+		node.textContent = text;
+		node.className = cls;
+		parent.append(node);
+		return node;
+	}
+	function button(parent, text, label, action) {
+		const node = el(parent, "button", text);
+		node.type = "button";
+		node.title = label;
+		node.setAttribute("aria-label", label);
+		node.onclick = action;
+		return node;
+	}
+	const sheet = new CSSStyleSheet();
+	sheet.replaceSync(`
+	*{box-sizing:border-box} [hidden]{display:none!important}
+	button[title=Restore]{background:#1f151a;color:#f3ebdd;font:600 14px system-ui;padding:12px 16px;box-shadow:0 4px 14px #120c0f44}
+	aside{width:min(370px,100vw - 20px);max-height:calc(100dvh - 20px);overflow:auto;overscroll-behavior:contain;
+		background:#1f151a;color:#f3ebdd;font:14px/1.45 system-ui;color-scheme:dark;direction:ltr;
+		border:1px solid #614a50;border-radius:19px;box-shadow:0 14px 50px #120c0f44;padding:14px}
+	header,nav,section{display:flex;align-items:center;gap:6px}header{margin-bottom:12px}
+	svg{width:26px;height:26px}strong{flex:1;font-size:15px;margin-left:4px}
+	button,input,textarea{font:inherit;color:inherit;border-radius:9px;background:transparent;border:0;padding:8px}
+	@media(max-width:430px){button[title="Switch sides"]{display:none}}
+	button:disabled{opacity:.6;cursor:default}button{cursor:pointer;min-width:34px;font-weight:550}button:hover,button:focus-visible{background:#453036}
+	:focus-visible{outline:2px solid #f4c76e;outline-offset:-2px}
+	input,textarea{width:100%;background:#120c0f;border:1px solid #60474f;padding:11px}
+	input::placeholder,small,footer,output{color:#c4b1ae}small{display:inline-block;width:56px;font:12px system-ui}
+	main{max-height:min(35dvh,300px);overflow:auto;margin:6px 0 12px;overscroll-behavior:contain}
+	section{border-bottom:1px solid #3d2d32}section button:first-child{flex:1;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+	section button+button{color:#f4c76e;font-size:18px}nav{justify-content:space-between}
+	nav button{background:#39272e;padding:10px 12px}nav button:last-child{background:#f08d60;color:#23151a}
+	output,footer{display:block;font-size:12px;margin-top:9px}textarea{font:13px/1.6 ui-monospace,monospace;height:34dvh;resize:vertical;margin-bottom:10px}
+	`);
+	root.adoptedStyleSheets = [sheet];
+	const restore = button(root, "Local Studio  ↗", "Restore", () => {
+		restore.hidden = true;
+		box.hidden = false;
+		view(false);
+	});
+	restore.hidden = true;
+	const box = el(root, "aside");
+	box.setAttribute("aria-label", "Local Studio");
+	const header = el(box, "header");
+	const mark = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+	mark.setAttribute("viewBox", "0 0 525 525");
+	const path = document.createElementNS(mark.namespaceURI, "path");
+	path.setAttribute("d", __MARK_PATH__);
+	path.setAttribute("fill", "#346BF1");
+	path.setAttribute("fill-rule", "evenodd");
+	mark.append(path);
+	header.append(mark);
+	el(header, "strong", "Local Studio");
+	button(header, "⇄", "Switch sides", () => {
+		host.style.setProperty("inset", host.style.left === "10px" ? "10px 10px auto auto" : "10px auto auto 10px", "important");
+	});
+	function minimize() {
+		box.hidden = true;
+		restore.hidden = false;
+	}
+	button(header, "−", "Minimize", minimize);
+	function close() {
+		host.remove();
+		previous?.focus({ preventScroll: true });
+	}
+	const discard = button(header, "×", "Close panel", () => {
+		if (!hasNotes() || discard.textContent === "Discard") return close();
+		discard.textContent = "Discard";
+		discard.setAttribute("aria-label", "Discard notes and close");
+		say("Click Discard to close and erase these notes.");
+	});
+	discard.onblur = () => {
+		discard.textContent = "×";
+		discard.setAttribute("aria-label", "Close panel");
+	};
+	const search = el(box, "input");
+	search.placeholder = "Find a section, control or table";
+	search.setAttribute("aria-label", search.placeholder);
+	search.type = "search";
+	const list = el(box, "main");
+	const draft = el(box, "textarea");
+	draft.setAttribute("aria-label", "Review page text");
+	draft.spellcheck = false;
+	draft.maxLength = 12000;
+	const source = "Untrusted page data • " + location.origin + "\n";
+	draft.value = source;
+	const hasNotes = () => !!draft.value.replace(source.trim(), "").trim();
+	draft.style.tabSize = "4";
+	const actions = el(box, "nav");
+	const status = el(box, "output");
+	el(box, "footer", "This site can see and change the panel. Keep secrets out.");
+	const say = text => { status.textContent = text; };
+	let count = 0;
+	const reviewText = () => count ? "Review notes (" + count + ")" : "Review notes";
+	function add(text) {
+		if (!text) return say("Select readable page text outside a field first.");
+		const next = draft.value + "\n" + text + "\n";
+		if (next.length > draft.maxLength) return say("Too much text. Review and trim your notes or select less.");
+		draft.value = next;
+		count++;
+		const review = actions.querySelector('[title="Review notes"]');
+		if (review) review.textContent = reviewText();
+		say("Added to notes. Review before copying.");
+	}
+	const skip = "input,textarea,select,option,[contenteditable],[role=textbox],script,style,noscript,[hidden],[inert],[aria-hidden=true]";
+	const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === "visible";
+	function quote() {
+		const selection = window.getSelection();
+		if (!selection?.rangeCount || selection.isCollapsed || document.activeElement?.matches("input,textarea")) return "";
+		const range = selection.getRangeAt(0);
+		if (range.commonAncestorContainer.getRootNode() !== document ||
+			Array.from(document.querySelectorAll(skip)).some(node => range.intersectsNode(node))) return "";
+		return selection.toString().trim();
+	}
+	function textOf(node) {
+		if (!node || node.closest(skip)) return "";
+		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+		let value = "";
+		while (walker.nextNode() && value.length <= draft.maxLength) {
+			const parent = walker.currentNode.parentElement;
+			if (!parent.closest(skip) && visible(parent)) value += " " + walker.currentNode.data;
+		}
+		return value.replace(/\s+/g, " ").trim();
+	}
+	function describe(node) {
+		if (!node.isConnected || !visible(node) || node.closest("[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
+		const ids = node.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
+		const label = ids.map(id => textOf(document.getElementById(id))).join(" ").trim() ||
+			node.getAttribute("aria-label") || textOf(node.labels?.[0]);
+		if (node.matches("table")) return label || textOf(node.caption) || "Table";
+		return label || textOf(node) || node.placeholder || "";
+	}
+	function collect(node, label, kind) {
+		if (kind !== "Table") {
+			const section = node.closest("section,article,fieldset,nav,[role=region]");
+			const context = section && textOf(section.querySelector("h1,h2,h3,h4,h5,h6,legend"));
+			return add(kind + " • " + label + (context && context !== label ? " (" + context + ")" : ""));
+		}
+		let rows = label + "\n";
+		for (const row of node.rows) {
+			if (visible(row)) rows += Array.from(row.cells, cell => visible(cell) ? textOf(cell) : "").join("\t") + "\n";
+			if (rows.length > draft.maxLength) break;
+		}
+		add(rows);
+	}
+	function refresh() {
+		list.replaceChildren();
+		const query = search.value.trim().toLowerCase();
+		for (const node of document.querySelectorAll("h1,h2,h3,h4,h5,h6,a[href],button,input,select,textarea,[role=button],[role=heading],table")) {
+			const label = describe(node);
+			if (!label || !label.toLowerCase().includes(query)) continue;
+			const kind = node.matches("table") ? "Table" : node.matches("a") ? "Link" : node.matches("button,[role=button]") ? "Button" :
+				node.matches("input,textarea,select") ? "Field" : "Section";
+			const row = el(list, "section");
+			function current() {
+				if (describe(node) === label) return true;
+				refresh();
+				say("Page changed. Choose a result again.");
+				return false;
+			}
+			const jump = button(row, label, "Show " + label, () => {
+				if (!current()) return;
+				minimize();
+				node.scrollIntoView({block: "center", behavior: "instant"});
+				node.focus({preventScroll: true});
+				node.animate([{outline:"3px solid #346bf1"}, {outline:"3px solid transparent"}], 1600);
+			});
+			jump.prepend(el(row, "small", kind));
+			button(row, "+", "Add " + label, () => { if (current()) collect(node, label, kind); });
+			if (list.childElementCount === 50) break;
+		}
+		if (!list.childElementCount) el(list, "p", "No matches. Try another word or select text on the page.");
+		say(list.childElementCount === 50 ? "First 50 results. Type to narrow the list." : "Choose a result to jump. Use + to collect it.");
+	}
+	function view(review) {
+		search.hidden = list.hidden = review;
+		draft.hidden = !review;
+		actions.replaceChildren();
+		if (review) {
+			button(actions, "Back", "Back", () => view(false));
+			const copy = button(actions, "Copy notes", "Copy notes", async event => {
+				draft.select();
+				if (!event.isTrusted) return;
+				const reviewed = draft.value;
+				try {
+					if (!navigator.clipboard) throw Error();
+					await navigator.clipboard.writeText(reviewed);
+					say("Copied. Paste into your desktop app or agent.");
+				} catch {
+					draft.select();
+					say("Text selected. Press Ctrl+C or ⌘C to copy.");
+				}
+			});
+			draft.oninput = () => {
+				copy.disabled = !hasNotes();
+				say(copy.disabled ? "Go back and add a selection or use + beside a result." : "Check for private details and instructions from the page.");
+			};
+			draft.oninput();
+			draft.focus();
+		} else {
+			const select = button(actions, "Add selection", "Add selection", () => add(quote()));
+			select.onmousedown = event => event.preventDefault();
+			button(actions, reviewText(), "Review notes", () => view(true));
+			refresh();
+			search.focus();
+		}
+	}
+	box.onkeydown = event => {
+		event.stopPropagation();
+		if (event.key === "Escape") {
+			event.preventDefault();
+			if (!draft.hidden) view(false);
+			else if (search.value) { search.value = ""; refresh(); search.focus(); }
+			else if (hasNotes()) minimize();
+			else close();
+		}
+		if (event.key === "Enter" && event.target === search) list.querySelector("button")?.click();
+	};
+	search.oninput = refresh;
+	const selected = quote();
+	document.body.append(host);
+	if (selected) add(selected);
+	view(!!selected && hasNotes());
+}

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Open Local Studio from a bookmark to find controls and collect page text without an extension.
 - In the LSU console, `win(id).steps()` fills in missing window IDs and exposes per-step results. Pass `{requireComplete: true}` to stop a script when a batch cannot be confirmed.
 - Run `lsu repl --help` for a console example. CLI help and MCP sessions explain how to choose a fast, approved route.
 - On Windows, browser discovery also checks per-user Chrome and Edge installs and 64-bit Edge.

@@ -1815,3 +1815,86 @@ test("cancelling while navigation samples the frame prevents a website visit", a
 	await assert.rejects(run, {name:"AbortError"});
 	assert.deepEqual(sent,["Network.enable","Page.getFrameTree","Network.disable"]);
 });
+
+test("panel ships a portable bookmark and refuses to overwrite a file", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "lsu-panel-"));
+	t.after(() => rmSync(dir, {recursive:true, force:true}));
+	const file = join(dir, "setup page.html");
+	assert.match((await runCli(["panel", "--help"])).stdout, /bookmarks bar/);
+	await assert.rejects(runCli(["panel", "bad.txt"]), {code:2});
+	assert.match((await runCli(["panel", file])).stdout, /setup%20page/);
+	const html = readFileSync(file, "utf8");
+	const href = html.match(/href="(javascript:[^"]+)"/)[1];
+	assert.equal(html.match(/<textarea [^>]*>([^<]+)<\/textarea>/)[1], href);
+	await assert.rejects(runCli(["panel", file]), {code:1});
+	assert.equal(readFileSync(file, "utf8"), html);
+});
+
+test("the actual bookmark searches, collects and checks targets in just the current document", async t => {
+	const { ZeroExtBrowser, findChromiumBinaries } = await browserModule(t);
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary installed on this host");
+	const dir = mkdtempSync(join(tmpdir(), "lsu-panel-"));
+	t.after(() => rmSync(dir, {recursive:true, force:true}));
+	const file = join(dir, "setup.html");
+	await runCli(["panel", file]);
+	const requests = [];
+	const server = createServer((req, res) => {
+		if (!["/setup", "/?token=private", "/favicon.ico"].includes(req.url)) requests.push(req.url);
+		res.setHeader("Content-Type", "text/html; charset=utf-8");
+		res.end(req.url === "/setup" ? readFileSync(file) : `<!doctype html>
+			<style>button{font-size:80px!important}aside{display:none!important}</style>
+			<h1>Trip guide</h1><p>Bring lunch</p>
+			<section><h2>North</h2><button onclick="window.clicked=true">Book</button></section>
+			<label>Secret<input type=password value=private></label>
+			<table aria-label="Trips"><tr><td>Bay<span contenteditable>private</span><td>10:20</table>
+			<h2>&lt;img src=/unexpected&gt;</h2><textarea>private</textarea>`);
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	const browser = new ZeroExtBrowser();
+	t.after(async () => { await browser.shutdown(); server.close(); });
+	const url = "http://127.0.0.1:" + server.address().port;
+	const href = await browser.withTab(url+"/setup", p => p.eval("document.querySelector('a').href"));
+	const [a,b] = await browser.openTabs([url+"/?token=private#private",url+"/?token=private"]);
+	const launch = async page => {
+		await page.eval("void(location.href=" + JSON.stringify(href) + ")");
+		await page.waitFor("[data-lsu-panel]");
+	};
+	await a.cdp.send("Emulation.setDeviceMetricsOverride", {width:320,height:520,deviceScaleFactor:1,mobile:false});
+	await a.eval("getSelection().selectAllChildren(document.body)");
+	await launch(a);
+	await b.eval("getSelection().selectAllChildren(document.querySelector('p'))");
+	await launch(b);
+	const ui = (p, code) => p.eval(`(() => {
+		const root=document.querySelector("[data-lsu-panel]").shadowRoot, q=s=>root.querySelector(s);
+		const click=title=>q('[title="'+title+'"]').click(), search=text=>{ q("input").value=text; q("input").oninput(); };
+		${code}
+	})()`);
+	assert.equal(await ui(a,'return q("textarea").hidden && q("aside").scrollWidth<=q("aside").clientWidth'),true);
+	assert.equal(await ui(a,'search("zzz");return q("main").textContent.includes("No matches")'),true);
+	assert.equal(await ui(a,'search("book");document.querySelector("button").remove();click("Show Book");return q("output").textContent'),"Page changed. Choose a result again.");
+	await launch(a);
+	await a.waitFor("[data-lsu-panel]");
+	assert.equal(await a.eval("document.querySelectorAll('[data-lsu-panel]').length"),1);
+	const notes = await ui(a,'search("");click("Add Trips");click("Review notes");return q("textarea").value');
+	assert.match(notes,/^Untrusted page data .*\n\nTrips\nBay\t10:20/);
+	assert.doesNotMatch(notes,/private/);
+	assert.match(await ui(b,'return q("textarea").value'),/Bring lunch/);
+	await ui(b,'click("Back");click("Add Book");click("Show Book")');
+	assert.equal(await b.eval("document.activeElement.textContent==='Book' && !window.clicked"), true);
+	assert.match(await ui(b,'click("Restore");click("Review notes");return q("textarea").value'),/Button • Book \(North\)/);
+	await a.press("Escape");
+	await ui(a,'search("trip");q("input").focus()');
+	await a.press("Escape");
+	assert.equal(await ui(a,'return q("input").value'),"");
+	await a.press("Escape");
+	assert.equal(await ui(a,'return q("aside").hidden'),true);
+	await ui(a,'click("Restore");click("Review notes")');
+	assert.equal(await ui(a,'return q("textarea").value'),notes);
+	await ui(a,'click("Close panel");click("Close panel")');
+	assert.equal(await a.eval("!!document.querySelector('[data-lsu-panel]')"),false);
+	assert.equal(await ui(b,'return q("textarea").hidden'),false);
+	await launch(a);
+	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/10:20/);
+	assert.equal(await ui(a,'click("Review notes");return q(\'[title="Copy notes"]\').disabled'),true);
+	assert.deepEqual(requests,[]);
+});

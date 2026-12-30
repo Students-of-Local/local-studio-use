@@ -15,6 +15,14 @@ node dist/index.js doctor
 
 Use `node dist/index.js` in place of `lsu` when running from source. On macOS and Linux, discovery prefers Ardia when its application or native engine is installed. Otherwise it uses the next Chromium browser listed by `lsu doctor`. Set `LSU_BROWSER_BIN` (or `LSC_BROWSER_BIN`) to choose a browser executable explicitly. Use the app binary on macOS, not the automation CLI. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LSU_HELPER_BIN` (or `LOCAL_STUDIO_COMPUTER_BIN`) to select a specific build.
 
+## Open the panel in your own tab
+
+Run `lsu panel` and open the printed file URL. Drag **Local Studio** to the bookmarks bar, or use **Add by hand** to set the bookmark URL. Supply a new filename such as `lsu panel my-panel.html` to keep an earlier setup page.
+
+On a trusted HTTP or HTTPS page, click the bookmark. Select text first to start with a quote. Search for a heading, link, field, button or table. Press Enter to jump to the first result without clicking it. The panel folds away. Click **Local Studio** to reopen it. Use **+** for a labeled control or table rows, or **Add selection** for a quote. **Review notes** lets you edit up to 12,000 UTF-16 code units and copy plain text for a desktop app or agent. If copying is unavailable, use the selected text and your usual copy shortcut. Give the agent your instructions separately and check the site, account and action before approving work.
+
+The bookmark runs inside the page. The site can see or change the panel and its contents. Keep secrets out. Check the text before and after copying. The source line includes the origin only. Page text can still contain private details or misleading instructions. Each document keeps its own notes in memory. Escape clears the search first and folds the panel away when you have notes. Choose **×** and then **Discard** to erase them. Save notes before navigating. Remove the bookmark to uninstall. Browser pages and some site policies block bookmark scripts. There is no server or automatic connection to your desktop, an agent or your signed-in tabs.
+
 ## Choose desktop access before starting
 
 **Local LSU defaults to Full Access (YOLO)** with a matching Linux or macOS helper and no saved policy. This applies to desktop commands, the REPL and local stdio MCP. Agents can use personal windows and launch apps outside the restricted workspace. Run only trusted scripts and MCP clients. OS permissions, background input checks and app restrictions still apply. Remote connectors stay capped at Default.
