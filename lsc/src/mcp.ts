@@ -1,3 +1,4 @@
+import { searchPages } from "./search.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -61,6 +62,19 @@ const BROWSE_TOOLS = [
 				max_chars: { type: "number", description: "Maximum characters to return (default 30000)." },
 			},
 			additionalProperties: false,
+		},
+	},
+	{
+		name: "browse_search",
+		description: "Rank matching text passages across 1 to 8 open private tabs in parallel. Check partial, failed and truncated. Does not navigate.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tabs: {type:"array", items:{type:"string",pattern:"\\S"}, minItems:1, maxItems:8, uniqueItems:true},
+				query: {type:"string", pattern:"^\\s*\\S(?:[\\s\\S]{0,198}\\S)?\\s*$", description:"1 to 200 characters after trimming whitespace."},
+				limit: {type:"integer", minimum:1, maximum:12},
+			},
+			required: ["tabs","query"], additionalProperties:false,
 		},
 	},
 	{
@@ -238,7 +252,7 @@ function validateBrowse(name: string, args: Record<string, unknown>): void {
 		if (!Object.hasOwn(schema.properties, key)) throw new Error("Unknown argument " + key);
 		const {type} = (schema.properties as Record<string, {type: string}>)[key];
 		const valid = type === "array" ? Array.isArray(value) && value.every(v => typeof v === "string")
-			: type === "number" ? typeof value === "number" && Number.isSafeInteger(value) && value > 0
+			: type === "number" || type === "integer" ? typeof value === "number" && Number.isSafeInteger(value) && value > 0
 			: typeof value === type;
 		if (!valid || (key === "tab" && !(value as string).trim())) throw new Error("Invalid " + key);
 	}
@@ -385,6 +399,11 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 							maxChars: typeof args.max_chars === "number" ? args.max_chars : undefined,
 						});
 						return { content: [{ type: "text", text: capOutput(wrapUntrusted(body)) }] };
+					}
+					case "browse_search": {
+						const result = await searchPages(args.tabs as string[], id => browser.connectTab(id),
+							args.query as string, args.limit as number | undefined);
+						return { content: [{ type: "text", text: wrapUntrusted(capJson(result)) }] };
 					}
 					case "browse_read_urls": {
 						const urls = Array.isArray(args.urls) ? args.urls.map(String) : [];

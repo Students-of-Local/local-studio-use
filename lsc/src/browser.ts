@@ -1,3 +1,4 @@
+import { searchPages } from "./search.ts";
 // Each session owns one headless Chromium process and a fresh temporary profile.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -626,6 +627,10 @@ export class ZeroExtPage {
 
 	async title(): Promise<string> {
 		return this.eval<string>("document.title");
+	}
+
+	search(query: string, opts: {limit?:number} = {}) {
+		return searchPages([this.targetId], async () => this, query, opts.limit);
 	}
 
 	/** Readable page text folding nav/footer chrome cleanly. */
