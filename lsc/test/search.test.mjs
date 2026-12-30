@@ -30,6 +30,14 @@ test("one concurrent read per selected tab, no substitute on lost or timed out r
 	};
 	await assert.rejects(searchPages(["one","missing"],connect,"first train"));
 	assert.deepEqual(calls,[]);
+	const pair = await searchPages(["one","two"],connect,"first train");
+	assert.deepEqual(pair.matches.map(hit=>hit.tab),["one","two"]);
+	assert.deepEqual(calls.splice(0),["one","two"]);
+	const ids = Array.from({length:8},(_,i)=>String(i));
+	await assert.rejects(searchPages([...ids,"9"],connect,"first train"));
+	assert.deepEqual(calls,[]);
+	assert.equal((await searchPages(ids,connect,"first train")).matches.length,5);
+	assert.deepEqual(calls.splice(0),ids);
 	const result = await searchPages(["one","closed"],connect,"first train");
 	assert.deepEqual(calls,["closed","one"]);
 	assert.deepEqual(result.failed,["closed"]);
@@ -40,7 +48,8 @@ test("one concurrent read per selected tab, no substitute on lost or timed out r
 	assert.deepEqual(empty.failed,["closed","stalled"]);
 	assert.equal(empty.partial,true);
 	assert.equal(empty.matches.length,0);
-	assert.ok(Date.now()-start < 4500);
+	assert.ok(Date.now()-start >= 2900 && Date.now()-start < 4500);
+	assert.deepEqual(calls,["closed","one","closed","stalled"]);
 });
 
 test("search a site, wait for the app and rank the requested tabs without sending full pages", async t => {
@@ -61,6 +70,16 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 					'start '.repeat(8000)+'First <b>train</b> at 08:15</p><p>First '+ 'filler '.repeat(100)+'train</p>',35);
 			};</script>`,
 		"/second": "<p>Same rank</p><p>Train arriving first</p><p>Only here</p>".repeat(2),
+		"/geometry": `<form><input name=matches><input name=childNodes><input name=nodeType><input name=shadowRoot>
+			<input name=isContentEditable><h2 style="display:inline">Route</h2><p>Clobber check</p></form>
+			<canvas><h2>private-canvas</h2></canvas><div style="height:0;overflow:hidden">private-zero</div>
+			<div style="height:1px;overflow:hidden"><div style="margin-top:20px">private-clipped</div></div>
+			<div style="width:40px;overflow:hidden;white-space:nowrap">public text private-tail</div>
+			<div style="clip-path:inset(50%)">private-inset</div><details><summary>More</summary><h3>private-title</h3><p>private-notes</p></details>
+			<span role=heading>Timetable</span><div>Boundary <div style="height:20px"></div>words</div>
+			${["block","flex","grid"].map(d=>'<p>First <span style="display:inline-'+d+'">train</span> at noon</p>').join("")}
+			<p>${"İ".repeat(100)} express route ${"x".repeat(500)}</p><div style="height:2000px"></div><p>Offscreen</p>
+			${('<p>limitcheck ' + '&quot;'.repeat(360) + '</p>').repeat(13)}`,
 		"/other": "<p>First train should never be read</p>",
 	};
 	const server = createServer((req,res) => {
@@ -115,5 +134,25 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 		assert.equal((await call("browse_search",{tabs:[tab],query:"north",...args})).isError,true);
 	}
 	const script = 'return withTab("'+origin+'/second",page=>page.search("only here",{limit:1}))';
-	assert.equal(JSON.parse((await run(["repl","--json","-e",script])).stdout).result.total,2);
+	const result = JSON.parse((await run(["repl","--json","-e",script])).stdout).result;
+	assert.deepEqual([result.total,result.matches.length,result.matches[0].text,result.truncated],[2,1,"Only here",true]);
+	const fixture = await open("/geometry");
+	const lookup = query => search([fixture],query);
+	const change = expression => ok("browse_eval",{tab:fixture,expression});
+	assert.equal((await lookup("clobber check")).matches[0].heading,"Route");
+	assert.equal((await lookup("first train")).total,3);
+	assert.equal((await lookup("train first")).matches[2].heading,"Timetable");
+	assert.equal((await lookup("boundary words")).total,0);
+	assert.equal((await lookup("offscreen")).total,1);
+	for (const query of ["express route","route express"]) assert.match((await lookup(query)).matches[0].text,/express route/);
+	const max = await search([fixture],"limitcheck",12);
+	assert.deepEqual([max.total,max.matches.length,max.truncated],[13,12,true]);
+	assert.ok(JSON.stringify(max).length<100000);
+	assert.equal((await lookup("private")).total,0);
+	await change("document.querySelector('details').open=true");
+	assert.equal((await lookup("private-notes")).matches[0].heading,"private-title");
+	await change("document.querySelector('details').open=false");
+	assert.equal((await lookup("private")).total,0);
+	await change("document.documentElement.style.opacity='0'");
+	assert.equal((await lookup("first train")).total,0);
 });

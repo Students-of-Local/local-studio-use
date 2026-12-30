@@ -10,43 +10,73 @@ function expression(query: string, limit: number) {
 		const query = ${JSON.stringify(query)};
 		const limit = ${limit};
 		const words = [...new Set(query.split(' '))];
+		const matches = (node, selector) => Element.prototype.matches.call(node, selector);
+		const isHeading = node => matches(node, 'h1,h2,h3,h4,h5,h6,[role=heading]');
 		const exact = [], loose = [];
 		let total = 0, heading = '', current = null, parts = [];
 		function flush() {
 			const text = parts.join('').replace(/\s+/g, ' ').trim();
 			parts = [];
 			if (!text) return;
-			if (current?.matches('h1,h2,h3,h4,h5,h6,[role=heading]')) heading = text;
+			if (current && isHeading(current)) heading = text;
 			const lower = text.toLowerCase();
 			const at = lower.indexOf(query);
 			if (at < 0 && !words.every(w => lower.includes(w))) return;
 			total++;
 			const list = at < 0 ? loose : exact;
 			if (list.length === limit) return;
-			const focus = at < 0 ? lower.indexOf(words[0]) : at;
+			let focus = at < 0 ? lower.indexOf(words[0]) : at;
+			if (lower.length !== text.length) {
+				let offset = 0, folded = 0;
+				for (const c of text) {
+					if ((folded += c.toLowerCase().length) > focus) break;
+					offset += c.length;
+				}
+				focus = offset;
+			}
 			const start = Math.max(0, Math.min(text.length - 360, focus - 80));
 			list.push({text:text.slice(start,start+360), heading:heading.slice(0,100),
 				clipped:text.length > 360 || heading.length > 100, phrase:at >= 0});
 		}
-		const omit = 'input,textarea,select,option,output,script,style,noscript,template,[hidden],[inert],[aria-hidden=true i],' +
+		const omit = 'input,textarea,select,option,output,script,style,noscript,template,canvas,iframe,video,audio,object,datalist,[hidden],[inert],[aria-hidden=true i],' +
 			'textbox searchbox combobox spinbutton listbox slider'.split(' ').map(r=>'[role~="'+r+'" i]').join(',');
-		const stack = document.body ? [[document.body,null]] : [];
+		const stack = [[document.documentElement,null,null]];
+		const range = document.createRange();
 		while (stack.length) {
-			const [node, parent] = stack.pop();
-			if (node.nodeType === 3) {
+			let [node, parent, clip] = stack.pop();
+			if (node instanceof Text) {
+				if (node.data.trim()) {
+					range.selectNodeContents(node);
+					const r = range.getBoundingClientRect();
+					if (!r.width || !r.height || (clip &&
+						(r.left < clip.left || r.right > clip.right || r.top < clip.top || r.bottom > clip.bottom))) continue;
+				}
 				if (current !== parent) { flush(); current = parent; }
 				parts.push(node.data);
 				continue;
 			}
-			if (node.nodeType !== 1 || node.isContentEditable || node.matches(omit)) continue;
+			// Named form controls can mask native properties, even matches and childNodes.
+			if (!(node instanceof Element) || matches(node,omit) ||
+				(node instanceof HTMLElement && Reflect.get(HTMLElement.prototype,'isContentEditable',node))) continue;
 			const style = getComputedStyle(node);
 			if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0' ||
-				style.contentVisibility === 'hidden' || style.clipPath === 'inset(100%)') continue;
-			if (node.localName === 'br') { parts.push(' '); continue; }
-			const block = style.display === 'inline' || style.display === 'contents' ? parent : node;
-			const slotted = node.localName === 'slot' && node.assignedNodes?.();
-			const children = slotted?.length ? slotted : (node.shadowRoot || node).childNodes;
-			for (let i = children.length - 1; i >= 0; i--) stack.push([children[i],block]);
+				style.contentVisibility === 'hidden' || style.clipPath !== 'none' || style.clip !== 'auto') continue;
+			if (matches(node,'br')) { parts.push(' '); continue; }
+			const x = /^(hidden|clip)$/.test(style.overflowX), y = /^(hidden|clip)$/.test(style.overflowY);
+			if (x || y) {
+				const r = Element.prototype.getBoundingClientRect.call(node);
+				clip = {left:Math.max(clip?.left ?? -Infinity,x ? r.left : -Infinity), right:Math.min(clip?.right ?? Infinity,x ? r.right : Infinity),
+					top:Math.max(clip?.top ?? -Infinity,y ? r.top : -Infinity), bottom:Math.min(clip?.bottom ?? Infinity,y ? r.bottom : Infinity)};
+				if (clip.left >= clip.right || clip.top >= clip.bottom) continue;
+			}
+			const inline = style.display.startsWith('inline') || style.display === 'contents';
+			const block = inline && !isHeading(node) ? parent : node;
+			if (block !== parent) { flush(); current = block; }
+			const slotted = node instanceof HTMLSlotElement && node.assignedNodes();
+			const root = Reflect.get(Element.prototype,'shadowRoot',node) || node;
+			const children = matches(node,'details:not([open])') ? [node.querySelector(':scope > summary')] :
+				slotted?.length ? slotted : Reflect.get(Node.prototype,'childNodes',root);
+			for (let i = children.length - 1; i >= 0; i--) stack.push([children[i],block,clip]);
 		}
 		flush();
 		return {total, hits:exact.concat(loose).slice(0,limit)};
