@@ -60,11 +60,12 @@ export async function drive(page: ZeroExtPage, plan: ReturnType<typeof parseRun>
 					const end = performance.now() + 5000;
 					const text = JSON.stringify(target);
 					while (true) {
-						const remaining = Math.ceil(end - performance.now());
-						if (remaining <= 0) throw new Error("Text timed out");
+						if (performance.now() >= end) throw new Error("Text timed out");
+						// The final probe may start with less than a millisecond left.
+						// Keep its transport budget intact and check the match deadline on reply.
 						const found = await doc.eval<boolean>(`Boolean(document.body &&
 							(document.body.getClientRects().length || (getComputedStyle(document.body).display === "contents" &&
-								document.documentElement.getClientRects().length)) && document.body.innerText.includes(${text}))`, remaining);
+								document.documentElement.getClientRects().length)) && document.body.innerText.includes(${text}))`, 5000);
 						const left = end - performance.now();
 						if (left <= 0) throw new Error("Text timed out");
 						if (found) break;

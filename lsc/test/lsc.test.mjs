@@ -1748,6 +1748,58 @@ test("browse run and legacy commands share transport loss and keep acknowledged 
 	const file = join(dir, "transport.cjs");
 	buildSync({stdin:{contents:readFileSync(join(here,"../src/browser.ts"),"utf8")+"\nexport { CdpConnection }; export { BrowserGate, drive, parseRun } from './browser-run.ts';",resolveDir:join(here,"../src"),loader:"ts"},platform:"node",bundle:true,outfile:file});
 	const {CdpConnection,BrowserGate,ZeroExtPage,drive,parseRun} = (await import(pathToFileURL(file).href)).default;
+	await t.test("a late acknowledged read misses the text deadline without losing the browser", async t => {
+		t.mock.timers.enable({apis:["setTimeout"]});
+		for (const replyAt of [4999,5000,5001,null]) {
+			const socket = new EventEmitter(), gate = new BrowserGate();
+			const page = new ZeroExtPage("tab",new CdpConnection(socket,gate).session("fixture"),async()=>{});
+			let now = 0, request, acknowledge, evaluations = 0;
+			const sent = new Promise(resolve => { request = resolve; });
+			const clock = t.mock.method(performance,"now",() => {
+				const time = now;
+				if (!time) now = 4999; // One millisecond remains when the probe is sent.
+				return time;
+			});
+			socket.send = raw => {
+				const {id,method,params} = JSON.parse(raw);
+				const reply = result => socket.emit("message",JSON.stringify({id,result}));
+				if (method === "Page.createIsolatedWorld") socket.emit("message",JSON.stringify({
+					sessionId:"fixture",method:"Runtime.executionContextCreated",
+					params:{context:{name:params.worldName,id:1,uniqueId:"one"}},
+				}));
+				if (method !== "Runtime.evaluate") return reply({executionContextId:1});
+				if (++evaluations === 1) {
+					acknowledge = () => reply({result:{value:true}});
+					return request();
+				}
+				reply({result:{value:replyAt === 4999 ? {ok:true} : "recovered"}});
+			};
+			const run = steps => {
+				const leave = gate.enter(true);
+				return drive(page,parseRun("https://example.org",steps),false,new AbortController().signal,gate.stop).finally(leave);
+			};
+			const pending = run(["wait","Ready","click","Save"]);
+			await sent;
+			now = replyAt ?? 9999;
+			t.mock.timers.tick(now - 4999);
+			if (replyAt !== null) {
+				await new Promise(resolve => setImmediate(resolve));
+				assert.throws(()=>gate.enter(false),/busy/);
+				acknowledge();
+			}
+			const result = await pending;
+			clock.mock.restore();
+			assert.equal(evaluations,replyAt === 4999 ? 2 : 1);
+			if (replyAt === 4999) assert.equal(result.ok,true);
+			else if (replyAt === null) {
+				assert.match(result.reason,/Restart/);
+				assert.throws(()=>gate.enter(true),/Restart/);
+			} else {
+				assert.equal(result.reason,"Visible text did not appear");
+				assert.deepEqual((await run(["read","#status"])).reads,["recovered"]);
+			}
+		}
+	});
 	for (const method of ["legacy","Network.enable","Page.createIsolatedWorld","Runtime.evaluate"]) {
 		const socket = new EventEmitter(), gate = new BrowserGate();
 		const connection = new CdpConnection(socket,gate);
