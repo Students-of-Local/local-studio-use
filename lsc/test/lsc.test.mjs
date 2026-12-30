@@ -1855,6 +1855,25 @@ test("browser waits react in one evaluation, cancel independently and stay in on
 		document.body.append(outer);
 	},40); void 0`);
 	await inserted;
+	await page.eval(`document.body.innerHTML='<form name="querySelectorAll"></form><form name="querySelector"></form>'`);
+	await inspect(`globalThis.scanned = 0;
+		for (const proto of [Document.prototype, Element.prototype]) {
+			const all = proto.querySelectorAll;
+			proto.querySelectorAll = function(...args) {
+				const result = all.apply(this,args); scanned += result.length; return result;
+			};
+		} void 0`);
+	const nested = page.waitFor("#nested-ready",{timeoutMs:1000});
+	await page.eval(`setTimeout(()=>{
+		let leaf=document.body;
+		for(let i=0;i<150;i++) leaf=leaf.appendChild(document.createElement('div'));
+		leaf.attachShadow({mode:'open'}).innerHTML='<b id="nested-ready"></b>';
+	},40);void 0`);
+	await nested;
+	assert.ok((await inspect('scanned')).result.value < 500, "rescanned nested mutations");
+	const removed = page.waitFor("#nested-ready",{gone:true,timeoutMs:1000});
+	await page.eval("setTimeout(()=>document.body.lastChild.remove(),40);void 0");
+	await removed;
 	for (const destination of ["frame.contentDocument.body", "closedHost.attachShadow({mode:'closed'})"]) {
 		await page.eval(`document.body.innerHTML='<iframe id="frame"></iframe><div id="closedHost"></div><div id="moving"></div>';
 			window.testRoot=moving.attachShadow({mode:"open"}); testRoot.innerHTML='<button id="here"></button>'`);

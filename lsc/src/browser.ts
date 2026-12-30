@@ -370,14 +370,13 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 		const roots = new Set([document]);
 		let tick, fallback, deadline, next = 0, selector = true;
 		const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+		const methods = root => root === document ? Document.prototype : DocumentFragment.prototype;
+		let added = false;
 		const observer = new MutationObserver(records => {
-			if (selector) for (const record of records) {
-				for (const node of record.addedNodes) {
-					if (!(node instanceof Element) || !reachable(Node.prototype.getRootNode.call(node))) continue;
-					visit(node);
-					for (const el of Element.prototype.querySelectorAll.call(node, '*')) visit(el);
-				}
-			}
+			// A connected chain can generate one record per ancestor. Discover its
+			// open roots once per scheduled check instead of rescanning each subtree.
+			added ||= selector && records.some(record => record.addedNodes.length &&
+				Array.prototype.some.call(record.addedNodes, node => node instanceof Element));
 			if (!tick) tick = setTimeout(check, Math.max(0, next - performance.now()));
 		});
 		function reachable(root) {
@@ -400,14 +399,14 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 			roots.add(root);
 			observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true});
 			if (!selector) return;
-			for (const el of root.querySelectorAll('*')) visit(el);
+			for (const el of methods(root).querySelectorAll.call(root, '*')) visit(el);
 		}
 		function present() {
 			if (selector) {
 				try {
 					for (const root of roots) {
 						if (!reachable(root)) roots.delete(root);
-						else if (root.querySelector(q)) return true;
+						else if (methods(root).querySelector.call(root, q)) return true;
 					}
 				} catch { selector = false; }
 			}
@@ -417,6 +416,7 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 			clearTimeout(tick);
 			tick = undefined;
 			next = performance.now() + 32;
+			if (added && !fresh) return refresh();
 			if (present() === ${gone}) return;
 			// A replacement may already hold a matching control in a new shadow root.
 			if (${gone} && !fresh && selector) return refresh();
@@ -425,6 +425,7 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 		// Neither attaching a shadow root to an existing host nor setting .checked
 		// has to emit a mutation. Rebuild the root list periodically for these cases.
 		function refresh() {
+			added = false;
 			observer.disconnect();
 			roots.clear();
 			discover(document);
