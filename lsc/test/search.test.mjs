@@ -74,12 +74,28 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 			<input name=isContentEditable><h2 style="display:inline">Route</h2><p>Clobber check</p></form>
 			<canvas><h2>private-canvas</h2></canvas><div style="height:0;overflow:hidden">private-zero</div>
 			<div style="height:1px;overflow:hidden"><div style="margin-top:20px">private-clipped</div></div>
-			<div style="width:40px;overflow:hidden;white-space:nowrap">public text private-tail</div>
+			<div style="width:13ch;overflow:hidden;white-space:nowrap;font:16px monospace">public text     spacer private-tail</div>
+			<div style="height:0;overflow:hidden;border-bottom:40px solid white;line-height:16px">private-border</div>
+			<p style="height:48px;white-space:pre;line-height:24px;overflow:hidden">Bright morning\nVisible noon\nprivate-night</p>
+			<p style="color:transparent">private-color <b style="color:red">Red ink</b></p>
+			<p style="-webkit-text-fill-color:transparent">private-fill <b style="-webkit-text-fill-color:blue">Blue ink</b></p>
+			<div style="visibility:hidden">private-visibility <span style="visibility:visible">Visible child</span></div>
+			<p>Masked neighbor <span style="-webkit-text-security:disc">private-code <b>private-inherited</b></span></p>
+			<section style="filter:opacity(0)"><p>private-filter</p></section>
+			<div style="filter:blur(1px) opacity(0%) brightness(1)">private-chain</div>
+			<p style="filter:opacity(0.5)">Visible filter</p>
+			<h2>${"H".repeat(99)}🌞</h2><p>${"a".repeat(100)}🌞${"b".repeat(79)}snippet${"c".repeat(272)}🌞${"d".repeat(500)}</p>
 			<div style="clip-path:inset(50%)">private-inset</div><details><summary>More</summary><h3>private-title</h3><p>private-notes</p></details>
 			<span role=heading>Timetable</span><div>Boundary <div style="height:20px"></div>words</div>
 			${["block","flex","grid"].map(d=>'<p>First <span style="display:inline-'+d+'">train</span> at noon</p>').join("")}
 			<p>${"İ".repeat(100)} express route ${"x".repeat(500)}</p><div style="height:2000px"></div><p>Offscreen</p>
 			${('<p>limitcheck ' + '&quot;'.repeat(360) + '</p>').repeat(13)}`,
+		"/clipped": `<p style="overflow:hidden;white-space:nowrap;width:16ch;font:16px monospace">Early arrival ${"z".repeat(100000)} private-end</p>
+			<script>
+			window.measures=0;
+			const rect = Range.prototype.getBoundingClientRect;
+			Range.prototype.getBoundingClientRect = function() { measures++; return rect.call(this) };
+			</script>`,
 		"/other": "<p>First train should never be read</p>",
 	};
 	const server = createServer((req,res) => {
@@ -102,7 +118,16 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 		assert.match(text,/^<page-data nonce="[a-f0-9]+">\n.*\n<\/page-data>$/s);
 		return JSON.parse(text.split("\n")[1]);
 	};
-	const search = async (tabs,query,limit) => parse(await ok("browse_search",{tabs,query,limit}));
+	const schema = (await client.listTools()).tools.find(tool=>tool.name==="browse_search").inputSchema.properties;
+	assert.equal(schema.limit.type,"integer");
+	assert.match(" "+"x".repeat(200)+" ",new RegExp(schema.query.pattern));
+	assert.doesNotMatch("x".repeat(201),new RegExp(schema.query.pattern));
+	const search = async (tabs,query,limit) => {
+		const reply = parse(await ok("browse_search",{tabs,query,limit}));
+		assert.equal(reply.partial,false);
+		assert.deepEqual(reply.failed,[]);
+		return reply;
+	};
 	const open = async path=>JSON.parse(await ok("browse_open",{url:origin+path})).tab;
 	const tab=await open("/"), second=await open("/second");
 	await open("/other");
@@ -130,12 +155,20 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 	assert.equal((await search([tab],"night express")).total,1);
 	assert.equal((await search([tab],"private")).total,0);
 	assert.equal((await search([tab],"north")).total,0);
-	for (const args of [{tabs:[]},{tabs:["lost"]},{tabs:[tab,tab]},{query:" "},{query:"x".repeat(201)},{limit:13},{limit:0}]) {
+	for (const args of [{tabs:[]},{tabs:["lost"]},{tabs:[tab,tab]},{query:" "},{query:"x".repeat(201)},{limit:13},{limit:0},{limit:1.5}]) {
 		assert.equal((await call("browse_search",{tabs:[tab],query:"north",...args})).isError,true);
 	}
 	const script = 'return withTab("'+origin+'/second",page=>page.search("only here",{limit:1}))';
 	const result = JSON.parse((await run(["repl","--json","-e",script])).stdout).result;
 	assert.deepEqual([result.total,result.matches.length,result.matches[0].text,result.truncated],[2,1,"Only here",true]);
+	const large = await open("/clipped");
+	const prefix = await search([large],"early arrival");
+	assert.equal(prefix.total,1);
+	assert.doesNotMatch(prefix.matches[0].text,/private-end/);
+	const measures = parse(await ok("browse_eval",{tab:large,expression:"window.measures"}));
+	assert.ok(measures>0 && measures<=192);
+	t.diagnostic("100,000 clipped characters, "+measures+" range measurements");
+	assert.equal((await search([large],"private-end")).total,0);
 	const fixture = await open("/geometry");
 	const lookup = query => search([fixture],query);
 	const change = expression => ok("browse_eval",{tab:fixture,expression});
@@ -144,6 +177,14 @@ test("search a site, wait for the app and rank the requested tabs without sendin
 	assert.equal((await lookup("train first")).matches[2].heading,"Timetable");
 	assert.equal((await lookup("boundary words")).total,0);
 	assert.equal((await lookup("offscreen")).total,1);
+	for (const query of ["public text","bright morning","visible noon","red ink","blue ink","visible child","visible filter"]) {
+		assert.equal((await lookup(query)).total,1,query);
+	}
+	assert.equal((await lookup("masked neighbor")).matches[0].text,"Masked neighbor");
+	const fragment = (await lookup("snippet")).matches[0];
+	assert.ok(fragment.text.includes("snippet") && fragment.text.isWellFormed() && fragment.heading.isWellFormed());
+	assert.ok(fragment.text.length<=360 && fragment.heading.length<=100);
+	assert.equal((await lookup(" "+"x".repeat(200)+" ")).total,1);
 	for (const query of ["express route","route express"]) assert.match((await lookup(query)).matches[0].text,/express route/);
 	const max = await search([fixture],"limitcheck",12);
 	assert.deepEqual([max.total,max.matches.length,max.truncated],[13,12,true]);

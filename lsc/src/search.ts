@@ -13,6 +13,11 @@ function expression(query: string, limit: number) {
 		const matches = (node, selector) => Element.prototype.matches.call(node, selector);
 		const isHeading = node => matches(node, 'h1,h2,h3,h4,h5,h6,[role=heading]');
 		const exact = [], loose = [];
+		const low = (text, i) => /[\uDC00-\uDFFF]/.test(text.charAt(i));
+		function excerpt(text, start, length) {
+			const end = start + length;
+			return text.slice(start + Number(low(text,start)), end - Number(low(text,end)));
+		}
 		let total = 0, heading = '', current = null, parts = [];
 		function flush() {
 			const text = parts.join('').replace(/\s+/g, ' ').trim();
@@ -35,38 +40,70 @@ function expression(query: string, limit: number) {
 				focus = offset;
 			}
 			const start = Math.max(0, Math.min(text.length - 360, focus - 80));
-			list.push({text:text.slice(start,start+360), heading:heading.slice(0,100),
+			list.push({text:excerpt(text,start,360), heading:excerpt(heading,0,100),
 				clipped:text.length > 360 || heading.length > 100, phrase:at >= 0});
 		}
 		const omit = 'input,textarea,select,option,output,script,style,noscript,template,canvas,iframe,video,audio,object,datalist,[hidden],[inert],[aria-hidden=true i],' +
 			'textbox searchbox combobox spinbutton listbox slider'.split(' ').map(r=>'[role~="'+r+'" i]').join(',');
-		const stack = [[document.documentElement,null,null]];
+		const stack = [[document.documentElement,null,null,null]];
 		const range = document.createRange();
+		// A clip can bisect a text node. Discard whole hidden ranges and only
+		// subdivide straddling ones. Bound layout reads even on fragmented pages.
+		function visibleText(node, clip) {
+			const text = node.data;
+			if (!text.trim()) return ' ';
+			let budget = 192;
+			function part(from, to) {
+				if (--budget < 0) return ' ';
+				range.setStart(node,from);
+				range.setEnd(node,to);
+				const r = range.getBoundingClientRect();
+				if (!r.width || !r.height) return ' ';
+				if (!clip || (r.left >= clip.left && r.right <= clip.right &&
+					r.top >= clip.top && r.bottom <= clip.bottom)) return text.slice(from,to);
+				if (r.right <= clip.left || r.left >= clip.right || r.bottom <= clip.top || r.top >= clip.bottom) return ' ';
+				let mid = Math.floor((from+to)/2);
+				if (low(text,mid)) mid++;
+				if (mid <= from || mid >= to) return ' ';
+				return part(from,mid) + part(mid,to);
+			}
+			return part(0,text.length);
+		}
+		const transparent = color => /(?:,\s*|\/\s*)0(?:\.0+)?%?\)$/.test(color) && !/^rgb\(/.test(color);
+		function painted(style) {
+			if (style.visibility !== 'visible' || style.fontSize === '0px' ||
+				(style.webkitTextSecurity && style.webkitTextSecurity !== 'none')) return false;
+			if (!transparent(style.webkitTextFillColor || style.color)) return true;
+			return parseFloat(style.webkitTextStrokeWidth) > 0 && !transparent(style.webkitTextStrokeColor);
+		}
 		while (stack.length) {
-			let [node, parent, clip] = stack.pop();
+			let [node, parent, clip, inherited] = stack.pop();
 			if (node instanceof Text) {
-				if (node.data.trim()) {
-					range.selectNodeContents(node);
-					const r = range.getBoundingClientRect();
-					if (!r.width || !r.height || (clip &&
-						(r.left < clip.left || r.right > clip.right || r.top < clip.top || r.bottom > clip.bottom))) continue;
-				}
+				if (!painted(inherited)) continue;
 				if (current !== parent) { flush(); current = parent; }
-				parts.push(node.data);
+				parts.push(visibleText(node,clip));
 				continue;
 			}
 			// Named form controls can mask native properties, even matches and childNodes.
 			if (!(node instanceof Element) || matches(node,omit) ||
 				(node instanceof HTMLElement && Reflect.get(HTMLElement.prototype,'isContentEditable',node))) continue;
 			const style = getComputedStyle(node);
-			if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0' ||
+			if (style.display === 'none' || style.opacity === '0' || /\bopacity\(0(?:\.0+)?%?\)/.test(style.filter) ||
 				style.contentVisibility === 'hidden' || style.clipPath !== 'none' || style.clip !== 'auto') continue;
 			if (matches(node,'br')) { parts.push(' '); continue; }
 			const x = /^(hidden|clip)$/.test(style.overflowX), y = /^(hidden|clip)$/.test(style.overflowY);
 			if (x || y) {
 				const r = Element.prototype.getBoundingClientRect.call(node);
-				clip = {left:Math.max(clip?.left ?? -Infinity,x ? r.left : -Infinity), right:Math.min(clip?.right ?? Infinity,x ? r.right : Infinity),
-					top:Math.max(clip?.top ?? -Infinity,y ? r.top : -Infinity), bottom:Math.min(clip?.bottom ?? Infinity,y ? r.bottom : Infinity)};
+				const client = key => Reflect.get(Element.prototype,key,node);
+				const scale = (size,key) => node instanceof HTMLElement ? size / (Reflect.get(HTMLElement.prototype,key,node) || 1) : 1;
+				const sx = scale(r.width,'offsetWidth'), sy = scale(r.height,'offsetHeight');
+				const left = r.left + client('clientLeft') * sx, top = r.top + client('clientTop') * sy;
+				clip = {
+					left: Math.max(clip?.left ?? -Infinity, x ? left : -Infinity),
+					right: Math.min(clip?.right ?? Infinity, x ? left + client('clientWidth') * sx : Infinity),
+					top: Math.max(clip?.top ?? -Infinity, y ? top : -Infinity),
+					bottom: Math.min(clip?.bottom ?? Infinity, y ? top + client('clientHeight') * sy : Infinity),
+				};
 				if (clip.left >= clip.right || clip.top >= clip.bottom) continue;
 			}
 			const inline = style.display.startsWith('inline') || style.display === 'contents';
@@ -76,7 +113,7 @@ function expression(query: string, limit: number) {
 			const root = Reflect.get(Element.prototype,'shadowRoot',node) || node;
 			const children = matches(node,'details:not([open])') ? [node.querySelector(':scope > summary')] :
 				slotted?.length ? slotted : Reflect.get(Node.prototype,'childNodes',root);
-			for (let i = children.length - 1; i >= 0; i--) stack.push([children[i],block,clip]);
+			for (let i = children.length - 1; i >= 0; i--) stack.push([children[i],block,clip,style]);
 		}
 		flush();
 		return {total, hits:exact.concat(loose).slice(0,limit)};

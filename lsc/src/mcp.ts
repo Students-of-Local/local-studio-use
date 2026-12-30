@@ -70,9 +70,9 @@ const BROWSE_TOOLS = [
 		inputSchema: {
 			type: "object",
 			properties: {
-				tabs: {type:"array", items:{type:"string"}, minItems:1, maxItems:8, uniqueItems:true},
-				query: {type:"string", minLength:1, maxLength:200},
-				limit: {type:"number", minimum:1, maximum:12},
+				tabs: {type:"array", items:{type:"string",pattern:"\\S"}, minItems:1, maxItems:8, uniqueItems:true},
+				query: {type:"string", pattern:"^\\s*\\S(?:[\\s\\S]{0,198}\\S)?\\s*$", description:"1 to 200 characters after trimming whitespace."},
+				limit: {type:"integer", minimum:1, maximum:12},
 			},
 			required: ["tabs","query"], additionalProperties:false,
 		},
@@ -252,7 +252,7 @@ function validateBrowse(name: string, args: Record<string, unknown>): void {
 		if (!Object.hasOwn(schema.properties, key)) throw new Error("Unknown argument " + key);
 		const {type} = (schema.properties as Record<string, {type: string}>)[key];
 		const valid = type === "array" ? Array.isArray(value) && value.every(v => typeof v === "string")
-			: type === "number" ? typeof value === "number" && Number.isSafeInteger(value) && value > 0
+			: type === "number" || type === "integer" ? typeof value === "number" && Number.isSafeInteger(value) && value > 0
 			: typeof value === type;
 		if (!valid || (key === "tab" && !(value as string).trim())) throw new Error("Invalid " + key);
 	}
