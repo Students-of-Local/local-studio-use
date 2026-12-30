@@ -17,6 +17,7 @@
 - Static pages open as soon as they finish loading. Scripted pages keep time for delayed updates.
 
 ### Fixed
+- The hub keeps connected devices online if its device list becomes unreadable during a removal check.
 - A late reply to a browser text check no longer forces a session restart. The match must still arrive within five seconds. A pending read has up to five seconds to reply before the browser stops.
 - On Linux, a GTK field can keep the same reference across a cached snapshot and a live read even when the toolkit gives its role a different display name.
 - Browser forms and scripts can find and edit plain-text and rich-text fields, including a field labeled Body. Canceled edits now report an error.
