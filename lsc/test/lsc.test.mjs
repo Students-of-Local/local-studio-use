@@ -1953,5 +1953,13 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 	await a.eval('getSelection().selectAllChildren(widget.querySelector("[role=combobox]"))');
 	await launch(a);
 	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/private/);
+	await a.eval(`document.body.insertAdjacentHTML("beforeend",'<p>Catch <b>the ferry</b> at noon<span hidden> private</span><output>private</output></p>'+
+		'<button><img alt="Download"> PDF</button>' + '<button>Reserve seat</button>'.repeat(51))`);
+	assert.equal(await ui(a,'search("download");return q("main button").title'),"Show Download PDF");
+	assert.equal(await ui(a,'search("private");return q("main").textContent.includes("No matches")'),true);
+	assert.equal(await ui(a,'search("reserve");click("Show more");return q("main").querySelectorAll("section").length'),51);
+	const passage=await ui(a,'search("the ferry");click("Add Catch the ferry at noon");click("Review notes");return q("textarea").value');
+	assert.match(passage,/Text • Catch the ferry at noon/);
+	assert.doesNotMatch(passage,/private/);
 	assert.deepEqual(requests,[]);
 });
