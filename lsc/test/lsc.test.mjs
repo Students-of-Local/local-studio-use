@@ -1833,11 +1833,42 @@ test("browser waits react in one evaluation, cancel independently and stay in on
 	t.after(() => browser.shutdown());
 	const page = await browser.openTab();
 	const first = new AbortController();
-	const pending = page.waitFor("#cancel", {signal:first.signal});
-	first.abort();
-	await assert.rejects(pending, /cancel/i);
-	await page.eval("void 0");
 	const send = page.cdp.send;
+	let release;
+	page.cdp.send = () => new Promise(resolve => { release = resolve; });
+	const pending = page.waitFor("#absent", {signal:first.signal, timeoutMs:500});
+	first.abort();
+	await assert.rejects(pending, {message:"Wait cancelled"});
+	release({});
+	page.cdp.send = send;
+	await page.waitFor("body");
+	const inspect = expression => send("Runtime.evaluate", {uniqueContextId:page.waitContext.uniqueId,expression,returnByValue:true});
+	await inspect("globalThis.savedInterval=setInterval; globalThis.setInterval=()=>0; void 0");
+	await page.eval(`document.body.innerHTML='<form><input name="shadowRoot"><input name="shadowRoot"></form>'`);
+	const inserted = page.waitFor("#inserted",{timeoutMs:1000});
+	await page.eval("void 0");
+	assert.equal((await inspect("Object.keys(globalThis).some(k=>k.startsWith('lsuWait'))")).result.value,true);
+	await page.eval(`setTimeout(()=>{
+		const outer=document.createElement("div"), inner=document.createElement("div");
+		outer.attachShadow({mode:"open"}).append(inner);
+		inner.attachShadow({mode:"open"}).innerHTML='<button id="inserted"></button>';
+		document.body.append(outer);
+	},40); void 0`);
+	await inserted;
+	for (const destination of ["frame.contentDocument.body", "closedHost.attachShadow({mode:'closed'})"]) {
+		await page.eval(`document.body.innerHTML='<iframe id="frame"></iframe><div id="closedHost"></div><div id="moving"></div>';
+			window.testRoot=moving.attachShadow({mode:"open"}); testRoot.innerHTML='<button id="here"></button>'`);
+		const gone = page.waitFor("#here",{gone:true,timeoutMs:1000});
+		const absent = assert.rejects(page.waitFor("#there",{timeoutMs:250}), /timed out/);
+		await page.eval(`setTimeout(()=>{
+			${destination}.append(testRoot.host);
+			testRoot.appendChild(document.createElement("button")).id="there";
+		},40); void 0`);
+		await Promise.all([gone,absent]);
+	}
+	await inspect("globalThis.setInterval=globalThis.savedInterval; delete globalThis.savedInterval");
+	page.cdp.send = (method,params,...rest) => params.awaitPromise ? Promise.resolve({exceptionDetails:{text:"Uncaught"}}) : send(method,params,...rest);
+	await assert.rejects(page.waitFor("body"), /Wait evaluation failed/);
 	let evaluations = 0;
 	page.cdp.send = (method,...args) => {
 		if (method === "Runtime.evaluate") evaluations++;

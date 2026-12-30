@@ -369,9 +369,25 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 		const key = ${JSON.stringify(key)};
 		const roots = new Set([document]);
 		let tick, fallback, deadline, next = 0, selector = true;
-		const observer = new MutationObserver(() => {
+		const shadow = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot').get;
+		const observer = new MutationObserver(records => {
+			if (selector) for (const record of records) {
+				for (const node of record.addedNodes) {
+					if (!(node instanceof Element) || !reachable(Node.prototype.getRootNode.call(node))) continue;
+					visit(node);
+					for (const el of Element.prototype.querySelectorAll.call(node, '*')) visit(el);
+				}
+			}
 			if (!tick) tick = setTimeout(check, Math.max(0, next - performance.now()));
 		});
+		function reachable(root) {
+			while (root instanceof ShadowRoot && root.mode === "open") root = root.host.getRootNode();
+			return root === document;
+		}
+		function visit(el) {
+			const root = shadow.call(el);
+			if (root && !roots.has(root)) discover(root);
+		}
 		function finish(ok) {
 			observer.disconnect();
 			clearTimeout(tick);
@@ -384,13 +400,14 @@ function waitExpression(target: string, gone: boolean, key: string, timeout: num
 			roots.add(root);
 			observer.observe(root, {subtree:true, childList:true, characterData:true, attributes:true});
 			if (!selector) return;
-			for (const el of root.querySelectorAll('*')) if (el.shadowRoot) discover(el.shadowRoot);
+			for (const el of root.querySelectorAll('*')) visit(el);
 		}
 		function present() {
 			if (selector) {
 				try {
 					for (const root of roots) {
-						if ((root === document || root.host.isConnected) && root.querySelector(q)) return true;
+						if (!reachable(root)) roots.delete(root);
+						else if (root.querySelector(q)) return true;
 					}
 				} catch { selector = false; }
 			}
@@ -919,13 +936,14 @@ export class ZeroExtPage {
 			const left = Math.ceil(timeoutMs - (performance.now() - started));
 			if (left <= 0) throw timeout;
 			uniqueContextId = this.waitContext.uniqueId;
-			const result = await Promise.race([interrupted, this.cdp.send<{result?:{value?:boolean}}>("Runtime.evaluate", {
+			const result = await Promise.race([interrupted, this.cdp.send<{result?:{value?:boolean}; exceptionDetails?:unknown}>("Runtime.evaluate", {
 				uniqueContextId, expression: waitExpression(selectorOrText, Boolean(opts.gone), key, left),
 				awaitPromise: true, returnByValue: true,
 			}, Math.min(2147483647, left + 5000))]);
 			const elapsed = performance.now() - started;
 			signal?.throwIfAborted();
-			if (!result.result?.value || elapsed > timeoutMs) throw timeout;
+			if (result.exceptionDetails || typeof result.result?.value !== "boolean") throw new Error("Wait evaluation failed. Check the document.");
+			if (!result.result.value || elapsed > timeoutMs) throw timeout;
 			uniqueContextId = undefined;
 			return {ok:true, elapsedMs:Math.round(elapsed)};
 		} finally {
