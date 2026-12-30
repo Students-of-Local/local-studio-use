@@ -103,6 +103,12 @@ function openPanel(key) {
 	const source = "Untrusted page data • " + location.origin + "\n";
 	draft.value = source;
 	const marked = () => draft.value.startsWith(source) ? draft.value : source + draft.value;
+	draft.oncopy = event => {
+		const text = draft.value.slice(draft.selectionStart, draft.selectionEnd);
+		if (!text || text.startsWith(source)) return;
+		event.preventDefault();
+		event.clipboardData?.setData("text/plain", source + text);
+	};
 	const hasNotes = () => !!marked().slice(source.length).trim();
 	draft.style.tabSize = "4";
 	const actions = el(box, "nav");
@@ -121,35 +127,57 @@ function openPanel(key) {
 		if (review) review.textContent = reviewText();
 		say("Added to notes. Review before copying.");
 	}
-	const fields = "input,textarea,select,option,output,meter,progress,[contenteditable],[role=textbox],[role=searchbox],script,style,noscript";
+	const roles = names => names.split(" ").map(role => '[role~="' + role + '" i]').join(",");
+	const values = roles("textbox searchbox combobox listbox option spinbutton slider scrollbar meter progressbar");
+	const fields = "input,textarea,select,option,output,meter,progress,[contenteditable],script,style,noscript," + values;
 	const skip = fields + ",[hidden],[inert],[aria-hidden=true]";
+	function excluded(node, selector) {
+		for (let el = node; el; el = el.getRootNode().host) {
+			if (el === host || el.closest(selector)) return true;
+		}
+		return false;
+	}
+	function roots() {
+		const trees = [document];
+		for (const tree of trees) for (const el of tree.querySelectorAll("*")) {
+			if (el.shadowRoot && el !== host) trees.push(el.shadowRoot);
+		}
+		return trees;
+	}
 	const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === "visible";
 	function quote() {
-		const selection = window.getSelection();
-		if (document.designMode === "on" || selection?.rangeCount !== 1 || selection.isCollapsed || document.activeElement?.matches("input,textarea")) return "";
-		const range = selection.getRangeAt(0);
-		if (range.commonAncestorContainer.getRootNode() !== document ||
-			Array.from(document.querySelectorAll(skip)).some(node => range.intersectsNode(node))) return "";
-		return selection.toString().trim();
+		if (document.designMode === "on") return "";
+		for (const tree of roots().reverse()) {
+			if (tree.activeElement?.matches("input,textarea")) return "";
+			const selection = tree.getSelection?.();
+			if (!selection || selection.isCollapsed || !selection.rangeCount) continue;
+			if (selection.rangeCount !== 1) return "";
+			const range = selection.getRangeAt(0);
+			if (range.commonAncestorContainer.getRootNode() !== tree) continue;
+			if ((tree.host && excluded(tree.host, skip)) ||
+				Array.from(tree.querySelectorAll(skip)).some(node => range.intersectsNode(node))) return "";
+			return range.toString().trim();
+		}
+		return "";
 	}
 	function textOf(node, referenced = false) {
 		const exclude = referenced ? fields : skip;
-		if (!node || node.isContentEditable || node.closest(exclude)) return "";
+		if (!node || node.isContentEditable || excluded(node, exclude)) return "";
 		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
 		let value = "";
 		while (walker.nextNode() && value.length <= draft.maxLength) {
 			const parent = walker.currentNode.parentElement;
-			if (!parent.closest(exclude) && (referenced || visible(parent))) value += " " + walker.currentNode.data;
+			if (!excluded(parent, exclude) && (referenced || visible(parent))) value += " " + walker.currentNode.data;
 		}
 		return value.replace(/\s+/g, " ").trim();
 	}
 	function describe(node) {
-		if (!node.isConnected || node.isContentEditable || !visible(node) || node.closest("[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
+		if (!node.isConnected || node.isContentEditable || !visible(node) || excluded(node, "[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
 		const ids = node.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
-		const label = ids.map(id => textOf(document.getElementById(id), true)).join(" ").trim() ||
+		const label = ids.map(id => textOf(node.getRootNode().getElementById(id), true)).join(" ").trim() ||
 			node.getAttribute("aria-label") || Array.from(node.labels ?? [], item => textOf(item, true)).join(" ").trim();
 		if (node.matches("table")) return label || textOf(node.caption) || "Table";
-		const image = Array.from(node.querySelectorAll("img[alt]")).find(img => visible(img) && !img.closest(skip));
+		const image = Array.from(node.querySelectorAll("img[alt]")).find(img => visible(img) && !excluded(img, skip));
 		return label || textOf(node) || image?.alt || node.getAttribute("alt") || node.placeholder || node.title || "";
 	}
 	function collect(node, label, kind) {
@@ -168,13 +196,14 @@ function openPanel(key) {
 	const groups = [
 		["Link", "a[href],[role=link]"], ["Button", "button,[role=button],summary"],
 		["Table", "table"], ["Section", "h1,h2,h3,h4,h5,h6,[role=heading]"],
-		["Field", "input,select,textarea,[role=checkbox],[role=radio],[role=switch],[role=combobox],[role=listbox],[role=slider],[role=textbox],[role=searchbox],[role=spinbutton],[role=tab],[role=menuitem],[role=option]"],
+		["Field", "input,select,textarea," + values + "," + roles("checkbox radio switch tab menuitem menuitemcheckbox menuitemradio treeitem")],
 	];
 	const kindOf = node => groups.find(([, selector]) => node.matches(selector))?.[0];
 	function refresh() {
 		list.replaceChildren();
 		const query = search.value.trim().toLowerCase();
-		for (const node of document.querySelectorAll(groups.map(group => group[1]).join(","))) {
+		const candidates = groups.map(group => group[1]).join(",");
+		scan: for (const tree of roots()) for (const node of tree.querySelectorAll(candidates)) {
 			const label = describe(node);
 			if (!label || !label.toLowerCase().includes(query)) continue;
 			const kind = kindOf(node);
@@ -194,7 +223,7 @@ function openPanel(key) {
 			});
 			jump.prepend(el(row, "small", kind));
 			button(row, "+", "Add " + label, () => { if (current()) collect(node, label, kind); });
-			if (list.childElementCount === 50) break;
+			if (list.childElementCount === 50) break scan;
 		}
 		if (!list.childElementCount) el(list, "p", "No matches. Try another word or select text on the page.");
 		say(list.childElementCount === 50 ? "First 50 results. Type to narrow the list." : "Choose a result to jump. Use + to collect it.");

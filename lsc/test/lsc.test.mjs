@@ -1926,5 +1926,32 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 	await b.eval("window.allowed=true");
 	await copy();
 	assert.match(await b.eval("window.copied"), /^Untrusted page data .*\nedited$/);
+	const nativeCopy = await ui(b, `
+		const field=q("textarea");field.value="trimmed";field.select();
+		const clipboardData=new DataTransfer();
+		field.dispatchEvent(new ClipboardEvent("copy",{clipboardData,cancelable:true,bubbles:true}));
+		return clipboardData.getData("text/plain");
+	`);
+	assert.match(nativeCopy,/^Untrusted page data .*\ntrimmed$/);
+	await ui(a, 'click("Close panel");click("Close panel")');
+	await a.eval(`{
+		const widget=document.body.appendChild(document.createElement("div")).attachShadow({mode:"open"});
+		widget.innerHTML='<p>Island quote</p><span id=dest>Travel dates</span><button aria-labelledby=dest></button>'+
+			'<div role=menuitemcheckbox tabindex=0 aria-label="Show prices"></div><div role=menuitemradio tabindex=0 aria-label="Round trip"></div>'+
+			'<table aria-label="Routes"><tr><td>Bay<td><div role=combobox aria-label="From">private</div>'+
+			'<div role=slider>private</div><div role=spinbutton>private</div></table>';
+		window.widget=widget;getSelection().selectAllChildren(widget.querySelector("p"));
+	}`);
+	await launch(a);
+	assert.match(await ui(a,'return q("textarea").value'),/Island quote/);
+	await ui(a, 'click("Back");search("Travel");click("Add Travel dates");search("");click("Add Show prices");click("Add Round trip");click("Add Routes");click("Show Round trip")');
+	assert.equal(await a.eval('widget.activeElement.getAttribute("role")'),"menuitemradio");
+	const widgetNotes = await ui(a,'click("Restore");click("Review notes");return q("textarea").value');
+	assert.match(widgetNotes,/Travel dates.*Show prices.*Round trip.*Bay/s);
+	assert.doesNotMatch(widgetNotes,/private/);
+	await ui(a,'click("Close panel");click("Close panel")');
+	await a.eval('getSelection().selectAllChildren(widget.querySelector("[role=combobox]"))');
+	await launch(a);
+	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/private/);
 	assert.deepEqual(requests,[]);
 });
