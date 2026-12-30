@@ -160,14 +160,31 @@ function openPanel(key) {
 		}
 		return "";
 	}
-	function textOf(node, referenced = false) {
-		const exclude = referenced ? fields : skip;
-		if (!node || node.isContentEditable || excluded(node, exclude)) return "";
-		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+	function textOf(node, label = false) {
+		if (!node || node.isContentEditable || excluded(node, label ? fields : skip)) return "";
+		// A referenced label can itself be hidden. Do not include hidden fragments
+		// of a visible label or values nested inside either kind of label.
+		const hiddenLabel = label && (!visible(node) || excluded(node, skip));
+		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+			acceptNode(item) {
+				if (item.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+				if (item.matches(skip)) return NodeFilter.FILTER_REJECT;
+				return item.matches("br,img[alt]") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+			},
+		});
 		let value = "";
+		let lastBlock;
 		while (walker.nextNode() && value.length <= draft.maxLength) {
-			const parent = walker.currentNode.parentElement;
-			if (!excluded(parent, exclude) && (referenced || visible(parent))) value += " " + walker.currentNode.data;
+			const item = walker.currentNode;
+			const text = item.nodeType === Node.TEXT_NODE;
+			const parent = text ? item.parentElement : item;
+			if (!hiddenLabel && !visible(parent)) continue;
+			// Inline formatting can split a word. Only separate blocks, breaks and image labels.
+			let block = parent;
+			while (block !== node && /^(inline|contents)$/.test(getComputedStyle(block).display)) block = block.parentElement;
+			if (block !== lastBlock) value += " ";
+			lastBlock = block;
+			value += text ? item.data : item.localName === "br" ? " " : " " + item.alt + " ";
 		}
 		return value.replace(/\s+/g, " ").trim();
 	}
@@ -175,10 +192,9 @@ function openPanel(key) {
 		if (!node.isConnected || node.isContentEditable || !visible(node) || excluded(node, "[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
 		const ids = node.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
 		const label = ids.map(id => textOf(node.getRootNode().getElementById(id), true)).join(" ").trim() ||
-			node.getAttribute("aria-label") || Array.from(node.labels ?? [], item => textOf(item)).join(" ").trim();
+			node.getAttribute("aria-label") || Array.from(node.labels ?? [], item => textOf(item, true)).join(" ").trim();
 		if (node.matches("table")) return label || textOf(node.caption) || "Table";
-		const images = Array.from(node.querySelectorAll("img[alt]")).filter(img => visible(img) && !excluded(img, skip));
-		return label || [...images.map(img => img.alt), textOf(node)].join(" ").trim() || node.getAttribute("alt") || node.placeholder || node.title || "";
+		return label || textOf(node) || node.getAttribute("alt") || node.placeholder || node.title || "";
 	}
 	function collect(node, label, kind) {
 		if (kind !== "Table") {
@@ -208,7 +224,7 @@ function openPanel(key) {
 		scan: for (const tree of roots()) for (const node of tree.querySelectorAll(candidates)) {
 			const kind = kindOf(node) || "Text";
 			const passage = kind === "Text";
-			const read = () => passage ? (node.isConnected && visible(node) ? textOf(node) : "") : describe(node);
+			const read = () => passage ? (node.isConnected && !node.parentElement?.closest(passages) && visible(node) ? textOf(node) : "") : describe(node);
 			const label = read();
 			const index = label.toLowerCase().indexOf(query);
 			if (!label || index < 0) continue;
