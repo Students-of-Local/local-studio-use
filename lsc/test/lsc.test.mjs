@@ -2126,5 +2126,71 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 	await a.eval('getSelection().selectAllChildren(widget.querySelector("[role=combobox]"))');
 	await launch(a);
 	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/private/);
+	await a.eval(`document.body.insertAdjacentHTML("beforeend",'<p>Catch <b>the ferry</b> at noon<span hidden> private</span><output>private</output></p>'+
+		'<button><img alt="Download"> PDF</button>' + '<button>Reserve seat</button>'.repeat(51))`);
+	assert.equal(await ui(a,'search("download");return q("main button").title'),"Show Download PDF");
+	assert.equal(await ui(a,'search("private");return q("main").textContent.includes("No matches")'),true);
+	assert.equal(await ui(a,'search("reserve");click("Show more");return q("main").querySelectorAll("section").length'),51);
+	const passage=await ui(a,'search("the ferry");click("Add Catch the ferry at noon");click("Review notes");return q("textarea").value');
+	assert.match(passage,/Text • Catch the ferry at noon/);
+	assert.doesNotMatch(passage,/private/);
+	await ui(a,'click("Back")');
+	await a.eval(`{
+		const sample = document.body.appendChild(document.createElement("article"));
+		sample.innerHTML = '<p>Read the book<strong>mark</strong> and <em>check</em><br>in.</p>' +
+			'<button>Export <img alt="PDF"></button><button>Travel<img alt="by">Ferry<img alt="Today"></button>' +
+			'<button aria-label="Explicit choice">Ignore <img alt="extras"></button>' +
+			'<label hidden for="native">Native harbor<output>private</output><span contenteditable>private</span></label><input id="native" value="private">' +
+			'<span hidden id="referenced">ARIA harbor<output>private</output></span><input aria-labelledby="referenced" value="private">' +
+			'<label for="station">Station<span hidden> private</span></label><input id="station">' +
+			'<blockquote><p>Quiet harbor</p></blockquote><blockquote><p>Windy inlet</p><p>Late boat</p></blockquote>' +
+			'<p id="long">Start of passage ' + 'open water '.repeat(30) + 'Lighthouse closing time</p>' +
+			Array.from({length:101},(_,i)=>'<button>Slot '+(i+1)+(i<50?' batch-end':'')+'</button>').join('');
+	}`);
+	for (const label of ["Read the bookmark and check in.", "Export PDF", "Travel by Ferry Today", "Explicit choice", "Native harbor", "ARIA harbor", "Station", "Quiet harbor", "Windy inlet Late boat"]) {
+		const titles = await ui(a, `search(${JSON.stringify(label==="Quiet harbor"?"Quiet":label)});return [...root.querySelectorAll("main section button:first-child")].map(b=>b.title)`);
+		assert.deepEqual(titles,["Show "+label]);
+	}
+	assert.equal(await ui(a,'search("private");return q("main button")'),null);
+	const collected=await ui(a,'search("bookmark");click("Add Read the bookmark and check in.");search("export pdf");click("Add Export PDF");return q("textarea").value');
+	assert.match(collected,/Text • Read the bookmark and check in\.[\s\S]*Button • Export PDF/);
+	const pageState='return [q("main").querySelectorAll("section").length,!!q(\'[title="Show more"]\'),root.activeElement?.title]';
+	assert.deepEqual((await ui(a,'search("batch-end");'+pageState)).slice(0,2),[50,false]);
+	assert.deepEqual((await ui(a,'search("slot ");'+pageState)).slice(0,2),[50,true]);
+	assert.deepEqual(await ui(a,'click("Show more");'+pageState),[100,true,"Show Slot 51"]);
+	assert.deepEqual(await ui(a,'click("Show more");'+pageState),[101,false,"Show Slot 101"]);
+	const preview=await ui(a,'search("lighthouse");return q("main button").title');
+	assert.match(preview,/^Show ….*Lighthouse closing time$/);
+	const original=await a.eval('document.querySelector("#long").textContent');
+	assert.ok((await ui(a,'q("main section button:last-child").click();return q("textarea").value')).includes(original));
+	const stale=await ui(a,'document.querySelector("#long").textContent="Changed";q("main section button:last-child").click();return q("output").textContent');
+	assert.match(stale,/Page changed/);
+	await a.eval(`document.body.insertAdjacentHTML("beforeend",
+		'<p>Coast<span style="display:contents">line<span hidden>private</span></span></p>' +
+		'<button>Sea<span style="display:contents">plane</span></button>' +
+		'<h2>Air<span style="display:contents">port</span></h2>' +
+		'<blockquote role="heading" aria-label="Schedule"><p>Ferry departs at noon</p></blockquote>' +
+		'<p>' + 'İ'.repeat(30) + 'Ferryboat</p>' +
+		'<p>' + 'W'.repeat(24) + 'Lighthouse</p>' +
+		'<p>' + 'a'.repeat(12001) + 'Breakwater</p><p>' + 'a'.repeat(12001) + '<b>Breakwater</b></p>')`);
+	for (const name of ["Coastline","Seaplane","Airport","Schedule","Ferry departs at noon"]) {
+		const hit=await ui(a,`search(${JSON.stringify(name)});return q("main button")?.title`);
+		assert.equal(hit,"Show "+name);
+	}
+	const added=await ui(a,'search("coastline");click("Add Coastline");search("ferry departs");click("Add Ferry departs at noon");return q("textarea").value');
+	assert.match(added,/Text • Coastline\n[\s\S]*Text • Ferry departs at noon/);
+	assert.doesNotMatch(added,/private/);
+	assert.match(await ui(a,'search("ferryboat");return q("main button").title'),/Ferryboat$/);
+	const matchVisible=await ui(a,`
+		search("lighthouse");
+		const button=q("main button"),text=button.lastChild,range=document.createRange();
+		range.setStart(text,text.data.indexOf("Lighthouse"));range.setEnd(text,text.data.length);
+		const bounds=button.getBoundingClientRect();
+		return [...range.getClientRects()].every(rect=>rect.left>=bounds.left && rect.right<=bounds.right && rect.bottom<=bounds.bottom);
+	`);
+	assert.equal(matchVisible,true);
+	assert.equal(await ui(a,'search("breakwater");return q("main").querySelectorAll("section").length'),2);
+	assert.match(await ui(a,'q("main section button:last-child").click();return q("output").textContent'),/Too much text/);
+	assert.equal(await ui(a,'return q("textarea").value'),added);
 	assert.deepEqual(requests,[]);
 });

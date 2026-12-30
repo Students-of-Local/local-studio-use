@@ -44,6 +44,7 @@ function openPanel(key) {
 	input::placeholder,small,footer,output{color:#c4b1ae}small{display:inline-block;width:56px;font:12px system-ui}
 	main{max-height:min(35dvh,300px);overflow:auto;margin:6px 0 12px;overscroll-behavior:contain}
 	section{border-bottom:1px solid #3d2d32}section button:first-child{flex:1;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+	section button.passage:first-child{white-space:normal;overflow-wrap:anywhere}
 	section button+button{color:#f4c76e;font-size:18px}nav{justify-content:space-between}
 	nav button{background:#39272e;padding:10px 12px}nav button:last-child{background:#f08d60;color:#23151a}
 	output,footer{display:block;font-size:12px;margin-top:9px}textarea{font:13px/1.6 ui-monospace,monospace;height:34dvh;resize:vertical;margin-bottom:10px}
@@ -92,7 +93,7 @@ function openPanel(key) {
 		discard.setAttribute("aria-label", "Close panel");
 	};
 	const search = el(box, "input");
-	search.placeholder = "Find a section, control or table";
+	search.placeholder = "Find text, controls or tables";
 	search.setAttribute("aria-label", search.placeholder);
 	search.type = "search";
 	const list = el(box, "main");
@@ -144,7 +145,17 @@ function openPanel(key) {
 		}
 		return trees;
 	}
-	const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === "visible";
+	function visible(node) {
+		if (node.getClientRects().length) return node.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+		// A display:contents span paints text without a box of its own.
+		const style = getComputedStyle(node);
+		if (style.display !== "contents" || style.visibility !== "visible" || style.opacity === "0") return false;
+		const parent = node.parentElement || node.getRootNode().host;
+		if (!parent || !visible(parent)) return false;
+		const range = document.createRange();
+		range.selectNodeContents(node);
+		return Array.from(range.getClientRects()).some(r => r.width && r.height);
+	}
 	function quote() {
 		if (document.designMode === "on") return "";
 		for (const tree of roots().reverse()) {
@@ -160,14 +171,31 @@ function openPanel(key) {
 		}
 		return "";
 	}
-	function textOf(node, referenced = false) {
-		const exclude = referenced ? fields : skip;
-		if (!node || node.isContentEditable || excluded(node, exclude)) return "";
-		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+	function textOf(node, label = false) {
+		if (!node || node.isContentEditable || excluded(node, label ? fields : skip)) return "";
+		// A referenced label can itself be hidden. Do not include hidden fragments
+		// of a visible label or values nested inside either kind of label.
+		const hiddenLabel = label && (!visible(node) || excluded(node, skip));
+		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+			acceptNode(item) {
+				if (item.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+				if (item.matches(skip)) return NodeFilter.FILTER_REJECT;
+				return item.matches("br,img[alt]") ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+			},
+		});
 		let value = "";
-		while (walker.nextNode() && value.length <= draft.maxLength) {
-			const parent = walker.currentNode.parentElement;
-			if (!excluded(parent, exclude) && (referenced || visible(parent))) value += " " + walker.currentNode.data;
+		let lastBlock;
+		while (walker.nextNode()) {
+			const item = walker.currentNode;
+			const text = item.nodeType === Node.TEXT_NODE;
+			const parent = text ? item.parentElement : item;
+			if (!hiddenLabel && !visible(parent)) continue;
+			// Inline formatting can split a word. Only separate blocks, breaks and image labels.
+			let block = parent;
+			while (block !== node && /^(inline|contents)$/.test(getComputedStyle(block).display)) block = block.parentElement;
+			if (block !== lastBlock) value += " ";
+			lastBlock = block;
+			value += text ? item.data : item.localName === "br" ? " " : " " + item.alt + " ";
 		}
 		return value.replace(/\s+/g, " ").trim();
 	}
@@ -177,8 +205,7 @@ function openPanel(key) {
 		const label = ids.map(id => textOf(node.getRootNode().getElementById(id), true)).join(" ").trim() ||
 			node.getAttribute("aria-label") || Array.from(node.labels ?? [], item => textOf(item, true)).join(" ").trim();
 		if (node.matches("table")) return label || textOf(node.caption) || "Table";
-		const image = Array.from(node.querySelectorAll("img[alt]")).find(img => visible(img) && !excluded(img, skip));
-		return label || textOf(node) || image?.alt || node.getAttribute("alt") || node.placeholder || node.title || "";
+		return label || textOf(node) || node.getAttribute("alt") || node.placeholder || node.title || "";
 	}
 	function collect(node, label, kind) {
 		if (kind !== "Table") {
@@ -199,34 +226,60 @@ function openPanel(key) {
 		["Field", "input,select,textarea," + values + "," + roles("checkbox radio switch tab menuitem menuitemcheckbox menuitemradio treeitem")],
 	];
 	const kindOf = node => groups.find(([, selector]) => node.matches(selector))?.[0];
-	function refresh() {
-		list.replaceChildren();
-		const query = search.value.trim().toLowerCase();
-		const candidates = groups.map(group => group[1]).join(",");
+	const passages = "p,blockquote,figcaption,dd,pre";
+	function refresh(limit = 50) {
+		const rows = document.createDocumentFragment();
+		const query = search.value.trim();
+		// Literal matches in the original string keep offsets valid across Unicode case changes.
+		const matcher = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+		const included = new Set();
+		function insideResult(node) {
+			for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+				if (included.has(parent)) return true;
+			}
+			return false;
+		}
+		const candidates = groups.map(group => group[1]).join(",") + (query ? "," + passages : "");
+		let more = false;
 		scan: for (const tree of roots()) for (const node of tree.querySelectorAll(candidates)) {
-			const label = describe(node);
-			if (!label || !label.toLowerCase().includes(query)) continue;
-			const kind = kindOf(node);
-			const row = el(list, "section");
+			const kind = kindOf(node) || "Text";
+			const passage = kind === "Text";
+			if (passage && included.size && insideResult(node)) continue;
+			const read = () => passage ? (node.isConnected && visible(node) ? textOf(node) : "") : describe(node);
+			const label = read();
+			const index = label.search(matcher);
+			if (!label || index < 0) continue;
+			if (rows.childElementCount === limit) { more = true; break scan; }
+			const start = passage ? Math.max(0, index - 24) : 0;
+			const title = passage ? (start ? "…" : "") + label.slice(start, start + 140) + (label.length > start + 140 ? "…" : "") : label;
+			const row = el(rows, "section");
 			function current() {
-				if (kindOf(node) === kind && describe(node) === label) return true;
+				if ((kindOf(node) || "Text") === kind && read() === label) return true;
 				refresh();
 				say("Page changed. Choose a result again.");
 				return false;
 			}
-			const jump = button(row, label, "Show " + label, () => {
+			const jump = button(row, title, "Show " + title, () => {
 				if (!current()) return;
 				minimize();
 				node.scrollIntoView({block: "center", behavior: "instant"});
 				node.focus({preventScroll: true});
 				node.animate([{outline:"3px solid #346bf1"}, {outline:"3px solid transparent"}], 1600);
 			});
+			if (passage) {
+				included.add(node);
+				jump.className = "passage";
+			}
 			jump.prepend(el(row, "small", kind));
-			button(row, "+", "Add " + label, () => { if (current()) collect(node, label, kind); });
-			if (list.childElementCount === 50) break scan;
+			button(row, "+", "Add " + title, () => { if (current()) collect(node, label, kind); });
 		}
+		list.replaceChildren(rows);
+		if (more) button(list, "Show more", "Show more", () => {
+			refresh(limit + 50);
+			list.children[limit]?.querySelector("button")?.focus();
+		});
 		if (!list.childElementCount) el(list, "p", "No matches. Try another word or select text on the page.");
-		say(list.childElementCount === 50 ? "First 50 results. Type to narrow the list." : "Choose a result to jump. Use + to collect it.");
+		say(more ? "More results below. Type to narrow the list." : "Choose a result to jump. Use + to collect it.");
 	}
 	function view(review) {
 		search.hidden = list.hidden = review;
@@ -274,7 +327,7 @@ function openPanel(key) {
 		}
 		if (event.key === "Enter" && event.target === search) list.querySelector("button")?.click();
 	};
-	search.oninput = refresh;
+	search.oninput = () => refresh();
 	const selected = quote();
 	document.body.append(host);
 	document[key] = {host, resume() {
