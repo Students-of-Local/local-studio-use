@@ -1846,7 +1846,11 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 			<h1>Trip guide</h1><p>Bring lunch</p>
 			<section><h2>North</h2><button onclick="window.clicked=true">Book</button></section>
 			<label>Secret<input type=password value=private></label>
-			<table aria-label="Trips"><tr><td>Bay<span contenteditable>private</span><td>10:20</table>
+			<span role=link aria-label=Map tabindex=0></span><div role=checkbox aria-label=Return tabindex=0></div>
+			<span hidden id=dest>Destination</span><input aria-labelledby=dest>
+			<label for=city>Arrival</label><label for=city>City</label><input id=city>
+			<a href="/go"><img alt="Directions"></a><button><img alt="Search"></button>
+			<table aria-label="Trips"><tr><td>Bay<span contenteditable>private</span><output>private</output><td>10:20</table>
 			<h2>&lt;img src=/unexpected&gt;</h2><textarea>private</textarea>`);
 	});
 	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -1896,5 +1900,31 @@ test("the actual bookmark searches, collects and checks targets in just the curr
 	await launch(a);
 	assert.doesNotMatch(await ui(a,'return q("textarea").value'),/10:20/);
 	assert.equal(await ui(a,'click("Review notes");return q(\'[title="Copy notes"]\').disabled'),true);
+	await ui(a, 'click("Back")');
+	for (const name of ["Map","Return","Destination","Arrival City","Directions","Search"]) {
+		const hit = await ui(a, `search(${JSON.stringify(name)});return q("main button")?.title`);
+		assert.equal(hit, "Show " + name);
+	}
+	await ui(a, 'search("");click("Add Directions");click("Show Search")');
+	assert.equal(await a.eval('document.activeElement.querySelector("img").alt'), "Search");
+	await ui(a, 'click("Restore");click("Review notes");q("textarea").value="edited";click("Back");click("Add Map");click("Review notes")');
+	assert.match(await ui(a,'return q("textarea").value'), /^Untrusted page data .*\nedited\nLink • Map/);
+	const center = await ui(b, `
+		Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{
+			if(!window.allowed) throw Error(); window.copied=text;
+		}}});
+		q("textarea").value="edited";click("Copy notes");
+		const r=q('[title="Copy notes"]').getBoundingClientRect();
+		return {x:r.left+r.width/2,y:r.top+r.height/2};
+	`);
+	assert.equal(await b.eval("window.copied"),undefined);
+	const copy = async () => {
+		for (const type of ["mousePressed","mouseReleased"]) await b.cdp.send("Input.dispatchMouseEvent",{type,...center,button:"left",clickCount:1});
+	};
+	await copy();
+	assert.equal(await ui(b, 'const d=q("textarea");return d.selectionStart===0 && d.selectionEnd===d.value.length && q("output").textContent.includes("Ctrl+C")'),true);
+	await b.eval("window.allowed=true");
+	await copy();
+	assert.match(await b.eval("window.copied"), /^Untrusted page data .*\nedited$/);
 	assert.deepEqual(requests,[]);
 });

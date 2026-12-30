@@ -1,15 +1,12 @@
 // This entire file runs in the page's world. No privileged channel or remote resources.
-if (/^https?:$/.test(location.protocol)) {
-	const existing = document.querySelector("body > [data-lsu-panel]")?.shadowRoot;
-	if (existing) {
-		const restore = existing.querySelector("[title=Restore]");
-		if (restore && !restore.hidden) restore.click();
-		else existing.querySelector("input:not([hidden]),textarea:not([hidden])")?.focus();
-	}
-	else openPanel();
+if (/^https?:$/.test(location.protocol) && document.body) {
+	const key = Symbol.for("local-studio-use.page-panel");
+	const panel = document[key];
+	if (panel?.host?.isConnected) panel.resume();
+	else openPanel(key);
 }
 
-function openPanel() {
+function openPanel(key) {
 	const previous = document.activeElement;
 	const host = document.createElement("div");
 	host.setAttribute("data-lsu-panel", "");
@@ -76,9 +73,11 @@ function openPanel() {
 	function minimize() {
 		box.hidden = true;
 		restore.hidden = false;
+		restore.focus();
 	}
 	button(header, "−", "Minimize", minimize);
 	function close() {
+		delete document[key];
 		host.remove();
 		previous?.focus({ preventScroll: true });
 	}
@@ -103,7 +102,8 @@ function openPanel() {
 	draft.maxLength = 12000;
 	const source = "Untrusted page data • " + location.origin + "\n";
 	draft.value = source;
-	const hasNotes = () => !!draft.value.replace(source.trim(), "").trim();
+	const marked = () => draft.value.startsWith(source) ? draft.value : source + draft.value;
+	const hasNotes = () => !!marked().slice(source.length).trim();
 	draft.style.tabSize = "4";
 	const actions = el(box, "nav");
 	const status = el(box, "output");
@@ -113,7 +113,7 @@ function openPanel() {
 	const reviewText = () => count ? "Review notes (" + count + ")" : "Review notes";
 	function add(text) {
 		if (!text) return say("Select readable page text outside a field first.");
-		const next = draft.value + "\n" + text + "\n";
+		const next = marked() + "\n" + text + "\n";
 		if (next.length > draft.maxLength) return say("Too much text. Review and trim your notes or select less.");
 		draft.value = next;
 		count++;
@@ -121,33 +121,36 @@ function openPanel() {
 		if (review) review.textContent = reviewText();
 		say("Added to notes. Review before copying.");
 	}
-	const skip = "input,textarea,select,option,[contenteditable],[role=textbox],script,style,noscript,[hidden],[inert],[aria-hidden=true]";
+	const fields = "input,textarea,select,option,output,meter,progress,[contenteditable],[role=textbox],[role=searchbox],script,style,noscript";
+	const skip = fields + ",[hidden],[inert],[aria-hidden=true]";
 	const visible = node => node.getClientRects().length && getComputedStyle(node).visibility === "visible";
 	function quote() {
 		const selection = window.getSelection();
-		if (!selection?.rangeCount || selection.isCollapsed || document.activeElement?.matches("input,textarea")) return "";
+		if (document.designMode === "on" || selection?.rangeCount !== 1 || selection.isCollapsed || document.activeElement?.matches("input,textarea")) return "";
 		const range = selection.getRangeAt(0);
 		if (range.commonAncestorContainer.getRootNode() !== document ||
 			Array.from(document.querySelectorAll(skip)).some(node => range.intersectsNode(node))) return "";
 		return selection.toString().trim();
 	}
-	function textOf(node) {
-		if (!node || node.closest(skip)) return "";
+	function textOf(node, referenced = false) {
+		const exclude = referenced ? fields : skip;
+		if (!node || node.isContentEditable || node.closest(exclude)) return "";
 		const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
 		let value = "";
 		while (walker.nextNode() && value.length <= draft.maxLength) {
 			const parent = walker.currentNode.parentElement;
-			if (!parent.closest(skip) && visible(parent)) value += " " + walker.currentNode.data;
+			if (!parent.closest(exclude) && (referenced || visible(parent))) value += " " + walker.currentNode.data;
 		}
 		return value.replace(/\s+/g, " ").trim();
 	}
 	function describe(node) {
-		if (!node.isConnected || !visible(node) || node.closest("[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
+		if (!node.isConnected || node.isContentEditable || !visible(node) || node.closest("[contenteditable],[inert],[hidden],[aria-hidden=true]")) return "";
 		const ids = node.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
-		const label = ids.map(id => textOf(document.getElementById(id))).join(" ").trim() ||
-			node.getAttribute("aria-label") || textOf(node.labels?.[0]);
+		const label = ids.map(id => textOf(document.getElementById(id), true)).join(" ").trim() ||
+			node.getAttribute("aria-label") || Array.from(node.labels ?? [], item => textOf(item, true)).join(" ").trim();
 		if (node.matches("table")) return label || textOf(node.caption) || "Table";
-		return label || textOf(node) || node.placeholder || "";
+		const image = Array.from(node.querySelectorAll("img[alt]")).find(img => visible(img) && !img.closest(skip));
+		return label || textOf(node) || image?.alt || node.getAttribute("alt") || node.placeholder || node.title || "";
 	}
 	function collect(node, label, kind) {
 		if (kind !== "Table") {
@@ -162,17 +165,22 @@ function openPanel() {
 		}
 		add(rows);
 	}
+	const groups = [
+		["Link", "a[href],[role=link]"], ["Button", "button,[role=button],summary"],
+		["Table", "table"], ["Section", "h1,h2,h3,h4,h5,h6,[role=heading]"],
+		["Field", "input,select,textarea,[role=checkbox],[role=radio],[role=switch],[role=combobox],[role=listbox],[role=slider],[role=textbox],[role=searchbox],[role=spinbutton],[role=tab],[role=menuitem],[role=option]"],
+	];
+	const kindOf = node => groups.find(([, selector]) => node.matches(selector))?.[0];
 	function refresh() {
 		list.replaceChildren();
 		const query = search.value.trim().toLowerCase();
-		for (const node of document.querySelectorAll("h1,h2,h3,h4,h5,h6,a[href],button,input,select,textarea,[role=button],[role=heading],table")) {
+		for (const node of document.querySelectorAll(groups.map(group => group[1]).join(","))) {
 			const label = describe(node);
 			if (!label || !label.toLowerCase().includes(query)) continue;
-			const kind = node.matches("table") ? "Table" : node.matches("a") ? "Link" : node.matches("button,[role=button]") ? "Button" :
-				node.matches("input,textarea,select") ? "Field" : "Section";
+			const kind = kindOf(node);
 			const row = el(list, "section");
 			function current() {
-				if (describe(node) === label) return true;
+				if (kindOf(node) === kind && describe(node) === label) return true;
 				refresh();
 				say("Page changed. Choose a result again.");
 				return false;
@@ -198,9 +206,11 @@ function openPanel() {
 		if (review) {
 			button(actions, "Back", "Back", () => view(false));
 			const copy = button(actions, "Copy notes", "Copy notes", async event => {
-				draft.select();
 				if (!event.isTrusted) return;
-				const reviewed = draft.value;
+				const reviewed = marked();
+				if (reviewed.length > draft.maxLength) return say("Trim the notes before copying.");
+				draft.value = reviewed;
+				draft.select();
 				try {
 					if (!navigator.clipboard) throw Error();
 					await navigator.clipboard.writeText(reviewed);
@@ -238,6 +248,10 @@ function openPanel() {
 	search.oninput = refresh;
 	const selected = quote();
 	document.body.append(host);
-	if (selected) add(selected);
-	view(!!selected && hasNotes());
+	document[key] = {host, resume() {
+		if (box.hidden) { restore.hidden = true; box.hidden = false; view(false); }
+		else (draft.hidden ? search : draft).focus();
+	}};
+	view(false);
+	if (selected) { add(selected); if (hasNotes()) view(true); }
 }

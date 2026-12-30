@@ -8,7 +8,7 @@ export function writePanel(args: string[]): number {
 	const file = args[0] ?? "lsu-panel.html";
 	if (args.length > 1 || file.startsWith("-") || !/\.html$/i.test(file)) {
 		const help = args.length === 1 && ["-h", "--help"].includes(file);
-		(help ? process.stdout : process.stderr).write("Usage: lsu panel [file.html]\nCreate a new offline setup page, then open it and drag Local Studio to your bookmarks bar.\n");
+		(help ? process.stdout : process.stderr).write("Usage: lsu panel [file.html]\nCreate a new offline setup page, then open it and drag Local Studio to your bookmarks bar.\nUse only on trusted HTTP(S) sites. Sites can block scripts and read or change notes. Review and copy manually. Remove the bookmark to uninstall.\n");
 		return help ? 0 : 2;
 	}
 	try {
