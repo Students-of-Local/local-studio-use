@@ -1,0 +1,119 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { buildSync } from "esbuild";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+
+const cli = join(process.env.LSC_CLI_OUT_DIR || join(import.meta.dirname, "../dist"), "index.js");
+const run = args => promisify(execFile)(process.execPath, [cli, ...args], {timeout:30000});
+const code = buildSync({entryPoints:[join(import.meta.dirname,"../src/search.ts")],bundle:true,format:"esm",write:false});
+const {searchPages} = await import("data:text/javascript;base64," + Buffer.from(code.outputFiles[0].contents).toString("base64"));
+
+test("one concurrent read per selected tab, no substitute on lost or timed out reads", async () => {
+	const calls = [];
+	let release;
+	const barrier = new Promise(resolve => { release = resolve; });
+	const connect = async targetId => {
+		if (targetId === "missing") throw new Error("missing");
+		return {targetId, eval: async () => {
+			calls.push(targetId);
+			if (calls.length === 2) release();
+			await barrier;
+			if (targetId === "closed") throw new Error("target closed");
+			if (targetId === "stalled") return new Promise(()=>{});
+			return {total:1, hits:[{text:"first train", heading:"Times", phrase:true, clipped:false}]};
+		}};
+	};
+	await assert.rejects(searchPages(["one","missing"],connect,"first train"));
+	assert.deepEqual(calls,[]);
+	const result = await searchPages(["one","closed"],connect,"first train");
+	assert.deepEqual(calls,["closed","one"]);
+	assert.deepEqual(result.failed,["closed"]);
+	assert.equal(result.matches[0].tab,"one");
+	assert.ok(result.partial);
+	const start = Date.now();
+	const empty = await searchPages(["stalled","closed"],connect,"first train");
+	assert.deepEqual(empty.failed,["closed","stalled"]);
+	assert.equal(empty.partial,true);
+	assert.equal(empty.matches.length,0);
+	assert.ok(Date.now()-start < 4500);
+});
+
+test("search a site, wait for the app and rank the requested tabs without sending full pages", async t => {
+	const doctor = await run(["doctor","--json"]).catch(e=>e);
+	if (!JSON.parse(doctor.stdout).browsers.length) return t.skip("No Chromium binary");
+	const pages = {
+		"/": `<form><label>Search routes<input></label><button>Go</button></form>
+			<h1 id=heading>Departures</h1><main></main><aside id=host></aside><p>Same rank</p>
+			<input value="private-input"><textarea>private-notes</textarea><div role="textbox">private-aria</div>
+			<div hidden>private-hidden</div><div contenteditable><i>private-edit</i></div>
+			<div style="opacity:0">private-faded</div><script>
+			host.attachShadow({mode:'open'}).innerHTML='<p>Night express</p>';
+			let sent=0;
+			document.forms[0].onsubmit=e=>{
+				e.preventDefault();
+				if (++sent!==1 || document.querySelector('input').value!=='north') return;
+				setTimeout(()=>document.querySelector('main').innerHTML='<p>Results ready</p><p>' +
+					'start '.repeat(8000)+'First <b>train</b> at 08:15</p><p>First '+ 'filler '.repeat(100)+'train</p>',35);
+			};</script>`,
+		"/second": "<p>Same rank</p><p>Train arriving first</p><p>Only here</p>".repeat(2),
+		"/other": "<p>First train should never be read</p>",
+	};
+	const server = createServer((req,res) => {
+		res.setHeader("Content-Type","text/html; charset=utf-8");
+		res.end(pages[req.url]);
+	});
+	await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+	t.after(()=>server.close());
+	const origin = "http://127.0.0.1:"+server.address().port;
+	const client = new Client({name:"search-test",version:"1"});
+	await client.connect(new StdioClientTransport({command:process.execPath,args:[cli,"mcp","--tools","browse"],env:{...process.env}}));
+	t.after(()=>client.close());
+	const call = (name,args) => client.callTool({name,arguments:args});
+	const ok = async (name,args) => {
+		const res = await call(name,args);
+		assert.ok(!res.isError,res.content[0].text);
+		return res.content[0].text;
+	};
+	const parse = text => {
+		assert.match(text,/^<page-data nonce="[a-f0-9]+">\n.*\n<\/page-data>$/s);
+		return JSON.parse(text.split("\n")[1]);
+	};
+	const search = async (tabs,query,limit) => parse(await ok("browse_search",{tabs,query,limit}));
+	const open = async path=>JSON.parse(await ok("browse_open",{url:origin+path})).tab;
+	const tab=await open("/"), second=await open("/second");
+	await open("/other");
+	const batch = parse(await ok("browse_run",{tab,url:origin+"/",steps:["fill","Search routes","north","click","Go","wait","Results ready","read","#heading"]}));
+	assert.deepEqual(batch,{ok:true,done:4,reads:["Departures"]});
+	const full = await ok("browse_read",{tab,max_chars:60000});
+	for (const tabs of [[tab,second],[second,tab]]) {
+		const hit = await search(tabs,"first train",1);
+		assert.equal(hit.total,4);
+		assert.equal(hit.partial,false);
+		assert.equal(hit.truncated,true);
+		assert.equal(hit.matches[0].tab,tab);
+		assert.equal(hit.matches[0].heading,"Departures");
+		assert.equal(hit.matches[0].clipped,true);
+		assert.match(hit.matches[0].text,/First train at 08:15/);
+		assert.ok(hit.matches[0].text.length<=360);
+		assert.equal((await search(tabs,"same rank",1)).matches[0].tab,[...tabs].sort()[0]);
+		assert.ok(full.length > JSON.stringify(hit).length*50);
+		t.diagnostic("read "+full.length+" chars, ranked result "+JSON.stringify(hit).length);
+	}
+	const two=await search([tab],"first train",2);
+	assert.equal(two.truncated,false);
+	assert.equal(two.matches[1].clipped,true);
+	assert.equal((await search([tab],"first train",1)).truncated,true);
+	assert.equal((await search([tab],"night express")).total,1);
+	assert.equal((await search([tab],"private")).total,0);
+	assert.equal((await search([tab],"north")).total,0);
+	for (const args of [{tabs:[]},{tabs:["lost"]},{tabs:[tab,tab]},{query:" "},{query:"x".repeat(201)},{limit:13},{limit:0}]) {
+		assert.equal((await call("browse_search",{tabs:[tab],query:"north",...args})).isError,true);
+	}
+	const script = 'return withTab("'+origin+'/second",page=>page.search("only here",{limit:1}))';
+	assert.equal(JSON.parse((await run(["repl","--json","-e",script])).stdout).result.total,2);
+});
