@@ -37,6 +37,8 @@ async function exercise(t, code) {
 			if (scenario === "cut") data.truncated=true;
 			if (scenario === "foreign") row.ref="@s8:e2";
 			if (scenario === "wrong") data.window=13;
+			if (scenario === "flag") row.secret=true;
+			if (scenario === "state") row.states=["secret"];
 			if (scenario === "secure") row.role="securetextfield";
 			if (scenario === "protectedState") row.states=["protected"];
 			if (scenario === "hidden" || scenario === "offscreen") row.states=[scenario];
@@ -47,15 +49,24 @@ async function exercise(t, code) {
 		if (name === "get") {
 			const {ref,property}=input;
 			if (scenario === "stale" || scenario === "denied") return err(scenario,"read refused","never");
-			if (property === "title") return ok({ref,property,value:scenario === "renamed" ? "new" : scenario});
+			if (scenario === "softDenial") return err("permission_denied","read refused","never");
+			if (property === "title") {
+				const title = {ref,property,value:scenario === "renamed" ? "new" : scenario};
+				if (scenario === "titleFlag") title.hidden=true;
+				if (scenario === "titleConflict") title.snapshot_id="s8";
+				return ok(title);
+			}
+			if (scenario === "textConflict") return {...ok({ref,property,value:"ready"}),snapshot_id:"s8"};
 			const item = {ref,property,value:scenario === "empty" ? "" : scenario === "long" ? "x".repeat(800) : "ready"};
+			if (scenario === "textFlag") item.secure=true;
 			if (scenario === "badRef") item.ref="@s9:e3";
 			if (scenario === "badWindow") item.target={window:99};
 			if (scenario === "badText") item.value=4;
 			if (scenario === "absent") delete item.value;
 			if (scenario === "clipped") item.truncated=true;
 			return ok(item);
-		}`));
+		}`).replace('isError: !envelope.ok', 'isError: scenario !== "softDenial" && !envelope.ok')
+		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="extra" ? [{type:"text",text:7}] : [])]'));
 	const {stdout} = await promisify(execFile)(process.execPath, [cli,"repl","--json","--timeout","10000","-e",code], {
 		env:{...process.env,LSU_HELPER_BIN:helper,LOG:log}, timeout:15000,
 	}).catch(e=>{throw new Error(e.stdout || e.message)});
@@ -65,8 +76,8 @@ async function exercise(t, code) {
 }
 
 test("readText requires one exact scoped match, then reads the live property instead of the preview",async t=>{
-	const invalid = ["missing","duplicate","short","cut","foreign","wrong","secure","protectedState","hidden","offscreen","partial","case"];
-	const late = ["renamed","stale","badRef","badWindow","badText","absent","clipped"];
+	const invalid = ["flag","state","extra","missing","duplicate","short","cut","foreign","wrong","secure","protectedState","hidden","offscreen","partial","case"];
+	const late = ["titleFlag","titleConflict","textFlag","textConflict","renamed","stale","badRef","badWindow","badText","absent","clipped"];
 	const {calls,result} = await exercise(t,`
 		const w=win(12), failed=[];
 		for(const label of ${JSON.stringify([...invalid,...late])}) {
@@ -76,7 +87,10 @@ test("readText requires one exact scoped match, then reads the live property ins
 		return [failed,await w.readText("mac"),await w.readText("empty"),await w.readText("long",{role:"statictext"})]
 	`);
 	assert.deepEqual(result,[[...invalid,...late,"role"],"ready","","x".repeat(800)]);
-	assert.ok(calls.slice(0,invalid.length).every(c=>c.name==="find"));
+	const trace = new Map();
+	for (const [i,call] of calls.entries()) if (call.name==="find") trace.set(call.input.name, i);
+	for (const label of [...invalid,"role"]) assert.equal(calls[trace.get(label)+1].name,"find",label);
+	for (const label of ["titleFlag","titleConflict"]) assert.equal(calls[trace.get(label)+2].name,"find",label);
 	assert.deepEqual(calls.slice(-3),[
 		{name:"find",input:{window:12,name:"long",role:"statictext",limit:2}},
 		{name:"get",input:{ref:"@s4:e2",property:"title"}},{name:"get",input:{ref:"@s4:e2",property:"text"}},
@@ -96,20 +110,21 @@ test("expectText checks a completed batch once, holds the original intent and pr
 		const pending=run("save",{...checked,expectText});
 		Object.assign(expectText,{label:"changed",role:"button",text:"no"});
 		await pending;
-		for (const label of ["partial","failed","Status","denied","clipped"]) {
+		for (const label of ["partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]) {
 			try {await run(label,{...checked,expectText:{label,text:label==="Status"?"saved":"ready"}})}
 			catch(e) {errors.push([label,e.result?.data?.done,e.message,e.cause?.message])}
 		}
 		return errors
 	`);
 	assert.deepEqual(result.slice(0,9),Array(9).fill("invalid"));
-	assert.deepEqual(result.slice(9).map(r=>r[0]),["partial","failed","Status","denied","clipped"]);
-	for(const [,done,message,cause] of result.slice(-3)) {
+	assert.deepEqual(result.slice(9).map(r=>r[0]),["partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]);
+	for(const [,done,message,cause] of result.slice(-6)) {
 		assert.equal(done,1); assert.match(message,/before retrying/); assert.ok(cause);
 	}
 	assert.match(result.at(-2)[3],/read refused/);
+	assert.match(result.at(-3)[3],/read refused/);
 	assert.deepEqual(calls.filter(c=>c.name==="run_steps").map(c=>c.input.steps[0].args.text),
-		["ordinary","save","partial","failed","Status","denied","clipped"]);
-	assert.deepEqual(calls.filter(c=>c.name==="find").map(c=>c.input.name),["Status","Status","denied","clipped"]);
+		["ordinary","save","partial","failed","Status","textFlag","textConflict","softDenial","denied","clipped"]);
+	assert.deepEqual(calls.filter(c=>c.name==="find").map(c=>c.input.name),["Status","Status","textFlag","textConflict","softDenial","denied","clipped"]);
 	assert.equal(calls[2].input.role,"statictext");
 });

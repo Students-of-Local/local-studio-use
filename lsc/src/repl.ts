@@ -11,7 +11,7 @@ export interface ReplOptions {
 }
 
 type Args = Record<string, unknown>;
-type NativeCall = (verb: string, args?: Args) => Promise<unknown>;
+type NativeCall = (verb: string, args?: Args, singleText?: boolean) => Promise<unknown>;
 
 function record(value: unknown): value is Args {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -82,7 +82,7 @@ function completed(result: unknown, tools: string[], window: number): boolean {
 		(line.verified === true || (tools[i] === "wait_for" && line.verified === undefined)));
 }
 
-const protectedText = /password|secure|protected|hidden|offscreen/i;
+const protectedText = /password|passcode|secret|secure|protected|hidden|offscreen/i;
 
 function textTarget(window: number, label: unknown, role: unknown) {
 	if (!Number.isSafeInteger(window) || typeof label !== "string" || !label.trim() ||
@@ -99,27 +99,33 @@ function textTarget(window: number, label: unknown, role: unknown) {
 // reference from this find, never a bare row from a concurrent window's snapshot.
 async function readText(call: NativeCall, target: ReturnType<typeof textTarget>): Promise<string> {
 	const {window, name, role} = target;
+	let snapshot: unknown;
 	function checked(data: unknown): data is Args {
-		return record(data) && data.error == null && (!("truncated" in data) || data.truncated === false) &&
+		return record(data) && data.error == null && data.visible !== false &&
+			!data.hidden && !data.offscreen && !data.secure && !data.protected && !data.password && !data.secret &&
+			!protectedText.test([data.role, data.subrole, data.states].join(" ")) &&
+			(snapshot === undefined || !("snapshot_id" in data) || data.snapshot_id === snapshot) && (!("truncated" in data) || data.truncated === false) &&
 			(!("complete" in data) || data.complete === true) &&
 			!("window" in data && data.window !== window) &&
 			!("target" in data && (!record(data.target) || data.target.window !== window));
 	}
 	function payload(reply: unknown) {
+		if (record(reply) && record(reply.error) && typeof reply.error.message === "string") {
+			throw Object.assign(new Error(reply.error.message), {result:reply});
+		}
 		if (!checked(reply) || reply.ok !== true || !checked(reply.data)) {
 			throw new Error("Incomplete desktop read. Inspect the window.");
 		}
 		return reply.data;
 	}
-	const data = payload(await call("find", target));
+	const found = await call("find", target, true);
+	const data = payload(found);
+	snapshot = data.snapshot_id;
+	if (!checked(found)) throw new Error("Inconsistent desktop snapshot.");
 	const row = Array.isArray(data.matches) && data.matches.length === 1 ? data.matches[0] : null;
 	if (data.window !== window || data.count !== 1 || !checked(row) || (row.name ?? row.title) !== name ||
 		typeof row.role !== "string" || !row.role.trim() || (role !== undefined && row.role !== role)) {
 		throw new Error("Expected one exact desktop match. Check the name, role and window.");
-	}
-	if (row.visible === false || row.hidden || row.offscreen || row.secure || row.protected || row.password ||
-		protectedText.test([row.role, row.subrole, row.states].join(" "))) {
-		throw new Error("Cannot read a protected or hidden control.");
 	}
 	const ref = row.ref ?? row.ref_id;
 	if (typeof ref !== "string" || !/^@s[a-z0-9]+:e[1-9]\d*$/.test(ref) ||
@@ -127,7 +133,7 @@ async function readText(call: NativeCall, target: ReturnType<typeof textTarget>)
 		throw new Error("Expected a reference from the current desktop read.");
 	}
 	async function get(property: string) {
-		const item = payload(await call("get", {ref, property}));
+		const item = payload(await call("get", {ref, property}, true));
 		if ((item.ref ?? item.ref_id) !== ref || ("ref_id" in item && item.ref_id !== ref) ||
 			item.property !== property || typeof item.value !== "string") throw new Error("Unconfirmed desktop text.");
 		return item.value;
@@ -313,10 +319,14 @@ export async function runRepl(opts: ReplOptions): Promise<number> {
 		return computerClient;
 	};
 
-	const callComputer: NativeCall = async (verb, args = {}) => {
+	const callComputer: NativeCall = async (verb, args = {}, singleText = false) => {
 		try {
 			const client = await ensureComputer();
 			const res = await client.call(verb, args, abort.signal);
+			if (singleText && (!Array.isArray(res.content) || res.content.length !== 1 ||
+				res.content[0]?.type !== "text" || typeof res.content[0].text !== "string")) {
+				throw new Error("Expected a single desktop text response.");
+			}
 			return parseResult(res, verb === "run_steps" || verb === "computer_run_steps");
 		} finally {
 			// After the host promise settles, resume the VM without waiting a full timer tick.
