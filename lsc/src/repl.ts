@@ -149,6 +149,20 @@ async function readText(call: NativeCall, target: ReturnType<typeof textTarget>)
 	return get("text");
 }
 
+// Local MCP uses the same exact-match and live title checks as win(id).readText.
+export async function readLocalText(request: (verb: string, args?: Args) => Promise<CallResult>, args: Args) {
+	if (Object.keys(args).some(k => !["window","label","role"].includes(k)) ||
+		typeof args.label !== "string" || protectedText.test(args.label)) throw new Error("Invalid desktop field");
+	return readText(async (verb, input) => {
+		const reply = await request(verb, input);
+		if (reply.isError || !Array.isArray(reply.content) || reply.content.length !== 1 ||
+			reply.content[0]?.type !== "text" || typeof reply.content[0].text !== "string") {
+			throw new Error("Incomplete desktop response");
+		}
+		return parseResult(reply, false);
+	}, textTarget(args.window as number, args.label, args.role));
+}
+
 function expectedText(window: number, opts: Args) {
 	if (!("expectText" in opts)) return;
 	const expected = opts.expectText;

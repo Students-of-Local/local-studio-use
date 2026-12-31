@@ -698,6 +698,15 @@ export class ComputerClient {
 	}
 }
 
+export const TEXT_TOOL = "computer_read_text";
+export function canReadText(tools: ComputerTool[]) {
+	return !tools.some(t => t.name === TEXT_TOOL) &&
+		["computer_find", "computer_get"].every(name => {
+			const entries = tools.filter(t => t.name === name);
+			return entries.length === 1 && entries[0].readOnly;
+		});
+}
+
 export class LocalComputer {
 	private client?: ComputerClient;
 	private starting?: ComputerClient;
@@ -799,6 +808,42 @@ export class LocalComputer {
 		this.epoch++;
 		if (!this.client || this.client.isStopped) return { stopped: this.queued > 0 };
 		return this.client.stop();
+	}
+
+	get offersTextReader(): boolean {
+		return !this.connector && !!this.client && !this.client.isStopped && canReadText(this.client.tools);
+	}
+
+	// A reference cannot survive a native client restart, even when the new helper
+	// happens to issue the same snapshot and element numbers.
+	async textReader(signal: AbortSignal) {
+		signal.throwIfAborted();
+		if (this.connector) throw new Error("Local desktop session required");
+		const epoch = this.epoch;
+		// MCP clients can reuse a cached tool list on a fresh connection.
+		if (!this.client || this.client.isStopped) {
+			this.queued++;
+			try { await this.ready(LOCAL_LOAD_TIMEOUT_MS); } finally { this.queued--; }
+		}
+		const client = this.client;
+		if (!client) throw new Error("No active helper");
+		const check = () => {
+			signal.throwIfAborted();
+			if (client !== this.client || client.isStopped || this.epoch !== epoch) throw new Error("Desktop read unavailable");
+		};
+		check();
+		if (client.tools.some(t => t.name === TEXT_TOOL)) {
+			return { native: (args: unknown) => { check(); return client.call(TEXT_TOOL, args, signal); } };
+		}
+		if (!this.offersTextReader) throw new Error("Desktop read unavailable");
+		const read = async (verb: string, args: Record<string, unknown> = {}) => {
+			check();
+			if (verb !== "find" && verb !== "get") throw new Error("Expected find or get");
+			const response = await client.call(PREFIX + verb, args, signal);
+			check();
+			return response;
+		};
+		return { read };
 	}
 
 	async call(name: string, args: unknown, signal?: AbortSignal): Promise<CallResult> {
