@@ -809,12 +809,20 @@ export class LocalComputer {
 
 	// A reference cannot survive a native client restart, even when the new helper
 	// happens to issue the same snapshot and element numbers.
-	textReader(signal: AbortSignal) {
-		const client = this.client, epoch = this.epoch;
+	async textReader(signal: AbortSignal) {
+		signal.throwIfAborted();
+		if (this.connector) throw new Error("Local desktop session required");
+		const epoch = this.epoch;
+		// MCP clients can reuse a cached tool list on a fresh connection.
+		if (!this.client || this.client.isStopped) {
+			this.queued++;
+			try { await this.ready(LOCAL_LOAD_TIMEOUT_MS); } finally { this.queued--; }
+		}
+		const client = this.client;
 		if (!client) throw new Error("No active helper");
 		const check = () => {
 			signal.throwIfAborted();
-			if (this.connector || client !== this.client || client.isStopped || this.epoch !== epoch ||
+			if (client !== this.client || client.isStopped || this.epoch !== epoch ||
 				!canReadText(this.tools)) throw new Error("Desktop read unavailable");
 		};
 		check();

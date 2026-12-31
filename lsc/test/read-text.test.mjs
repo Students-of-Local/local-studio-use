@@ -163,9 +163,11 @@ test("a local MCP reader verifies full text, without repeating writes or returni
 	const client = await open(["--tools","computer"]);
 	const name = "computer_read_text";
 	const entries = async c => (await c.listTools()).tools.filter(tool=>tool.name===name);
-	assert.equal((await entries(client)).length,1);
+
 	const read = (label,extra={}) => client.callTool({name,arguments:{window:12,label,...extra}});
+	// A client with cached schemas can call the reader without listing tools first.
 	const result = await read("long",{role:"statictext"});
+	assert.equal((await entries(client)).length,1);
 	assert.ok(!result.isError, result.content[0].text);
 	assert.match(result.content[0].text,/^<window-data nonce="[a-f0-9]+">\n.*\n<\/window-data>$/s);
 	assert.deepEqual(JSON.parse(result.content[0].text.split("\n")[1]),{text:"x".repeat(800)});
@@ -208,6 +210,13 @@ test("a desktop read stays on one live helper and stops before releasing late te
 	assert.ok(canReadText(tools));
 	assert.ok(!canReadText(tools.slice(0,1)));
 	assert.ok(!canReadText([...tools,{name:"computer_read_text"}]));
+	const waiting = new LocalComputer();
+	waiting.ready = async () => {
+		await waiting.stop();
+		waiting.client = {isStopped:false};
+		waiting.tools = tools;
+	};
+	await assert.rejects(waiting.textReader(new AbortController().signal));
 	for (const kind of ["stop","abort","disconnect","replace"]) {
 		const host = new LocalComputer();
 		const gate = Promise.withResolvers();
@@ -219,7 +228,7 @@ test("a desktop read stays on one live helper and stops before releasing late te
 			if (args.property === "text") await gate.promise;
 			return {content:[{type:"text",text:"private fixture"}]};
 		}};
-		const read = host.textReader(abort.signal);
+		const read = await host.textReader(abort.signal);
 		await read("find");
 		if (kind === "replace" || kind === "disconnect") {
 			if (kind === "replace") host.client = {...host.client};

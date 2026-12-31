@@ -1,9 +1,9 @@
 import { searchPages } from "./search.ts";
-import { readLocalText } from "./repl.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { BrowserGate, drive, parseRun } from "./browser-run.ts";
+import { readLocalText } from "./repl.ts";
 import { ZeroExtBrowser, wrapUntrusted } from "./browser.ts";
 import {
 	canReadText,
@@ -369,7 +369,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 		}
 		if (computer && !opts.connector && name === TEXT_TOOL && !computer.tools.some(t => t.name === TEXT_TOOL)) {
 			try {
-				const value = await readLocalText(computer.textReader(extra.signal), args);
+				const value = await readLocalText(await computer.textReader(extra.signal), args);
 				extra.signal.throwIfAborted();
 				const text = wrapUntrusted(JSON.stringify({text:value}), "window-data");
 				if (text.length > OUTPUT_CAP) throw new Error("Desktop text too long");
