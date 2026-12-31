@@ -18,17 +18,23 @@ const hit = {text:"first train", heading:"Routes", phrase:true, clipped:false};
 
 test("validate the entire request before opening a page", async () => {
 	let opens = 0;
-	const browser = {openTab(){opens++;}};
+	const browser = {openTab(){opens++; throw Error("fixture open");}};
 	for (const [inputs,query,limit] of [
-		[[]], [[...urls,"file:///a"]], [[...urls,"https://name@example.org"]], [[...urls,"a".repeat(4097)]],
+		[[]], [[...urls,"file:///a"]], [[...urls,"https://name@example.org"]], [[...urls,urls[0].padEnd(4097,"a")]],
+		[[...urls,"https://@example.org/unique"]], [[...urls,"https://:@example.org/unique"]],
 		[[urls[0], "https://EXAMPLE.org:443/a"]], [urls,"  "], [urls,"x".repeat(201)], [urls,"ok",0],
 		[urls,"ok",13], [urls,"ok",1.5], [Array.from({length:9},(_,i)=>urls[0]+i)],
 	]) await assert.rejects(searchUrls(browser, inputs, query ?? "first train", limit, signal));
 	assert.equal(opens,0);
+	const valid = ["https://example.org/@route?name=a@b",urls[0].padEnd(4096,"a")];
+	const result = await searchUrls(browser,valid,"train",1,signal);
+	assert.equal(opens,2);
+	assert.deepEqual(result.failed,[0,1]);
 });
 
 test("search concurrently, rank equal matches by input order and finish cleanup before returning", async () => {
-	const closed = [], scans = [];
+	const closed = [], scans = [], navigating = [];
+	const ready = Promise.withResolvers();
 	const barrier = Promise.withResolvers();
 	const browser = {async openTab(url, temporary) {
 		assert.equal(url,"about:blank");
@@ -38,10 +44,14 @@ test("search concurrently, rank equal matches by input order and finish cleanup 
 			async inDocument(address,navigate,abort,stop,fn,direct) {
 				assert.ok(navigate && direct);
 				id = urls.indexOf(address.href);
+				navigating.push(id);
+				if (id === 0) await ready.promise;
+				else ready.resolve();
 				await fn({eval: async () => {
+					await Promise.resolve();
 					scans.push(id);
 					if (id === 0) await barrier.promise;
-					else barrier.resolve();
+					else { await Promise.resolve(); barrier.resolve(); }
 					return {total:1,hits:[hit]};
 				}});
 			},
@@ -49,7 +59,8 @@ test("search concurrently, rank equal matches by input order and finish cleanup 
 		};
 	}};
 	const result = await searchUrls(browser,urls,"first train",1,signal);
-	assert.deepEqual(scans,[0,1]);
+	assert.deepEqual(navigating,[0,1]);
+	assert.deepEqual(scans.sort(),[0,1]);
 	assert.deepEqual(closed.sort(),[0,1]);
 	assert.deepEqual(result,{matches:[{source:0,...hit}],total:2,truncated:true,partial:false,failed:[]});
 });
@@ -85,6 +96,7 @@ test("search real pages once without leaking private tabs, redirected text, or h
 		res.setHeader("Content-Type","text/html");
 		if (req.url === "/lost") return req.socket.destroy();
 		if (req.url === "/move") { res.writeHead(302,{location:"/other"}); return res.end(); }
+		if (req.url === "/rewrite") return res.end('<script>history.replaceState(null,"","/new")</script><p>First train relocated</p>');
 		if (req.url === "/other") return res.end('<script>history.replaceState(null,"","/move")</script><p>First train redirected</p>');
 		if (req.url === "/blank") return res.end("<p hidden>First train private</p>");
 		if (req.url === "/ordered") return res.end("<p>Train leaves first</p>");
@@ -117,6 +129,7 @@ test("search real pages once without leaking private tabs, redirected text, or h
 	assert.equal((await search(["/ordered","/"])).matches[0].source,1);
 	assert.deepEqual(await search(["/blank","/move"]),{matches:[],total:0,truncated:false,partial:true,failed:[1]});
 	assert.ok((await call("browse_search_urls",{urls:[origin],query:"first",tab:"other"})).isError);
+	assert.deepEqual((await search(["/rewrite"])).failed,[0]);
 	assert.equal(await tabs(),before);
 });
 
@@ -126,7 +139,7 @@ test("require one matching top-level request before reading the document", async
 	const file = join(dir,"browser.cjs");
 	buildSync({entryPoints:[join(import.meta.dirname,"../src/browser.ts")],bundle:true,platform:"node",outfile:file});
 	const {ZeroExtPage} = (await import(pathToFileURL(file).href)).default;
-	for (const evidence of [[],[urls[1]],[urls[0],urls[0]],[urls[0]]]) {
+	for (const evidence of [[],[urls[1]],[urls[0],urls[0]],["redirect"],[urls[0]]]) {
 		let emit, evaluations = 0;
 		const page = new ZeroExtPage("main",{
 			onEvent(fn) { emit = fn; return ()=>{}; },
@@ -144,7 +157,8 @@ test("require one matching top-level request before reading the document", async
 		},async()=>{});
 		page.goto = async () => {
 			emit("Network.requestWillBeSent",{frameId:"main",type:"Image",request:{url:urls[1]}});
-			for (const url of evidence) emit("Network.requestWillBeSent",{frameId:"main",type:"Document",request:{url}});
+			for (const url of evidence) emit("Network.requestWillBeSent",{frameId:"main",type:"Document",
+				request:{url:url === "redirect" ? urls[0] : url},redirectResponse:url === "redirect" ? {status:302} : undefined});
 		};
 		const result = await searchUrls({openTab:async()=>page},[urls[0]],"first train",1,signal);
 		const valid = evidence.length === 1 && evidence[0] === urls[0];
@@ -152,4 +166,34 @@ test("require one matching top-level request before reading the document", async
 		assert.equal(result.total, Number(valid));
 		assert.equal(evaluations, Number(valid));
 	}
+});
+
+test("a failed scan is partial and cleanup waits for the slowest close", async () => {
+	const closed = Promise.withResolvers(), pending = Promise.withResolvers();
+	const browser = {async openTab() {
+		let path;
+		return {
+			async inDocument(address, nav, abort, stop, fn) {
+				path = address.pathname;
+				await fn({eval: async () => {
+					if (path === "/b") throw Error("lost");
+					return {total:1,hits:path === "/a" ? [hit] : []};
+				}});
+			},
+			async close() {
+				if (path === "/slow") await pending.promise;
+				if (path === "/bad") { closed.resolve(); throw Error("close"); }
+			},
+		};
+	}};
+	const mixed = await searchUrls(browser,[...urls,"https://example.org/c"],"train",3,signal);
+	assert.deepEqual(mixed,{matches:[{source:0,...hit}],total:1,truncated:false,partial:true,failed:[1,2]});
+	let settled = false;
+	const task = searchUrls(browser,["https://example.org/slow","https://example.org/bad"],"train",3,signal)
+		.finally(()=>{settled=true;});
+	await closed.promise;
+	await new Promise(resolve=>setImmediate(resolve));
+	assert.equal(settled,false);
+	pending.resolve();
+	await assert.rejects(task,/cleanup failed/);
 });
