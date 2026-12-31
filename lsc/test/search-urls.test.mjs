@@ -25,6 +25,12 @@ test("validate the entire request before opening a page", async () => {
 		[[urls[0], "https://EXAMPLE.org:443/a"]], [urls,"  "], [urls,"x".repeat(201)], [urls,"ok",0],
 		[urls,"ok",13], [urls,"ok",1.5], [Array.from({length:9},(_,i)=>urls[0]+i)],
 	]) await assert.rejects(searchUrls(browser, inputs, query ?? "first train", limit, signal));
+	for (const space of ["\t","\n","\r","\r\n"]) {
+		for (const slash of ["/","\\","//"]) {
+			const raw = "https://" + space + slash + "@example.org/unique";
+			await assert.rejects(searchUrls(browser,[urls[0],raw],"train",1,signal),/approved HTTP/);
+		}
+	}
 	assert.equal(opens,0);
 	const valid = ["https://example.org/@route?name=a@b",urls[0].padEnd(4096,"a")];
 	const result = await searchUrls(browser,valid,"train",1,signal);
@@ -49,9 +55,9 @@ test("search concurrently, rank equal matches by input order and finish cleanup 
 				else ready.resolve();
 				await fn({eval: async () => {
 					await Promise.resolve();
-					scans.push(id);
 					if (id === 0) await barrier.promise;
-					else { await Promise.resolve(); barrier.resolve(); }
+					else barrier.resolve();
+					scans.push(id);
 					return {total:1,hits:[hit]};
 				}});
 			},
@@ -60,7 +66,7 @@ test("search concurrently, rank equal matches by input order and finish cleanup 
 	}};
 	const result = await searchUrls(browser,urls,"first train",1,signal);
 	assert.deepEqual(navigating,[0,1]);
-	assert.deepEqual(scans.sort(),[0,1]);
+	assert.deepEqual(scans,[1,0]);
 	assert.deepEqual(closed.sort(),[0,1]);
 	assert.deepEqual(result,{matches:[{source:0,...hit}],total:2,truncated:true,partial:false,failed:[]});
 });
@@ -69,8 +75,10 @@ test("cancellation during open or navigation cannot start a scan, even if cleanu
 	for (const during of ["open","navigation","cleanup"]) {
 		const abort = new AbortController();
 		const gate = Promise.withResolvers();
-		let closes = 0, nav = 0, scans = 0;
+		const closed = [];
+		let opened = 0, nav = 0, scans = 0;
 		const pending = searchUrls({async openTab(){
+			const id = ++opened;
 			if (during !== "navigation") await gate.promise;
 			return {
 				async inDocument(address,navigate,signal,stop,fn){
@@ -79,7 +87,8 @@ test("cancellation during open or navigation cannot start a scan, even if cleanu
 					await fn({eval() {scans++;}});
 				},
 				async close() {
-					if (++closes === 1 && during === "cleanup") throw Error("close rejected");
+					closed.push(id);
+					if (id === 1 && during === "cleanup") throw Error("close rejected");
 				},
 			};
 		}},urls,"train",2,abort.signal);
@@ -87,7 +96,8 @@ test("cancellation during open or navigation cannot start a scan, even if cleanu
 		abort.abort();
 		gate.resolve();
 		await assert.rejects(pending,during === "cleanup" ? /cleanup failed/ : /aborted/i);
-		assert.deepEqual([closes,nav,scans],[2,during === "navigation" ? 2 : 0,0]);
+		assert.deepEqual(closed.sort(),[1,2]);
+		assert.deepEqual([nav,scans],[during === "navigation" ? 2 : 0,0]);
 	}
 });
 

@@ -178,10 +178,11 @@ export async function searchUrls(browser: Pick<ZeroExtBrowser, "openTab">, urls:
 	query = normalize(query, limit);
 	if (!Array.isArray(urls) || urls.length < 1 || urls.length > 8) throw new Error("Choose 1 to 8 URLs");
 	const addresses = urls.map(raw => {
-		const url = typeof raw === "string" && raw.length <= 4096 && URL.canParse(raw) ? new URL(raw) : null;
-		// URL normalizes even an explicit empty userinfo delimiter away.
-		const authority = url && /^https?:\/\/([^/?#\\]+)/i.exec(raw)?.[1];
-		if (!url || !authority || authority.includes("@") || url.username || url.password) {
+		// Check the literal authority before URL strips tabs, newlines and empty userinfo.
+		const authority = typeof raw === "string" && raw.length <= 4096 && !/[\t\r\n\\]/.test(raw)
+			? /^https?:\/\/([^/?#]+)/i.exec(raw)?.[1] : undefined;
+		const url = authority && !authority.includes("@") && URL.canParse(raw) ? new URL(raw) : null;
+		if (!url || url.username || url.password) {
 			throw new Error("Use approved HTTP(S) URLs without credentials, up to 4096 characters each");
 		}
 		return url;
