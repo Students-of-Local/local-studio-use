@@ -698,6 +698,12 @@ export class ComputerClient {
 	}
 }
 
+export const TEXT_TOOL = "computer_read_text";
+export function canReadText(tools: ComputerTool[]) {
+	return !tools.some(t => t.name === TEXT_TOOL) &&
+		["computer_find", "computer_get"].every(name => tools.some(t => t.name === name && t.readOnly));
+}
+
 export class LocalComputer {
 	private client?: ComputerClient;
 	private starting?: ComputerClient;
@@ -799,6 +805,26 @@ export class LocalComputer {
 		this.epoch++;
 		if (!this.client || this.client.isStopped) return { stopped: this.queued > 0 };
 		return this.client.stop();
+	}
+
+	// A reference cannot survive a native client restart, even when the new helper
+	// happens to issue the same snapshot and element numbers.
+	textReader(signal: AbortSignal) {
+		const client = this.client, epoch = this.epoch;
+		if (!client) throw new Error("No active helper");
+		const check = () => {
+			signal.throwIfAborted();
+			if (this.connector || client !== this.client || client.isStopped || this.epoch !== epoch ||
+				!canReadText(this.tools)) throw new Error("Desktop read unavailable");
+		};
+		check();
+		return async (verb: string, args: Record<string, unknown> = {}) => {
+			check();
+			if (verb !== "find" && verb !== "get") throw new Error("Expected find or get");
+			const response = await client.call(PREFIX + verb, args, signal);
+			check();
+			return response;
+		};
 	}
 
 	async call(name: string, args: unknown, signal?: AbortSignal): Promise<CallResult> {

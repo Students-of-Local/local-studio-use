@@ -1,3 +1,7 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { buildSync } from "esbuild";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +15,7 @@ const cli = join(process.env.LSC_CLI_OUT_DIR || fileURLToPath(new URL("../dist/"
 const fake = readFileSync(new URL("../../cli/test/helpers/fake-hands.mjs", import.meta.url), "utf8");
 
 // Instrument the conformance helper so the test can check what was actually sent.
-async function exercise(t, code) {
+function fixture(t) {
 	const dir = mkdtempSync(join(tmpdir(), "lsu-read-"));
 	t.after(() => rmSync(dir, {recursive:true,force:true}));
 	const helper = join(dir, "read.mjs"), log = join(dir, "calls");
@@ -60,6 +64,11 @@ async function exercise(t, code) {
 			}
 			if (scenario === "textConflict") return {...ok({ref,property,value:"ready"}),snapshot_id:"s8"};
 			const item = {ref,property,value:scenario === "empty" ? "" : scenario === "long" ? "x".repeat(800) : "ready"};
+			if (scenario === "atLimit" || scenario === "overLimit") {
+				const prefix = '🌞"';
+				const size = '<window-data nonce="000000000000">'.length + 2 + JSON.stringify({text:prefix}).length + '</window-data>'.length;
+				item.value = prefix + "x".repeat(100000-size+Number(scenario==="overLimit"));
+			}
 			if (scenario === "otherName") item.name="Other";
 			if (scenario === "otherRole") item.role="button";
 			if (scenario === "notOK") item.ok=false;
@@ -72,6 +81,11 @@ async function exercise(t, code) {
 			return ok(item);
 		}`).replace('isError: !envelope.ok', 'isError: scenario !== "softDenial" && !envelope.ok')
 		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="multipart" && !envelope.ok ? [{type:"text",text:"contact owner"}] : scenario==="extra" ? [{type:"text",text:7}] : [])]'));
+	return {helper, log};
+}
+
+async function exercise(t, code) {
+	const {helper, log} = fixture(t);
 	const {stdout} = await promisify(execFile)(process.execPath, [cli,"repl","--json","--timeout","10000","-e",code], {
 		env:{...process.env,LSU_HELPER_BIN:helper,LOG:log}, timeout:15000,
 	}).catch(e=>{throw new Error(e.stdout || e.message)});
@@ -135,4 +149,91 @@ test("expectText checks a completed batch once, holds the original intent and pr
 		["ordinary","save","partial","failed","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]);
 	assert.deepEqual(calls.filter(c=>c.name==="find").map(c=>c.input.name),["Status","Status","textFlag","textConflict","multipart","softDenial","denied","clipped"]);
 	assert.equal(calls[2].input.role,"statictext");
+});
+
+test("a local MCP reader verifies full text, without repeating writes or returning helper errors", async t => {
+	const {helper, log} = fixture(t);
+	const open = async args => {
+		const client = new Client({name:"desktop-read",version:"1"});
+		await client.connect(new StdioClientTransport({command:process.execPath,args:[cli,"mcp",...args],
+			env:{...process.env,LSU_HELPER_BIN:helper,LOG:log}}));
+		t.after(()=>client.close());
+		return client;
+	};
+	const client = await open(["--tools","computer"]);
+	const name = "computer_read_text";
+	const entries = async c => (await c.listTools()).tools.filter(tool=>tool.name===name);
+	assert.equal((await entries(client)).length,1);
+	const read = (label,extra={}) => client.callTool({name,arguments:{window:12,label,...extra}});
+	const result = await read("long",{role:"statictext"});
+	assert.ok(!result.isError, result.content[0].text);
+	assert.match(result.content[0].text,/^<window-data nonce="[a-f0-9]+">\n.*\n<\/window-data>$/s);
+	assert.deepEqual(JSON.parse(result.content[0].text.split("\n")[1]),{text:"x".repeat(800)});
+	const calls = () => readFileSync(log,"utf8").trim().split("\n").map(line=>JSON.parse(line));
+	assert.deepEqual(calls(),[
+		{name:"find",input:{window:12,name:"long",role:"statictext",limit:2}},
+		{name:"get",input:{ref:"@s4:e2",property:"title"}},
+		{name:"get",input:{ref:"@s4:e2",property:"text"}},
+	]);
+	for (const [label,args] of [["Password"],["long",{copy:true}],[" ",{}],["long",{window:1.5}],["long",{role:"secure"}]]) {
+		assert.equal((await read(label,args)).isError,true);
+	}
+	for (const args of [["--connector"],["--tools","browse"]]) {
+		const other = await open(args);
+		assert.deepEqual(await entries(other),[]);
+		assert.equal((await other.callTool({name,arguments:{window:12,label:"long"}})).isError,true);
+	}
+	assert.equal(calls().length,3);
+	const full = await read("atLimit");
+	assert.ok(!full.isError);
+	assert.equal(full.content[0].text.length,100000);
+	assert.ok(JSON.parse(full.content[0].text.split("\n")[1]).text.startsWith('🌞"'));
+	for (const [label,count] of [["overLimit",3],["duplicate",1],["foreign",1],["secure",0],["flag",1],["denied",2],["multipart",2],["renamed",2],["badWindow",3],["clipped",3]]) {
+		const n = calls().length;
+		const refusal = await read(label);
+		assert.equal(refusal.isError,true,label);
+		assert.deepEqual(refusal.content,[{type:"text",text:"Could not verify desktop text. Check access, window, exact label and role."}]);
+		assert.equal(calls().length-n,count,label);
+	}
+});
+
+test("a desktop read stays on one live helper and stops before releasing late text", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsu-read-stop-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const file = join(dir,"computer.cjs");
+	buildSync({entryPoints:[join(import.meta.dirname,"../src/computer.ts")],platform:"node",bundle:true,outfile:file});
+	const {LocalComputer,canReadText} = (await import(pathToFileURL(file).href)).default;
+	const tools = ["computer_find","computer_get"].map(name=>({name,readOnly:true}));
+	assert.ok(!canReadText([tools[0],{name:"computer_get",readOnly:false}]));
+	assert.ok(canReadText(tools));
+	assert.ok(!canReadText(tools.slice(0,1)));
+	assert.ok(!canReadText([...tools,{name:"computer_read_text"}]));
+	for (const kind of ["stop","abort","disconnect","replace"]) {
+		const host = new LocalComputer();
+		const gate = Promise.withResolvers();
+		const abort = new AbortController();
+		const calls = [];
+		host.tools = tools;
+		host.client = {stop:async()=>({stopped:true}),call:async(name,args)=>{
+			calls.push(name);
+			if (args.property === "text") await gate.promise;
+			return {content:[{type:"text",text:"private fixture"}]};
+		}};
+		const read = host.textReader(abort.signal);
+		await read("find");
+		if (kind === "replace" || kind === "disconnect") {
+			if (kind === "replace") host.client = {...host.client};
+			else host.client.isStopped = true;
+			await assert.rejects(read("get",{property:"title"}));
+			assert.deepEqual(calls,["computer_find"]);
+		} else {
+			await read("get",{property:"title"});
+			const final = read("get",{property:"text"});
+			if (kind === "abort") abort.abort();
+			else await host.stop();
+			gate.resolve();
+			await assert.rejects(final);
+			assert.deepEqual(calls,["computer_find","computer_get","computer_get"]);
+		}
+	}
 });
