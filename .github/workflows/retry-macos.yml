@@ -1,0 +1,89 @@
+name: Retry unassigned macOS runner
+
+on:
+  workflow_run:
+    workflows: ["Local Studio Use"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: retry-macos-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.run_attempt == 1 &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      # Runs on the default branch. Never check out code or download artifacts from the triggering run.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            const source = owner + "/" + repo;
+            const skip = reason => core.info("No retry. " + reason);
+            const request = async (route, params = {}) =>
+              (await github.request(route, { owner, repo, ...params })).data;
+            if (run.path !== ".github/workflows/ci.yml" || run.head_repository?.full_name !== source ||
+                run.conclusion !== "failure" || run.run_attempt !== 1 ||
+                !["push", "pull_request"].includes(run.event)) return skip("Ineligible run.");
+
+            const { jobs, total_count } = await request(
+              "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
+              { run_id: run.id, attempt_number: 1 });
+            const platform = (job, os) => job.name === "CLI & Conformance (" + os + ")" &&
+              job.status === "completed" && Array.isArray(job.labels) && job.labels.length === 1 && job.labels[0] === os;
+            if (total_count !== 3 || jobs.length !== 3 ||
+                !["ubuntu-24.04", "windows-latest"].every(os => jobs.some(j =>
+                  platform(j, os) && j.conclusion === "success"))) {
+              return skip("Expected both other platforms to pass.");
+            }
+            const mac = jobs.find(j => platform(j, "macos-15"));
+            if (!mac || mac.conclusion !== "cancelled" ||
+                mac.runner_id !== 0 || mac.runner_name !== "" || mac.steps?.length !== 0 ||
+                !Number.isSafeInteger(mac.id) || mac.check_run_url !== context.apiUrl + "/repos/" + source + "/check-runs/" + mac.id) {
+              return skip("No unassigned macOS job.");
+            }
+            const notes = await request("GET /repos/{owner}/{repo}/check-runs/{check_run_id}/annotations",
+              { check_run_id: mac.id });
+            if (!notes.some(n => n.annotation_level === "failure" &&
+                n.message === "The job was not acquired by Runner of type hosted even after multiple attempts")) {
+              return skip("No hosted runner acquisition failure.");
+            }
+
+            if (run.event === "push") {
+              if (run.head_branch !== "main") return skip("Not main.");
+              const main = await request("GET /repos/{owner}/{repo}/branches/{branch}", { branch: "main" });
+              if (main.commit.sha !== run.head_sha) return skip("Main advanced.");
+            } else {
+              // The branch and SHA can be reused after closing a PR. Require its original association.
+              const pr = run.pull_requests?.length === 1 ? run.pull_requests[0] : null;
+              if (!Number.isSafeInteger(pr?.number) || pr.base?.ref !== "main" ||
+                  pr.head?.sha !== run.head_sha || pr.head.ref !== run.head_branch) {
+                return skip("Missing or ambiguous original pull request.");
+              }
+              const current = await request("GET /repos/{owner}/{repo}/pulls/{pull_number}", { pull_number: pr.number });
+              if (current.state !== "open" || current.base.ref !== "main" || current.head.repo?.full_name !== source ||
+                  current.head.ref !== run.head_branch || current.head.sha !== run.head_sha) {
+                return skip("Pull request changed.");
+              }
+            }
+            // A human or another delivery may have already started the rerun.
+            const live = await request("GET /repos/{owner}/{repo}/actions/runs/{run_id}", { run_id: run.id });
+            if (live.status !== "completed" || live.conclusion !== "failure" ||
+                live.run_attempt !== 1 || live.head_sha !== run.head_sha) return skip("Run changed.");
+            await request("POST /repos/{owner}/{repo}/actions/jobs/{job_id}/rerun", { job_id: mac.id });
+            core.info("Requested one retry for unassigned macOS job " + mac.id);

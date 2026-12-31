@@ -173,6 +173,10 @@ function rank<T, M extends Hit>(sources: T[], replies: PromiseSettledResult<Resu
 	return {matches, total, truncated:total > matches.length, partial:failed.length > 0, failed};
 }
 
+export class TemporaryTabCleanupError extends Error {
+	constructor() { super("Temporary search tab cleanup failed. Restart the browser session."); }
+}
+
 export async function searchUrls(browser: Pick<ZeroExtBrowser, "openTab">, urls: string[], query: string,
 	limit = 5, signal: AbortSignal) {
 	query = normalize(query, limit);
@@ -188,7 +192,6 @@ export async function searchUrls(browser: Pick<ZeroExtBrowser, "openTab">, urls:
 		return url;
 	});
 	if (new Set(addresses.map(a => a.href)).size !== addresses.length) throw new Error("Use distinct URLs");
-	let cleanupFailed = false;
 	const replies = await Promise.allSettled(addresses.map(async address => {
 		signal.throwIfAborted();
 		const page = await browser.openTab("about:blank", true, signal);
@@ -202,10 +205,12 @@ export async function searchUrls(browser: Pick<ZeroExtBrowser, "openTab">, urls:
 			if (!result) throw new Error("Search incomplete");
 			return result;
 		} finally {
-			try { await page.close(); } catch { cleanupFailed = true; }
+			try { await page.close(); } catch { throw new TemporaryTabCleanupError(); }
 		}
 	}));
-	if (cleanupFailed) throw new Error("Temporary search tab cleanup failed. Restart the browser session.");
+	for (const reply of replies) {
+		if (reply.status === "rejected" && reply.reason instanceof TemporaryTabCleanupError) throw reply.reason;
+	}
 	signal.throwIfAborted();
 	return rank(addresses.map((_, i) => i), replies, limit, (source, hit) => ({source, ...hit}));
 }

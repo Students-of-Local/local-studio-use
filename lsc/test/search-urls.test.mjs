@@ -3,7 +3,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { buildSync } from "esbuild";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
@@ -101,6 +101,26 @@ test("cancellation during open or navigation cannot start a scan, even if cleanu
 	}
 });
 
+test("connector calls and extra arguments are refused before browser startup", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsu-launch-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const bin = join(dir,"probe"), marker = join(dir,"launched");
+	writeFileSync(bin,'#!/bin/sh\necho started > "$MARKER"\nexit 1\n',{mode:0o755});
+	const name = "browse_search_urls";
+	for (const connector of [true,false]) {
+		const client = new Client({name:"scope-check",version:"1"});
+		await client.connect(new StdioClientTransport({command:process.execPath,
+			args:[cli,"mcp",...connector ? ["--connector"] : ["--tools","browse"]],
+			env:{...process.env,LSU_BROWSER_BIN:bin,MARKER:marker}}));
+		t.after(()=>client.close());
+		assert.equal((await client.listTools()).tools.some(t=>t.name===name),!connector);
+		const result = await client.callTool({name,arguments:{urls,query:"train",...connector ? {} : {tab:"other"}}});
+		assert.ok(result.isError);
+		assert.match(result.content[0].text,connector ? /Unknown tool/ : /Unknown argument tab/);
+		assert.equal(existsSync(marker),false);
+	}
+});
+
 test("search real pages once without leaking private tabs, redirected text, or hidden content", async t => {
 	const server = createServer((req,res) => {
 		res.setHeader("Content-Type","text/html");
@@ -166,6 +186,7 @@ test("require one matching top-level request before reading the document", async
 			},
 		},async()=>{});
 		page.goto = async () => {
+			emit("Network.requestWillBeSent",{frameId:"child",type:"Document",request:{url:urls[0]}});
 			emit("Network.requestWillBeSent",{frameId:"main",type:"Image",request:{url:urls[1]}});
 			for (const url of evidence) emit("Network.requestWillBeSent",{frameId:"main",type:"Document",
 				request:{url:url === "redirect" ? urls[0] : url},redirectResponse:url === "redirect" ? {status:302} : undefined});
@@ -206,4 +227,34 @@ test("a failed scan is partial and cleanup waits for the slowest close", async (
 	assert.equal(settled,false);
 	pending.resolve();
 	await assert.rejects(task,/cleanup failed/);
+});
+
+
+test("cancellation during browser setup stops new work and failed cleanup is never a partial result", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsu-setup-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const file = join(dir,"setup.cjs");
+	const src = 'export {ZeroExtBrowser} from "./browser.ts"; export {searchUrls} from "./search.ts"';
+	buildSync({stdin:{contents:src,resolveDir:join(import.meta.dirname,"../src")},bundle:true,platform:"node",outfile:file});
+	const api = (await import(pathToFileURL(file).href)).default;
+	for (const cancel of [false,true]) {
+		const browser = new api.ZeroExtBrowser(), calls = [], abort = new AbortController();
+		browser.starting = Promise.resolve({
+			session(){return this;},
+			async send(method) {
+				calls.push(method);
+				if (method==="Target.createTarget") return {targetId:"tab"};
+				if (method==="Target.closeTarget") return {success:cancel};
+				if (method==="Target.attachToTarget") {
+					if (!cancel) throw Error("attach rejected");
+					abort.abort();
+					return {sessionId:"late"};
+				}
+			},
+		});
+		const task = api.searchUrls(browser,[urls[0]],"train",1,abort.signal);
+		await assert.rejects(task,cancel ? /aborted/i : /cleanup failed/);
+		assert.deepEqual(calls,["Target.createTarget","Target.attachToTarget","Target.closeTarget"]);
+		assert.equal(browser.sessionToTarget.size,0);
+	}
 });
