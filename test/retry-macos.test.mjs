@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-const yaml = readFileSync(new URL("../.github/workflows/retry-macos.yml", import.meta.url), "utf8");
+const yaml = readFileSync(new URL("../.github/workflows/retry-macos.yml", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const script = yaml.split("          script: |\n")[1];
+assert.ok(script?.trim());
 const handler = runInNewContext(`(async (github, context, core) => {\n${script}\n})`);
 
 test("only the pinned default-branch handler has permission to rerun a job", () => {
@@ -28,29 +29,33 @@ function fixture(event = "pull_request") {
 		id: 100, path: ".github/workflows/ci.yml", event, head_repository: source, head_sha: "abc",
 		head_branch: event === "push" ? "main" : "topic", run_attempt: 1, conclusion: "failure", pull_requests: [],
 	};
+	if (event === "pull_request") run.pull_requests.push({number:10,base:{ref:"main"},head:{ref:"topic",sha:"abc"}});
 	const mac = {
 		id: 123, name: "CLI & Conformance (macos-15)", status: "completed", conclusion: "cancelled",
-		runner_id: 0, runner_name: "", steps: [], check_run_url: apiUrl + "/repos/" + source.full_name + "/check-runs/123",
+		labels: ["macos-15"], runner_id: 0, runner_name: "", steps: [], check_run_url: apiUrl + "/repos/" + source.full_name + "/check-runs/123",
 	};
 	const state = {
 		run, mac,
 		jobs: [mac, ...["ubuntu-24.04", "windows-latest"].map(os => ({ name: "CLI & Conformance (" + os + ")", conclusion: "success" }))],
 		notes: [{ annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts" }],
 		main: { commit: { sha: "abc" } },
-		prs: [{ number: 10, head: { ref: "topic", repo: source, sha: "abc" } }],
+		pr: {state:"open", base:{ref:"main"}, head:{ref:"topic",repo:source,sha:"abc"}},
 		live: { ...run, status: "completed" },
 		writes: [],
 	};
+	let lastRead;
 	const github = { async request(route, params) {
 		assert.equal(params.owner, owner);
 		assert.equal(params.repo, repo);
 		assert.match(route, /^(GET|POST) \/repos\/\{owner\}\/\{repo\}\//);
 		const path = route.split("/{repo}/")[1];
 		if (route.startsWith("POST")) {
+			assert.equal(lastRead,"actions/runs/{run_id}");
 			state.writes.push([path, params.job_id]);
 			state.live.status = "queued";
 			return {};
 		}
+		lastRead = path;
 		if (path === "actions/runs/{run_id}/attempts/{attempt_number}/jobs") {
 			assert.equal(params.run_id, 100);
 			assert.equal(params.attempt_number, 1);
@@ -60,22 +65,21 @@ function fixture(event = "pull_request") {
 			assert.equal(params.check_run_id, 123);
 			return { data: state.notes };
 		}
+		if (state.advance && (path === "pulls/{pull_number}" || path === "branches/{branch}")) state.live.run_attempt = 2;
 		if (path === "branches/{branch}") {
 			assert.equal(params.branch, "main");
 			assert.equal(event, "push");
 			return { data: state.main };
 		}
-		if (path === "pulls") {
+		if (path === "pulls/{pull_number}") {
 			assert.equal(event, "pull_request");
-			assert.equal(params.head, owner + ":topic");
-			assert.equal(params.base, "main");
-			assert.equal(params.state, "open");
-			return { data: state.prs };
+			assert.equal(params.pull_number, 10);
+			return {data:state.pr};
 		}
 		assert.equal(path, "actions/runs/{run_id}");
 		assert.equal(params.run_id, 100);
 		if (state.error) throw state.error;
-		return { data: state.live };
+		return { data: { ...state.live } };
 	}};
 	state.trigger = () => handler(github, { repo: { owner, repo }, apiUrl, payload: { workflow_run: run } }, { info() {} });
 	return state;
@@ -101,6 +105,9 @@ test("no rerun for unrelated failures, incomplete evidence, stale refs or a conc
 		s => { s.jobs.pop(); },
 		s => { s.mac.conclusion = "failure"; },
 		s => { s.mac.conclusion = "timed_out"; },
+		s => { s.mac.labels = ["ubuntu-24.04"]; },
+		s => { s.mac.labels.push("windows-latest"); },
+		s => { delete s.mac.labels; },
 		s => { s.mac.runner_id = 42; },
 		s => { s.mac.runner_name = "mac"; },
 		s => { s.mac.steps.push({ name: "Check out" }); },
@@ -109,10 +116,14 @@ test("no rerun for unrelated failures, incomplete evidence, stale refs or a conc
 		s => { s.notes = []; },
 		s => { s.notes[0].message = "Cancelled by a user"; },
 		s => { s.notes[0].annotation_level = "notice"; },
-		s => { s.prs = []; },
-		s => { s.prs.push(s.prs[0]); },
-		s => { s.prs[0].head.sha = "new"; },
-		s => { s.run.pull_requests = [{ number: 11 }]; },
+		s => { s.run.pull_requests = []; },
+		s => { s.run.pull_requests.push({number:11}); },
+		s => { s.run.pull_requests[0].base.ref = "other"; },
+		s => { s.run.pull_requests[0].head.sha = "previous"; },
+		s => { s.pr.state = "closed"; },
+		s => { s.pr.base.ref = "other"; },
+		s => { s.pr.head.sha = "new"; },
+		s => { s.pr.head.repo = null; },
 		s => { s.live.run_attempt = 2; },
 		s => { s.live.conclusion = "success"; },
 		s => { s.live.status = "in_progress"; },
@@ -122,6 +133,16 @@ test("no rerun for unrelated failures, incomplete evidence, stale refs or a conc
 		await s.trigger();
 		assert.deepEqual(s.writes, [], String(change));
 	}
+	for (const event of ["push","pull_request"]) {
+		const race = fixture(event);
+		race.advance = true;
+		await race.trigger();
+		assert.deepEqual(race.writes, []);
+	}
+	const other = fixture("push");
+	other.run.head_branch = "other";
+	await other.trigger();
+	assert.deepEqual(other.writes, []);
 	const push = fixture("push");
 	push.main.commit.sha = "new";
 	await push.trigger();

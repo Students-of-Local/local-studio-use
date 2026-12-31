@@ -51,6 +51,7 @@ jobs:
             }
             const mac = jobs.find(j => j.name === "CLI & Conformance (macos-15)");
             if (!mac || mac.status !== "completed" || mac.conclusion !== "cancelled" ||
+                mac.labels?.length !== 1 || mac.labels[0] !== "macos-15" ||
                 mac.runner_id !== 0 || mac.runner_name !== "" || mac.steps?.length !== 0 ||
                 !Number.isSafeInteger(mac.id) || mac.check_run_url !== context.apiUrl + "/repos/" + source + "/check-runs/" + mac.id) {
               return skip("No unassigned macOS job.");
@@ -67,14 +68,16 @@ jobs:
               const main = await request("GET /repos/{owner}/{repo}/branches/{branch}", { branch: "main" });
               if (main.commit.sha !== run.head_sha) return skip("Main advanced.");
             } else {
-              // GitHub can omit PR associations from a workflow_run payload.
-              const prs = await request("GET /repos/{owner}/{repo}/pulls", {
-                state: "open", base: "main", head: owner + ":" + run.head_branch, per_page: 2
-              });
-              if (prs.length !== 1 || prs[0].head.repo?.full_name !== source || prs[0].head.sha !== run.head_sha ||
-                  prs[0].head.ref !== run.head_branch ||
-                  (run.pull_requests?.length && !run.pull_requests.some(pr => pr.number === prs[0].number))) {
-                return skip("No matching current pull request.");
+              // The branch and SHA can be reused after closing a PR. Require its original association.
+              const pr = run.pull_requests?.length === 1 ? run.pull_requests[0] : null;
+              if (!Number.isSafeInteger(pr?.number) || pr.base?.ref !== "main" ||
+                  pr.head?.sha !== run.head_sha || pr.head.ref !== run.head_branch) {
+                return skip("Missing or ambiguous original pull request.");
+              }
+              const current = await request("GET /repos/{owner}/{repo}/pulls/{pull_number}", { pull_number: pr.number });
+              if (current.state !== "open" || current.base.ref !== "main" || current.head.repo?.full_name !== source ||
+                  current.head.ref !== run.head_branch || current.head.sha !== run.head_sha) {
+                return skip("Pull request changed.");
               }
             }
             // A human or another delivery may have already started the rerun.
