@@ -104,6 +104,10 @@ From a shell, use `lsu grant accessibility` or `lsu grant screen-recording`. For
 
 Use the window ID returned by `windows`. Inspect a control with `lsu find` and wait for it with `lsu wait-for`. Keep references in the same REPL or MCP session that produced them. After a timeout, check the window before repeating an action.
 
+For a known non-sensitive control, local MCP agents can use `computer_read_text` with `{"window":12,"label":"Status"}` and an optional exact `role`. Replace 12 with the window ID. The helper must offer read-only find and get. One call checks the exact accessible name and live title, then reads the text from the same reference. The response contains untrusted window data. A changed control, denial or oversize response returns an error without text.
+
+Accessibility metadata can miss controls or omit sensitive flags. These checks do not give an atomic snapshot or prove a change was saved. The connector does not offer this tool.
+
 ### Run a checked batch in one app
 
 In an authorized test editor with a Note field, a Save button and a Status label, save this as `note.js`. Set `WINDOW_ID` to the ID from `lsu windows`. Run `lsu repl -f note.js --timeout 15000 --json`. Adapt the labels and confirmation to the app before running it.
