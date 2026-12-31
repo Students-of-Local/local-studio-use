@@ -44,14 +44,15 @@ jobs:
             const { jobs, total_count } = await request(
               "GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs",
               { run_id: run.id, attempt_number: 1 });
+            const platform = (job, os) => job.name === "CLI & Conformance (" + os + ")" &&
+              job.status === "completed" && Array.isArray(job.labels) && job.labels.length === 1 && job.labels[0] === os;
             if (total_count !== 3 || jobs.length !== 3 ||
                 !["ubuntu-24.04", "windows-latest"].every(os => jobs.some(j =>
-                  j.name === "CLI & Conformance (" + os + ")" && j.conclusion === "success"))) {
+                  platform(j, os) && j.conclusion === "success"))) {
               return skip("Expected both other platforms to pass.");
             }
-            const mac = jobs.find(j => j.name === "CLI & Conformance (macos-15)");
-            if (!mac || mac.status !== "completed" || mac.conclusion !== "cancelled" ||
-                mac.labels?.length !== 1 || mac.labels[0] !== "macos-15" ||
+            const mac = jobs.find(j => platform(j, "macos-15"));
+            if (!mac || mac.conclusion !== "cancelled" ||
                 mac.runner_id !== 0 || mac.runner_name !== "" || mac.steps?.length !== 0 ||
                 !Number.isSafeInteger(mac.id) || mac.check_run_url !== context.apiUrl + "/repos/" + source + "/check-runs/" + mac.id) {
               return skip("No unassigned macOS job.");

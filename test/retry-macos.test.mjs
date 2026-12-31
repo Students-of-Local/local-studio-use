@@ -36,7 +36,7 @@ function fixture(event = "pull_request") {
 	};
 	const state = {
 		run, mac,
-		jobs: [mac, ...["ubuntu-24.04", "windows-latest"].map(os => ({ name: "CLI & Conformance (" + os + ")", conclusion: "success" }))],
+		jobs: [mac, ...["ubuntu-24.04", "windows-latest"].map(os => ({ name: "CLI & Conformance (" + os + ")", labels:[os], status:"completed", conclusion: "success" }))],
 		notes: [{ annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts" }],
 		main: { commit: { sha: "abc" } },
 		pr: {state:"open", base:{ref:"main"}, head:{ref:"topic",repo:source,sha:"abc"}},
@@ -103,6 +103,10 @@ test("no rerun for unrelated failures, incomplete evidence, stale refs or a conc
 		s => { s.run.head_repository = { full_name: "fork/repo" }; },
 		s => { s.jobs[1].conclusion = "failure"; },
 		s => { s.jobs.pop(); },
+		s => { s.mac.status = "in_progress"; },
+		s => { s.run.pull_requests[0].head.ref = "other"; },
+		s => { s.pr.head.ref = "other"; },
+		s => { s.live.head_sha = "other"; },
 		s => { s.mac.conclusion = "failure"; },
 		s => { s.mac.conclusion = "timed_out"; },
 		s => { s.mac.labels = ["ubuntu-24.04"]; },
@@ -154,4 +158,19 @@ test("API errors are visible and cannot authorize a rerun", async () => {
 	s.error = new Error("run lookup failed");
 	await assert.rejects(s.trigger(), /run lookup failed/);
 	assert.deepEqual(s.writes, []);
+});
+
+test("both successful siblings must have run on exactly the expected platform", async () => {
+	for (const index of [1,2]) {
+		for (const fault of ["missing", "changed", "extra", "pending"]) {
+			const s = fixture();
+			const job = s.jobs[index];
+			if (fault === "missing") delete job.labels;
+			if (fault === "changed") job.labels = s.jobs[3-index].labels;
+			if (fault === "extra") job.labels.push("other");
+			if (fault === "pending") job.status = "in_progress";
+			await s.trigger();
+			assert.deepEqual(s.writes,[],job.name + " " + fault);
+		}
+	}
 });
