@@ -1,4 +1,4 @@
-import { searchPages } from "./search.ts";
+import { searchPages, TemporaryTabCleanupError } from "./search.ts";
 // Each session owns one headless Chromium process and a fresh temporary profile.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -467,7 +467,8 @@ export class ZeroExtPage {
 
 	/** Give one batch a document-specific execution context. Never fall through to a new page. */
 	async inDocument(address: URL, navigate: boolean, signal: AbortSignal, stop: () => void,
-		run: (doc: ZeroExtPage) => Promise<void>): Promise<void> {
+		run: (doc: ZeroExtPage) => Promise<void>, direct = false): Promise<void> {
+		let requests = 0;
 		let changed = false, locked = !navigate;
 		const off = this.cdp.onEvent((event, params) => {
 			if (event === "Page.windowOpen") {
@@ -485,6 +486,8 @@ export class ZeroExtPage {
 			if (event === "Network.requestWillBeSent" && params.type === "Document") {
 				const url = (params.request as {url: string}).url;
 				if (locked || !URL.canParse(url) || new URL(url).origin !== address.origin) changed = true;
+				// Temporary URL searches need the original document, even if a redirect restores its URL.
+				if (direct && (++requests !== 1 || params.redirectResponse || url !== address.href.split("#")[0])) changed = true;
 			}
 		});
 		const check = () => {
@@ -497,6 +500,7 @@ export class ZeroExtPage {
 			check();
 			if (navigate) await this.goto(address.href, undefined, check);
 			locked = true;
+			if (direct && requests !== 1) changed = true;
 			check();
 			const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
 				"Page.createIsolatedWorld", { frameId: this.targetId, worldName: this.actionWorld },
@@ -1128,6 +1132,7 @@ export class ZeroExtBrowser {
 		signal?.throwIfAborted();
 		const targetUrl = navigationUrl(url);
 		await this.cleaning;
+		signal?.throwIfAborted();
 		if (this.closed) throw new Error("Browser session closed");
 		const cdp = await (this.starting ??= this.launch().catch(async error => {
 			await this.reset();
@@ -1151,6 +1156,7 @@ export class ZeroExtBrowser {
 		try {
 			signal?.throwIfAborted();
 			const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+			signal?.throwIfAborted();
 			this.sessionToTarget.set(sessionId, targetId);
 			const session = cdp.session(sessionId);
 			const page = new ZeroExtPage(targetId, session, async () => {
@@ -1158,6 +1164,7 @@ export class ZeroExtBrowser {
 				await close();
 			});
 			await page.init();
+			signal?.throwIfAborted();
 			// Give every private headless tab a deterministic desktop viewport without window activation.
 			await session.send("Emulation.setDeviceMetricsOverride", {
 				width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
@@ -1171,7 +1178,10 @@ export class ZeroExtBrowser {
 			}
 			return page;
 		} catch (error) {
-			await close();
+			try { await close(); } catch (failure) {
+				if (temporary) throw new TemporaryTabCleanupError();
+				throw failure;
+			}
 			throw error;
 		} finally {
 			signal?.removeEventListener("abort", cancel);
