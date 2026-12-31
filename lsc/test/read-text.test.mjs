@@ -80,7 +80,7 @@ function fixture(t) {
 			if (scenario === "clipped") item.truncated=true;
 			return ok(item);
 		}`).replace('isError: !envelope.ok', 'isError: scenario !== "softDenial" && !envelope.ok')
-		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="multipart" && !envelope.ok ? [{type:"text",text:"contact owner"}] : scenario==="extra" ? [{type:"text",text:7}] : [])]'));
+		.replace('JSON.stringify(envelope) }]', 'JSON.stringify(envelope) }, ...(scenario==="multipart" && !envelope.ok ? [{type:"text",text:"contact owner"}] : scenario==="extra" || scenario==="two" ? [{type:"text",text:scenario==="two"?"other":7}] : [])]'));
 	return {helper, log};
 }
 
@@ -190,12 +190,33 @@ test("a local MCP reader verifies full text, without repeating writes or returni
 	assert.ok(!full.isError);
 	assert.equal(full.content[0].text.length,100000);
 	assert.ok(JSON.parse(full.content[0].text.split("\n")[1]).text.startsWith('🌞"'));
-	for (const [label,count] of [["overLimit",3],["duplicate",1],["foreign",1],["secure",0],["flag",1],["denied",2],["multipart",2],["renamed",2],["badWindow",3],["clipped",3]]) {
+	for (const [label,count] of [["overLimit",3],["duplicate",1],["foreign",1],["secure",0],["flag",1],["denied",2],["multipart",2],["extra",1],["two",1],["renamed",2],["badWindow",3],["clipped",3]]) {
 		const n = calls().length;
 		const refusal = await read(label);
 		assert.equal(refusal.isError,true,label);
 		assert.deepEqual(refusal.content,[{type:"text",text:"Could not verify desktop text. Check access, window, exact label and role."}]);
 		assert.equal(calls().length-n,count,label);
+	}
+});
+
+test("native read_text keeps its own schema and dispatch before and after listing",async t=>{
+	const {helper} = fixture(t);
+	const native = {name:"read_text",description:"Native reader",inputSchema:{type:"object",properties:{key:{type:"string"}}}};
+	writeFileSync(helper,readFileSync(helper,"utf8")
+		.replace("tools: listed",`tools: [...listed,${JSON.stringify(native)}]`)
+		.replace('case "tools/call": {',`case "tools/call": {
+			if (m.params.name==="read_text") return reply(m.id,{result:{content:[{type:"text",text:m.params.arguments.key}]}});`));
+	const client = new Client({name:"native-read",version:"1"});
+	await client.connect(new StdioClientTransport({command:process.execPath,args:[cli,"mcp","--tools","computer"],
+		env:{...process.env,LSU_HELPER_BIN:helper}}));
+	t.after(()=>client.close());
+	const name = "computer_read_text";
+	for (const key of ["cold","warm"]) {
+		const result = await client.callTool({name,arguments:{key}});
+		assert.deepEqual(result.content,[{type:"text",text:key}]);
+		const entries = (await client.listTools()).tools.filter(t=>t.name===name);
+		assert.equal(entries.length,1);
+		assert.deepEqual(entries[0].inputSchema,native.inputSchema);
 	}
 });
 
@@ -210,10 +231,32 @@ test("a desktop read stays on one live helper and stops before releasing late te
 	assert.ok(canReadText(tools));
 	assert.ok(!canReadText(tools.slice(0,1)));
 	assert.ok(!canReadText([...tools,{name:"computer_read_text"}]));
+	const host = new LocalComputer(()=>undefined);
+	host.tools = tools;
+	for (const tool of tools) {
+		host.client = {tools:[{...tool,readOnly:false},...tools]};
+		assert.equal(host.offersTextReader,false);
+		await assert.rejects(host.textReader(new AbortController().signal));
+	}
+	host.client = {tools};
+	assert.ok(host.offersTextReader);
+	host.client.isStopped = true;
+	await host.ready();
+	assert.equal(host.offersTextReader,false);
+	host.client = undefined;
+	const pending = Promise.withResolvers();
+	host.loading = pending.promise;
+	await host.ready(1);
+	assert.equal(host.offersTextReader,false);
+	pending.resolve();
+	host.loading = undefined;
+	host.failedAt = Date.now();
+	await host.ready();
+	assert.equal(host.offersTextReader,false);
 	const waiting = new LocalComputer();
 	waiting.ready = async () => {
 		await waiting.stop();
-		waiting.client = {isStopped:false};
+		waiting.client = {tools,isStopped:false};
 		waiting.tools = tools;
 	};
 	await assert.rejects(waiting.textReader(new AbortController().signal));
@@ -223,12 +266,12 @@ test("a desktop read stays on one live helper and stops before releasing late te
 		const abort = new AbortController();
 		const calls = [];
 		host.tools = tools;
-		host.client = {stop:async()=>({stopped:true}),call:async(name,args)=>{
+		host.client = {tools,stop:async()=>({stopped:true}),call:async(name,args)=>{
 			calls.push(name);
 			if (args.property === "text") await gate.promise;
 			return {content:[{type:"text",text:"private fixture"}]};
 		}};
-		const read = await host.textReader(abort.signal);
+		const {read} = await host.textReader(abort.signal);
 		await read("find");
 		if (kind === "replace" || kind === "disconnect") {
 			if (kind === "replace") host.client = {...host.client};
