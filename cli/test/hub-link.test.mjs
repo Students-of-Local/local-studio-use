@@ -363,6 +363,15 @@ function wsStatus(url, headers) {
 	});
 }
 
+const reconnectRefused = /\bthe hub answered 401\b/;
+
+test("the reconnect wait ignores port numbers containing 401", () => {
+	const startup = "[local-studio-browser link] serving locally on 127.0.0.1:46401";
+	assert.doesNotMatch(startup, reconnectRefused);
+	assert.doesNotMatch(`${startup}\n[local-studio-browser link] the hub answered 403`, reconnectRefused);
+	assert.match(`${startup}\n[local-studio-browser link] the hub answered 401 (refused)`, reconnectRefused);
+});
+
 test("removing a device closes its live link, and its credential is refused afterwards (401)", async () => {
 	const hub = await hubFor("revoke-hub");
 	const d = await deviceFor(hub, "doomed");
@@ -374,8 +383,8 @@ test("removing a device closes its live link, and its credential is refused afte
 	await sleep(1500);
 	assert.equal(await wsStatus(wsUrl, { authorization: `Bearer ${credential}` }), 401, "the credential is revoked");
 	const deadline = Date.now() + 15_000;
-	while (!/401/.test(d.logs()) && Date.now() < deadline) await sleep(200);
-	assert.match(d.logs(), /answered 401/, "the device's own reconnect is refused too");
+	while (!reconnectRefused.test(d.logs()) && Date.now() < deadline) await sleep(200);
+	assert.match(d.logs(), reconnectRefused, "the device's own reconnect is refused too");
 	const live = hub.json(["hub", "devices", "--json"]);
 	assert.deepEqual(live.devices, []);
 	assert.equal(await wsStatus(wsUrl, {}), 401, "no credential at all");
