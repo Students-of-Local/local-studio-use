@@ -1,4 +1,4 @@
-import { searchPages } from "./search.ts";
+import { searchPages, searchUrls } from "./search.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -24,6 +24,11 @@ export interface McpOptions {
 	tools?: ToolScope;
 	version?: string;
 }
+
+const searchFields = {
+	query: { type: "string", pattern: "^\\s*\\S(?:[\\s\\S]{0,198}\\S)?\\s*$", description: "1 to 200 characters after trimming whitespace." },
+	limit: { type: "integer", minimum: 1, maximum: 12 },
+} as const;
 
 const BROWSE_TOOLS = [
 	{
@@ -71,10 +76,21 @@ const BROWSE_TOOLS = [
 			type: "object",
 			properties: {
 				tabs: {type:"array", items:{type:"string",pattern:"\\S"}, minItems:1, maxItems:8, uniqueItems:true},
-				query: {type:"string", pattern:"^\\s*\\S(?:[\\s\\S]{0,198}\\S)?\\s*$", description:"1 to 200 characters after trimming whitespace."},
-				limit: {type:"integer", minimum:1, maximum:12},
+				...searchFields,
 			},
 			required: ["tabs","query"], additionalProperties:false,
+		},
+	},
+	{
+		name: "browse_search_urls",
+		description: "Search 1 to 8 approved HTTP(S) pages in parallel and close temporary tabs. Match source and failed indices refer to the input URLs, starting at 0. Redirects may load but are not searched.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				urls: { type:"array", items:{type:"string",maxLength:4096}, minItems:1, maxItems:8, uniqueItems:true },
+				...searchFields,
+			},
+			required: ["urls","query"], additionalProperties:false,
 		},
 	},
 	{
@@ -403,6 +419,11 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 					case "browse_search": {
 						const result = await searchPages(args.tabs as string[], id => browser.connectTab(id),
 							args.query as string, args.limit as number | undefined);
+						return { content: [{ type: "text", text: wrapUntrusted(capJson(result)) }] };
+					}
+					case "browse_search_urls": {
+						const result = await searchUrls(browser, args.urls as string[], args.query as string,
+							args.limit as number | undefined, extra.signal);
 						return { content: [{ type: "text", text: wrapUntrusted(capJson(result)) }] };
 					}
 					case "browse_read_urls": {

@@ -1,12 +1,13 @@
-import type { ZeroExtPage } from "./browser.ts";
+import type { ZeroExtPage, ZeroExtBrowser } from "./browser.ts";
 
 type Page = Pick<ZeroExtPage, "targetId" | "eval">;
 type Hit = { text: string; heading: string; clipped: boolean; phrase: boolean };
 
 // One DOM traversal per tab. Keep at most K hits per rank in the renderer.
 // No document text or caller input is interpreted as a selector or a program.
-function expression(query: string, limit: number) {
+function expression(query: string, limit: number, url?: string) {
 	return String.raw`(() => {
+		${url ? `if (location.href !== ${JSON.stringify(url)}) throw Error("Document changed");` : ""}
 		const query = ${JSON.stringify(query)};
 		const limit = ${limit};
 		const words = [...new Set(query.split(' '))];
@@ -132,7 +133,7 @@ async function read(page: Page, script: string, limit: number) {
 		const matches = result.hits.map(({text,heading,clipped,phrase}) => {
 			if (typeof text !== "string" || text.length > 360 || typeof heading !== "string" || heading.length > 100 ||
 				typeof clipped !== "boolean" || typeof phrase !== "boolean") throw new Error("Invalid passage");
-			return {tab:page.targetId, text, heading, clipped, phrase};
+			return {text, heading, clipped, phrase};
 		});
 		return {matches,total:result.total};
 	} finally {
@@ -143,20 +144,65 @@ async function read(page: Page, script: string, limit: number) {
 export async function searchPages(ids: string[], connect: (id: string) => Promise<Page>, query: string, limit = 5) {
 	if (!Array.isArray(ids) || !ids.length || ids.length > 8 || new Set(ids).size !== ids.length ||
 		ids.some(id => typeof id !== "string" || !id.trim())) throw new Error("Choose 1 to 8 distinct open tabs");
-	if (typeof query !== "string" || !query.trim() || query.trim().length > 200) throw new Error("Use 1 to 200 query characters");
-	if (!Number.isInteger(limit) || limit < 1 || limit > 12) throw new Error("Use a result limit from 1 to 12");
+	query = normalize(query, limit);
 	const ordered = [...ids].sort();
 	const pages = await Promise.all(ordered.map(connect));
 	if (pages.some((page,i) => page.targetId !== ordered[i])) throw new Error("Tab changed before search");
-	const script = expression(query.trim().replace(/\s+/g, " ").toLowerCase(), limit);
-	const replies = await Promise.allSettled(pages.map(page => read(page, script, limit)));
-	const failed: string[] = [];
+	const script = expression(query, limit);
+	return rank(ordered, await Promise.allSettled(pages.map(page => read(page, script, limit))), limit,
+		(tab, hit) => ({tab, ...hit}));
+}
+
+function normalize(query: string, limit: number) {
+	if (typeof query !== "string" || !query.trim() || query.trim().length > 200) throw new Error("Use 1 to 200 query characters");
+	if (!Number.isInteger(limit) || limit < 1 || limit > 12) throw new Error("Use a result limit from 1 to 12");
+	return query.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+type Result = Awaited<ReturnType<typeof read>>;
+function rank<T, M extends Hit>(sources: T[], replies: PromiseSettledResult<Result>[], limit: number,
+	tag: (source: T, hit: Hit) => M) {
+	const failed: T[] = [];
 	let total = 0;
 	const hits = replies.flatMap((reply, i) => {
-		if (reply.status === "rejected") { failed.push(ordered[i]); return []; }
+		if (reply.status === "rejected") { failed.push(sources[i]); return []; }
 		total += reply.value.total;
-		return reply.value.matches;
+		return reply.value.matches.map(hit => tag(sources[i], hit));
 	});
 	const matches = hits.sort((a,b) => Number(b.phrase) - Number(a.phrase)).slice(0,limit);
 	return {matches, total, truncated:total > matches.length, partial:failed.length > 0, failed};
+}
+
+export async function searchUrls(browser: Pick<ZeroExtBrowser, "openTab">, urls: string[], query: string,
+	limit = 5, signal: AbortSignal) {
+	query = normalize(query, limit);
+	if (!Array.isArray(urls) || urls.length < 1 || urls.length > 8) throw new Error("Choose 1 to 8 URLs");
+	const addresses = urls.map(raw => {
+		const url = typeof raw === "string" && raw.length <= 4096 && URL.canParse(raw) ? new URL(raw) : null;
+		if (!url || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
+			throw new Error("Use approved HTTP(S) URLs without credentials, up to 4096 characters each");
+		}
+		return url;
+	});
+	if (new Set(addresses.map(a => a.href)).size !== addresses.length) throw new Error("Use distinct URLs");
+	let cleanupFailed = false;
+	const replies = await Promise.allSettled(addresses.map(async address => {
+		signal.throwIfAborted();
+		const page = await browser.openTab("about:blank", true, signal);
+		try {
+			signal.throwIfAborted();
+			let result: Result | undefined;
+			await page.inDocument(address, true, signal, () => {}, async doc => {
+				signal.throwIfAborted();
+				result = await read(doc, expression(query, limit, address.href), limit);
+			}, true);
+			if (!result) throw new Error("Search incomplete");
+			return result;
+		} finally {
+			try { await page.close(); } catch { cleanupFailed = true; }
+		}
+	}));
+	if (cleanupFailed) throw new Error("Temporary search tab cleanup failed. Restart the browser session.");
+	signal.throwIfAborted();
+	return rank(addresses.map((_, i) => i), replies, limit, (source, hit) => ({source, ...hit}));
 }

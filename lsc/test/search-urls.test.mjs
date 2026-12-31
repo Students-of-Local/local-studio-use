@@ -1,0 +1,155 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { buildSync } from "esbuild";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { test } from "node:test";
+
+const cli = join(process.env.LSC_CLI_OUT_DIR || join(import.meta.dirname, "../dist"), "index.js");
+const bundle = buildSync({entryPoints:[join(import.meta.dirname,"../src/search.ts")],bundle:true,format:"esm",write:false});
+const {searchUrls} = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
+const urls = ["https://example.org/a", "https://example.org/b"];
+const signal = new AbortController().signal;
+const hit = {text:"first train", heading:"Routes", phrase:true, clipped:false};
+
+test("validate the entire request before opening a page", async () => {
+	let opens = 0;
+	const browser = {openTab(){opens++;}};
+	for (const [inputs,query,limit] of [
+		[[]], [[...urls,"file:///a"]], [[...urls,"https://name@example.org"]], [[...urls,"a".repeat(4097)]],
+		[[urls[0], "https://EXAMPLE.org:443/a"]], [urls,"  "], [urls,"x".repeat(201)], [urls,"ok",0],
+		[urls,"ok",13], [urls,"ok",1.5], [Array.from({length:9},(_,i)=>urls[0]+i)],
+	]) await assert.rejects(searchUrls(browser, inputs, query ?? "first train", limit, signal));
+	assert.equal(opens,0);
+});
+
+test("search concurrently, rank equal matches by input order and finish cleanup before returning", async () => {
+	const closed = [], scans = [];
+	const barrier = Promise.withResolvers();
+	const browser = {async openTab(url, temporary) {
+		assert.equal(url,"about:blank");
+		assert.equal(temporary,true);
+		let id;
+		return {
+			async inDocument(address,navigate,abort,stop,fn,direct) {
+				assert.ok(navigate && direct);
+				id = urls.indexOf(address.href);
+				await fn({eval: async () => {
+					scans.push(id);
+					if (id === 0) await barrier.promise;
+					else barrier.resolve();
+					return {total:1,hits:[hit]};
+				}});
+			},
+			async close(){ closed.push(id); },
+		};
+	}};
+	const result = await searchUrls(browser,urls,"first train",1,signal);
+	assert.deepEqual(scans,[0,1]);
+	assert.deepEqual(closed.sort(),[0,1]);
+	assert.deepEqual(result,{matches:[{source:0,...hit}],total:2,truncated:true,partial:false,failed:[]});
+});
+
+test("cancellation during open or navigation cannot start a scan, even if cleanup fails", async () => {
+	for (const during of ["open","navigation","cleanup"]) {
+		const abort = new AbortController();
+		const gate = Promise.withResolvers();
+		let closes = 0, nav = 0, scans = 0;
+		const pending = searchUrls({async openTab(){
+			if (during !== "navigation") await gate.promise;
+			return {
+				async inDocument(address,navigate,signal,stop,fn){
+					nav++;
+					await gate.promise;
+					await fn({eval() {scans++;}});
+				},
+				async close() {
+					if (++closes === 1 && during === "cleanup") throw Error("close rejected");
+				},
+			};
+		}},urls,"train",2,abort.signal);
+		await Promise.resolve();
+		abort.abort();
+		gate.resolve();
+		await assert.rejects(pending,during === "cleanup" ? /cleanup failed/ : /aborted/i);
+		assert.deepEqual([closes,nav,scans],[2,during === "navigation" ? 2 : 0,0]);
+	}
+});
+
+test("search real pages once without leaking private tabs, redirected text, or hidden content", async t => {
+	const server = createServer((req,res) => {
+		res.setHeader("Content-Type","text/html");
+		if (req.url === "/lost") return req.socket.destroy();
+		if (req.url === "/move") { res.writeHead(302,{location:"/other"}); return res.end(); }
+		if (req.url === "/other") return res.end('<script>history.replaceState(null,"","/move")</script><p>First train redirected</p>');
+		if (req.url === "/blank") return res.end("<p hidden>First train private</p>");
+		if (req.url === "/ordered") return res.end("<p>Train leaves first</p>");
+		if (req.url === "/icon") return res.end("");
+		res.end('<img src="/icon"><h1>Routes</h1><p>First train at 08:00</p><p>First train at noon</p><p>First train tonight</p>');
+	});
+	await new Promise(r=>server.listen(0,"127.0.0.1",r));
+	t.after(()=>server.close());
+	const origin = "http://127.0.0.1:"+server.address().port;
+	const client = new Client({name:"approved-search",version:"1"});
+	await client.connect(new StdioClientTransport({command:process.execPath,args:[cli,"mcp","--tools","browse"],env:{...process.env}}));
+	t.after(()=>client.close());
+	const call = async (name,args={})=>client.callTool({name,arguments:args});
+	assert.ok((await client.listTools()).tools.some(tool=>tool.name==="browse_search_urls"));
+	const open = await call("browse_open",{url:origin+"/blank"});
+	if (open.isError && /no .*chrom|no .*browser.*found/i.test(open.content[0].text)) return t.skip("Chromium unavailable");
+	assert.ok(!open.isError, open.content[0].text);
+	const tabs = async ()=>(await call("browse_tabs")).content[0].text.replace(/nonce="[a-f0-9]+"/g,"");
+	const before = await tabs();
+	const search = async paths => {
+		const result = await call("browse_search_urls",{urls:paths.map(path=>origin+path),query:"first train",limit:1});
+		assert.ok(!result.isError,result.content[0].text);
+		const text = result.content[0].text;
+		assert.match(text,/^<page-data nonce="[a-f0-9]+">\n.*\n<\/page-data>$/s);
+		assert.doesNotMatch(text,/private|redirected|127\.0\.0\.1/);
+		return JSON.parse(text.split("\n")[1]);
+	};
+	const mixed = await search(["/#start","/blank","/move","/lost"]);
+	assert.deepEqual(mixed,{matches:[{...hit,source:0,text:"First train at 08:00"}],total:3,truncated:true,partial:true,failed:[2,3]});
+	assert.equal((await search(["/ordered","/"])).matches[0].source,1);
+	assert.deepEqual(await search(["/blank","/move"]),{matches:[],total:0,truncated:false,partial:true,failed:[1]});
+	assert.ok((await call("browse_search_urls",{urls:[origin],query:"first",tab:"other"})).isError);
+	assert.equal(await tabs(),before);
+});
+
+test("require one matching top-level request before reading the document", async t => {
+	const dir = mkdtempSync(join(tmpdir(),"lsu-source-"));
+	t.after(()=>rmSync(dir,{recursive:true,force:true}));
+	const file = join(dir,"browser.cjs");
+	buildSync({entryPoints:[join(import.meta.dirname,"../src/browser.ts")],bundle:true,platform:"node",outfile:file});
+	const {ZeroExtPage} = (await import(pathToFileURL(file).href)).default;
+	for (const evidence of [[],[urls[1]],[urls[0],urls[0]],[urls[0]]]) {
+		let emit, evaluations = 0;
+		const page = new ZeroExtPage("main",{
+			onEvent(fn) { emit = fn; return ()=>{}; },
+			close() {},
+			async send(method, args) {
+				if (method === "Page.createIsolatedWorld") {
+					emit("Runtime.executionContextCreated",{context:{name:args.worldName,id:1,uniqueId:"doc"}});
+					return {executionContextId:1};
+				}
+				if (method === "Runtime.evaluate") {
+					evaluations++;
+					return {result:{value:{total:1,hits:[hit]}}};
+				}
+			},
+		},async()=>{});
+		page.goto = async () => {
+			emit("Network.requestWillBeSent",{frameId:"main",type:"Image",request:{url:urls[1]}});
+			for (const url of evidence) emit("Network.requestWillBeSent",{frameId:"main",type:"Document",request:{url}});
+		};
+		const result = await searchUrls({openTab:async()=>page},[urls[0]],"first train",1,signal);
+		const valid = evidence.length === 1 && evidence[0] === urls[0];
+		assert.deepEqual(result.failed,valid ? [] : [0]);
+		assert.equal(result.total, Number(valid));
+		assert.equal(evaluations, Number(valid));
+	}
+});

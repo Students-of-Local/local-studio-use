@@ -467,7 +467,8 @@ export class ZeroExtPage {
 
 	/** Give one batch a document-specific execution context. Never fall through to a new page. */
 	async inDocument(address: URL, navigate: boolean, signal: AbortSignal, stop: () => void,
-		run: (doc: ZeroExtPage) => Promise<void>): Promise<void> {
+		run: (doc: ZeroExtPage) => Promise<void>, direct = false): Promise<void> {
+		let requests = 0;
 		let changed = false, locked = !navigate;
 		const off = this.cdp.onEvent((event, params) => {
 			if (event === "Page.windowOpen") {
@@ -485,6 +486,8 @@ export class ZeroExtPage {
 			if (event === "Network.requestWillBeSent" && params.type === "Document") {
 				const url = (params.request as {url: string}).url;
 				if (locked || !URL.canParse(url) || new URL(url).origin !== address.origin) changed = true;
+				// Temporary URL searches need the original document, even if a redirect restores its URL.
+				if (direct && (++requests !== 1 || params.redirectResponse || url !== address.href.split("#")[0])) changed = true;
 			}
 		});
 		const check = () => {
@@ -497,6 +500,7 @@ export class ZeroExtPage {
 			check();
 			if (navigate) await this.goto(address.href, undefined, check);
 			locked = true;
+			if (direct && requests !== 1) changed = true;
 			check();
 			const { executionContextId } = await this.cdp.send<{ executionContextId: number }>(
 				"Page.createIsolatedWorld", { frameId: this.targetId, worldName: this.actionWorld },
