@@ -3764,7 +3764,7 @@ mod tests {
         assert!(reject.is_err());
         assert_eq!(calls, 0, "the same PID in a later compositor generation must not be captured");
         let pair = [&targets[&1], &targets[&2]];
-        for change in ["stale","lost","pid","compositor","closed","capture","cancel"] {
+        for change in ["stale","lost","pid","compositor","closed","capture","cancel","address_collision","stable_collision"] {
             let n = std::cell::Cell::new(0);
             let result = Engine::render_sheet(&pair, || change != "cancel" || n.get() == 0, || {
                 let mut live = windows().to_vec();
@@ -3774,6 +3774,8 @@ mod tests {
                         "pid" => live[0].pid += 1,
                         "compositor" => live[0].capture.as_mut().unwrap().0.0 += 1,
                         "closed" => { live.remove(0); }
+                        "address_collision" => live.push(WmWindow { capture: None, ..live[0].clone() }),
+                        "stable_collision" => live.push(WmWindow { id: 3, pid: 0, ..live[0].clone() }),
                         _ => (),
                     }
                 }

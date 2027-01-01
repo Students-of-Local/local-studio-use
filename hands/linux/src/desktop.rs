@@ -126,10 +126,7 @@ impl Backend {
         let Backend::Hyprland(path) = self else { return Err("Hyprland required".into()) };
         let end = Instant::now() + Duration::from_secs(3);
         let (clients, peer) = hypr_peer(path, "j/clients", end)?;
-        let rows = parse_hypr_clients(&clients, None, peer)?;
-        if peer.is_none() || rows.iter().any(|w| w.pid == 0 || w.capture.is_none()) {
-            return Err("Incomplete Hyprland window identities".into());
-        }
+        let rows = parse_hypr_clients(&clients, None, peer, true)?;
         hypr_time(end, true)?;
         Ok(rows)
     }
@@ -310,46 +307,54 @@ fn hypr_peer(sock: &Path, cmd: &str, end: Instant) -> Result<(String, Option<(i3
     }
 }
 
-/// Hyprland's clients, as `j/clients` lists them (also what the unit tests feed in).
-fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>) -> Result<Vec<WmWindow>, String> {
+/// Both paths keep incomplete identities for duplicate checks. Malformed inventories
+/// can still be listed, but must neither offer keys nor authorize a capture.
+fn parse_hypr_clients(
+    json: &str, active: Option<&str>, peer: Option<(i32, u32)>, strict: bool,
+) -> Result<Vec<WmWindow>, String> {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    v.as_array()
-        .and_then(|a| {
-            a.iter()
-                .filter(|c| c["mapped"].as_bool() != Some(false))
-                .map(|c| {
-                    c["mapped"].as_bool()?;
-                    let addr = c["address"].as_str()?;
-                    let hex = addr.strip_prefix("0x")?;
-                    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-                    let id = i64::from_str_radix(hex, 16).ok().filter(|id| *id > 0)?;
-                    let ws = c["workspace"]["name"].as_str().map(str::to_string);
-                    let hidden = c["hidden"].as_bool() == Some(true)
-                        || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
-                    let [x, y] = <[i32; 2]>::deserialize(&c["at"]).ok()?;
-                    let [w, h] = <[i32; 2]>::deserialize(&c["size"]).ok()?;
-                    Some(WmWindow {
-                        capture: peer.zip(c["stableId"].as_str()
-                            .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .map(str::to_owned)),
-                        id,
-                        pid: u32::try_from(c["pid"].as_i64()?.max(0)).ok()?,
-                        title: c["title"].as_str().unwrap_or("").to_string(),
-                        app: c["class"]
-                            .as_str()
-                            .or(c["initialClass"].as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        workspace: ws,
-                        visible: !hidden,
-                        rect: Some((x, y, w, h)),
-                        focused: active == Some(addr),
-                        dialog: false,
-                    })
-                })
-                .collect()
-        })
-        .ok_or_else(|| "invalid Hyprland client list".into())
+    let clients = v.as_array().ok_or("invalid Hyprland client list")?;
+    let mut verified = peer.is_some();
+    let mut rows = Vec::new();
+    for c in clients {
+        if c["mapped"] == false { continue; }
+        let addr = c["address"].as_str().unwrap_or_default();
+        let Some(id) = addr.strip_prefix("0x")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| i64::from_str_radix(s, 16).ok()).filter(|id| *id > 0)
+        else { verified = false; continue };
+        let pid = match &c["pid"] {
+            v if v.is_null() || v == -1 => Some(0),
+            v => v.as_u64().and_then(|p| u32::try_from(p).ok()),
+        };
+        let stable = c["stableId"].as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let at = <[i32; 2]>::deserialize(&c["at"]).ok();
+        let size = <[i32; 2]>::deserialize(&c["size"]).ok();
+        let rect = at.zip(size).map(|([x, y], [w, h])| (x, y, w, h));
+        verified &= c["mapped"] == true && rect.is_some() && pid.is_some()
+            && (c["stableId"].is_null() || stable.is_some());
+        let ws = c["workspace"]["name"].as_str().map(str::to_string);
+        let hidden = c["hidden"].as_bool() == Some(true)
+            || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
+        rows.push(WmWindow {
+            capture: peer.zip(stable.map(str::to_owned)),
+            id,
+            pid: pid.unwrap_or(0),
+            title: c["title"].as_str().unwrap_or("").to_string(),
+            app: c["class"].as_str().or(c["initialClass"].as_str()).unwrap_or("").to_string(),
+            workspace: ws,
+            visible: !hidden,
+            rect,
+            focused: active == Some(addr),
+            dialog: false,
+        });
+    }
+    if !verified {
+        if strict { return Err("invalid Hyprland capture inventory".into()); }
+        for row in &mut rows { row.capture = None; }
+    }
+    Ok(rows)
 }
 
 fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
@@ -374,7 +379,7 @@ fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer)?;
+    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer, false)?;
     for w in list.iter_mut() {
         w.visible = w.workspace.as_ref().is_some_and(|ws| shown.contains(ws));
     }
@@ -843,8 +848,36 @@ mod tests {
     }
 
     #[test]
+    fn mixed_inventory_retains_available_windows_and_withholds_invalid_previews() {
+        for other in [r#"{"address":"0x2","pid":5,"mapped":true}"#,
+            r#"{"address":"0x2","pid":5,"mapped":true,"at":[2147483648,0],"size":[1,1]}"#,
+            r#"{"address":"0x2","pid":4294967296,"mapped":true,"at":[0,0],"size":[1,1]}"#] {
+            let json = format!("[{other},{}", &CLIENT[1..]);
+            let rows = parse_hypr_clients(&json, Some("0x100001234"), Some((42, 1)), false).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows[1].focused && rows[1].pid == 37 && rows[1].rect == Some((0,0,10,10)));
+            assert!(rows[0].rect.is_none() || rows[0].pid == 0);
+            assert!(rows.iter().all(|w| w.capture.is_none()));
+            assert!(inventory_reply(move |mut s| s.write_all(json.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_inventory_unknown_pid_retains_collision_evidence() {
+        let json = format!(r#"[{{"address":"0x2","stableId":"ad","mapped":true,"at":[0,0],"size":[1,1]}},{}"#, &CLIENT[1..]);
+        let listed = parse_hypr_clients(&json, None, Some((42, 1)), false).unwrap();
+        assert_eq!((listed[0].pid, listed[1].pid), (0, 37));
+        assert!(listed[0].capture.is_some() && listed[0].capture == listed[1].capture);
+        let rows = inventory_reply(move |mut s| s.write_all(json.as_bytes()).unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, 0);
+        assert!(rows[0].capture.is_some() && rows[0].capture == rows[1].capture);
+    }
+
+    #[test]
     fn inventory_rejects_malformed_identity_and_geometry() {
         for bad in [CLIENT.replace("[0,0]", "[]"), CLIENT.replace("[10,10]", "[1]"),
+            CLIENT.replace("37", "-4294967296"),
             CLIENT.replace("0x100001234", "0x0x11"), CLIENT.replace("37", "4294967296"),
             CLIENT.replace("ad\"", "!\""), "null".into(), "[{}]".into(), format!("[{{}},{}]", &CLIENT[1..CLIENT.len()-1])] {
             assert!(inventory_reply(move |mut s| s.write_all(bad.as_bytes()).unwrap()).is_err());
@@ -920,7 +953,7 @@ mod tests {
            "workspace":{"id":-98,"name":"special:local-studio"},"class":"gnome-calculator","title":"Calculator","pid":4300},
           {"address":"0x1","mapped":false,"workspace":{"id":1,"name":"1"},"class":"x","title":"y","pid":1}
         ]"#;
-        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None).unwrap();
+        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None, false).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].id, 0x55d4c0a1b2c0);
         assert!(w[0].focused && w[0].visible);

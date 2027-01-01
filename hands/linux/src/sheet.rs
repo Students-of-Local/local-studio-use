@@ -99,3 +99,34 @@ fn fractional_fit_includes_the_last_source_row_and_column() {
         assert_eq!(fitted.rgba.last(), Some(&21)); // one opaque pixel in the final 3x4 or 4x3 box
     }
 }
+
+#[test]
+fn three_previews_center_the_last_window_and_its_number() {
+    let mut sheet = Sheet::new(3);
+    let windows = [(49, 320, 240, 240, 198), (12, 400, 300, 1000, 168), (27, 776, 540, 412, 648)];
+    for (id, w, h, _, _) in windows {
+        sheet.push(&Image { w, h, rgba: [id, 90, 70, 255].repeat((w * h) as usize) }, id as i64);
+    }
+    let (png, tiles) = sheet.finish().unwrap();
+    let out = shot::decode(&png).unwrap();
+    assert_eq!((out.w, out.h), (1600, 1200));
+    let pixel = |x: usize, y: usize| &out.rgba[(y * 1600 + x) * 4..][..4];
+    for (i, (id, w, h, x, y)) in windows.into_iter().enumerate() {
+        assert_eq!(tiles[i], json!({"number":i+1,"window":id,"x":x,"y":y,"width":w,"height":h}));
+        for u in [x, x + w as usize - 1] {
+            for v in [y, y + h as usize - 1] {
+                assert_eq!(pixel(u, v), &[id, 90, 70, 255]);
+            }
+        }
+    }
+    // Read the actual digit independently of the renderer's glyph table.
+    for (row, bits) in [30, 1, 1, 14, 1, 1, 30].into_iter().enumerate() {
+        for col in 0..5 {
+            let color = if bits & (16 >> col) != 0 { [255; 4] } else { [50, 102, 229, 255] };
+            assert_eq!(pixel(421 + col * 3, 619 + row * 3), &color);
+        }
+    }
+    for x in [411, 1188] {
+        assert_eq!(pixel(x, 648), &[16, 25, 40, 255]);
+    }
+}

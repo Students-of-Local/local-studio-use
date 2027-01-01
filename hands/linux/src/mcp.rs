@@ -261,6 +261,9 @@ mod tests {
                 let mut rows = ["0x100001234", "0x200001234"].into_iter().zip(ids).map(|(address, stable)| {
                     json!({"address":address,"stableId":stable,"pid":1234,"at":[0,0],"size":[1,1],"mapped":true})
                 }).collect::<Vec<_>>();
+                // Unrelated windows remain listed but are not eligible for capture.
+                rows.push(json!({"address":"0x400001234","stableId":"d","pid":0,"at":[0,0],"size":[1,1],"mapped":true}));
+                rows.push(json!({"address":"0x500001234","pid":567,"at":[0,0],"size":[1,1],"mapped":true}));
                 // A third colliding address exists only during the first capture.
                 if reads == 4 {
                     rows.push(json!({"address":"0x300001234","stableId":"c","pid":1234,"at":[0,0],"size":[1,1],"mapped":true}));
@@ -282,11 +285,14 @@ mod tests {
         let mut local = Engine::new(false);
         let unsupported = dispatch(&mut local, "windows", &Map::new()).unwrap().data.unwrap();
         let rows = unsupported["windows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|w| w.get("sheet_key").is_none()));
         let mut enumerate = || {
             let data = dispatch(&mut local, "windows", &Map::new()).unwrap().data.unwrap();
-            data["windows"].as_array().unwrap().iter().map(|w| w["sheet_key"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            let rows = data["windows"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(rows[2..].iter().all(|w| w.get("sheet_key").is_none()));
+            rows[..2].iter().map(|w| w["sheet_key"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
         let old = enumerate();
         let keys = enumerate();
