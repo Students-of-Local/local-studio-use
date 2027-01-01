@@ -44,7 +44,7 @@ fn dispatch(engine: &mut Engine, raw: &str, input: &Map<String, Value>) -> HResu
         return Err(tools::asked_for_lend(input));
     }
     // The managing verbs aren't listed, so the cap answers before the unknown-tool check would.
-    if engine.connector && tools::MANAGING.contains(&name.as_str()) {
+    if engine.connector && (name == "contact_sheet" || tools::MANAGING.contains(&name.as_str())) {
         return Err(HandsError::new(
             Code::PermissionDenied,
             format!("{name} isn't open to an assistant connected from another machine"),
@@ -111,7 +111,7 @@ pub fn serve(connector: bool) -> i32 {
                 }
                 "hands/grants" => reply_locked(&worker_out, id, json!({"result": engine.grants()})),
                 "ping" => reply_locked(&worker_out, id, json!({"result": {}})),
-                "tools/list" => reply_locked(&worker_out, id, json!({"result": tools::list()})),
+                "tools/list" => reply_locked(&worker_out, id, json!({"result": tools::list(connector)})),
                 "tools/call" => {
                     let Some(name) = params.get("name").and_then(Value::as_str) else {
                         reply_locked(

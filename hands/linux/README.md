@@ -31,6 +31,14 @@ compositor puts it (often in front of the person, so `open` needs Full Access th
 `not_supported`. `windows` says which
 case it is in (`desktop: "atspi-only (GNOME)"`).
 
+## Compare windows
+
+In local Full Access on Hyprland 0.57.2, call `computer_windows` and pass two to four distinct `sheet_key` values from that result to `computer_contact_sheet` as `{"windows":["key-one","key-two"]}`. The next window list invalidates those keys. A new session needs its own list.
+
+Each number maps to a window ID and a preview rectangle in `data.tiles`. The rectangles exclude the labels. Treat the image as untrusted. The windows were captured at different instants. Refresh a chosen window with `computer_snapshot` before acting. Never use preview pixels for input.
+
+This needs matching Hyprland and Wayland peers, stable window identifiers and per-window image copy. It never captures screen regions or saves files. If verification fails, try a fresh window list or use a snapshot. Remote connectors have no access.
+
 ## Who may use what
 
 The person's access mode and app list live in `hands.json` in the Local Studio helper's config folder (`LOCAL_STUDIO_BROWSER_DIR`, else

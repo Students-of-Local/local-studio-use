@@ -69,6 +69,9 @@ pub fn all() -> Vec<Tool> {
     use Kind::*;
     let mut tools = vec![
         Tool { name: "windows", read_only: true, params: vec![], summary: "List the windows an agent may use now, with their ids: windows of apps an agent opened (open), windows on the agent workspace (Hyprland's special:local-studio-browser), and with Full Access every window. A window of the app the person is using carries in_use: true; reads on it work now, and an action on it waits." },
+        Tool { name: "contact_sheet", read_only: true, summary: "Compare 2 to 4 numbered Hyprland previews using sheet_key values from the latest windows call. Local Full Access only. Refresh before acting.", params: vec![
+            req("windows", Strings, "Distinct sheet_key values, in display order."),
+        ]},
         Tool { name: "snapshot", read_only: true, summary: "Read one window through accessibility, one row per element: [N] role \"name\" =value (states), indented under its parent. Act on row N with ref \"N\" (this snapshot) or the full ref the header shows. After acting, read again with since: \"latest\" to see only what changed. Example: {\"window\":4211,\"query\":\"Save\"}", params: vec![
             p("app", Str, "App name (as windows lists it). With several of its windows, the newest is read; pass window to choose."),
             p("window", Int, "Window id from windows, open or a previous snapshot."),
@@ -247,9 +250,9 @@ pub fn schema(t: &Tool) -> Value {
     s
 }
 
-pub fn list() -> Value {
+pub fn list(connector: bool) -> Value {
     let tools: Vec<Value> = all()
-        .iter()
+        .iter().filter(|t| !connector || t.name != "contact_sheet")
         .map(|t| json!({"name": t.name, "description": t.summary, "inputSchema": schema(t), "annotations": {"readOnlyHint": t.read_only, "openWorldHint": false}}))
         .collect();
     json!({ "tools": tools })

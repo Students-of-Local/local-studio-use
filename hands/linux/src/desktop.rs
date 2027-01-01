@@ -14,6 +14,7 @@ pub const SWAY_AGENT: &str = "local-studio-agent";
 
 #[derive(Clone, Debug)]
 pub struct WmWindow {
+    pub capture: Option<((i32, u32), String)>,
     pub id: i64,
     pub pid: u32,
     pub title: String,
@@ -253,16 +254,20 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 fn hypr(sock: &Path, cmd: &str) -> Result<String, String> {
+    hypr_peer(sock, cmd).map(|r| r.0)
+}
+
+fn hypr_peer(sock: &Path, cmd: &str) -> Result<(String, Option<(i32, u32)>), String> {
     let mut s = UnixStream::connect(sock).map_err(|e| format!("hyprland socket: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = String::new();
     s.read_to_string(&mut out).map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((out, crate::wl::peer(&s).ok()))
 }
 
 /// Hyprland's clients, as `j/clients` lists them (also what the unit tests feed in).
-pub fn parse_hypr_clients(json: &str, active: Option<&str>) -> Vec<WmWindow> {
+fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>) -> Vec<WmWindow> {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     v.as_array()
         .map(|a| {
@@ -287,6 +292,9 @@ pub fn parse_hypr_clients(json: &str, active: Option<&str>) -> Vec<WmWindow> {
                         )
                     });
                     Some(WmWindow {
+                        capture: peer.zip(c["stableId"].as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .map(str::to_owned)),
                         id,
                         pid: c["pid"].as_i64().unwrap_or(0).max(0) as u32,
                         title: c["title"].as_str().unwrap_or("").to_string(),
@@ -308,7 +316,7 @@ pub fn parse_hypr_clients(json: &str, active: Option<&str>) -> Vec<WmWindow> {
 }
 
 fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
-    let clients = hypr(sock, "j/clients")?;
+    let (clients, peer) = hypr_peer(sock, "j/clients")?;
     let active: Value = serde_json::from_str(&hypr(sock, "j/activewindow").unwrap_or_default())
         .unwrap_or(Value::Null);
     // Workspaces shown on a monitor right now, so a window on another one isn't taken for visible.
@@ -329,7 +337,7 @@ fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut list = parse_hypr_clients(&clients, active["address"].as_str());
+    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer);
     for w in list.iter_mut() {
         w.visible = w.workspace.as_ref().is_some_and(|ws| shown.contains(ws));
     }
@@ -428,6 +436,7 @@ pub fn parse_sway_tree(tree: &Value, visible: &[String]) -> Vec<WmWindow> {
         if is_view {
             let r = &n["rect"];
             out.push(WmWindow {
+                capture: None,
                 id: n["id"].as_i64().unwrap_or(0),
                 pid: n["pid"].as_i64().unwrap_or(0).max(0) as u32,
                 title: n["name"].as_str().unwrap_or("").to_string(),
@@ -583,6 +592,7 @@ pub mod x11 {
                     ))
                 });
             out.push(WmWindow {
+                capture: None,
                 id: id as i64,
                 pid,
                 title,
@@ -788,7 +798,7 @@ mod tests {
            "workspace":{"id":-98,"name":"special:local-studio"},"class":"gnome-calculator","title":"Calculator","pid":4300},
           {"address":"0x1","mapped":false,"workspace":{"id":1,"name":"1"},"class":"x","title":"y","pid":1}
         ]"#;
-        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"));
+        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None);
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].id, 0x55d4c0a1b2c0);
         assert!(w[0].focused && w[0].visible);

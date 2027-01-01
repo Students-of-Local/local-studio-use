@@ -262,10 +262,18 @@ pub fn fit(img: &Image, max: u32) -> Image {
     let mut rgba = vec![0u8; (nw * nh * 4) as usize];
     for ny in 0..nh {
         let y0 = (ny as f64 / scale) as u32;
-        let y1 = (((ny + 1) as f64 / scale) as u32).clamp(y0 + 1, img.h);
+        let y1 = if ny + 1 == nh {
+            img.h
+        } else {
+            (((ny + 1) as f64 / scale) as u32).clamp(y0 + 1, img.h)
+        };
         for nx in 0..nw {
             let x0 = (nx as f64 / scale) as u32;
-            let x1 = (((nx + 1) as f64 / scale) as u32).clamp(x0 + 1, img.w);
+            let x1 = if nx + 1 == nw {
+                img.w
+            } else {
+                (((nx + 1) as f64 / scale) as u32).clamp(x0 + 1, img.w)
+            };
             let mut acc = [0u32; 4];
             let mut n = 0u32;
             for sy in y0..y1 {
@@ -319,7 +327,7 @@ pub struct MarkBox {
     pub h: i32,
 }
 
-const DIGIT_GLYPHS: [[u8; 7]; 10] = [
+pub(crate) const DIGIT_GLYPHS: [[u8; 7]; 10] = [
     [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
     [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
     [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
@@ -345,7 +353,7 @@ fn blend_px(img: &mut Image, x: i32, y: i32, c: [u8; 4]) {
     img.rgba[idx + 3] = 255;
 }
 
-fn fill_rect(img: &mut Image, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+pub(crate) fn fill_rect(img: &mut Image, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
     let x0 = x.max(0);
     let y0 = y.max(0);
     let x1 = (x + w).min(img.w as i32);
