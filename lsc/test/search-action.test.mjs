@@ -17,6 +17,9 @@ test("Search activates the unique button inside an HTML search region exactly on
 		res.end(`<main></main><aside></aside><p id="status">Idle</p>
 			<script>
 			const clicks = [], submits = [];
+			let scrolls = 0, regionActions = 0;
+			const scroll = Element.prototype.scrollIntoView;
+			Element.prototype.scrollIntoView = function(...args) { scrolls++; return scroll.apply(this,args); };
 			document.addEventListener("click", e => clicks.push(e.composedPath()[0].id || e.target.tagName), true);
 			document.addEventListener("submit", e => {
 				e.preventDefault();
@@ -44,7 +47,7 @@ test("Search activates the unique button inside an HTML search region exactly on
 	const setup = (body, other = "") => evaluate(`(() => {
 		document.querySelector("main").innerHTML = ${JSON.stringify(body)};
 		shadow.innerHTML = ${JSON.stringify(other)};
-		clicks.length = submits.length = 0;
+		clicks.length = submits.length = scrolls = regionActions = 0;
 		return document.querySelector("#status").textContent = "Idle";
 	})()`);
 	const state = () => evaluate('({clicks,submits,status:document.querySelector("#status").textContent,url:location.href})');
@@ -58,6 +61,7 @@ test("Search activates the unique button inside an HTML search region exactly on
 		await ok("browse_fill", {tab,target:"City",value:"Detroit"});
 		await click(target);
 		assert.deepEqual(await state(), submitted, target);
+		if (html === region && target === "Search") assert.equal(await evaluate("scrolls"), 1);
 	}
 	await setup(region);
 	const batch = JSON.parse(await ok("browse_run", {tab,url,steps:["fill","City","Detroit","click","search","read","#status"]}));
@@ -67,9 +71,12 @@ test("Search activates the unique button inside an HTML search region exactly on
 	const refused = async (target = "Search") => {
 		const reply = await call("browse_click", {tab,target});
 		assert.ok(reply.isError, reply.content[0].text);
+		assert.equal(await evaluate("scrolls"), 0);
 		assert.deepEqual(await state(), {clicks:[],submits:[],status:"Idle",url});
 	};
 	for (const [html, other] of [
+		['<search style="visibility:hidden"><button style="visibility:visible">Search</button></search>'],
+		['<search>' + button + '<button style="visibility:hidden">Search</button></search>'],
 		["<search></search>"], ["<search></search>" + button], [region + "<search></search>"],
 		["<search>" + button + button + "</search>"], [region, "<button hidden>Search</button>"],
 		[region, "<button disabled>Search</button>"], ['<search role="button">' + button + "</search>"],
@@ -89,6 +96,19 @@ test("Search activates the unique button inside an HTML search region exactly on
 		await setup(html, other);
 		await refused();
 	}
+	for (const attrs of ['contenteditable="false"', 'role="group"', 'role="presentation"']) {
+		await setup("<search " + attrs + ">" + button + "</search>");
+		await click("Search");
+		assert.deepEqual((await state()).clicks, ["go"]);
+	}
+	await setup('<div id="slotHost"><search>' + button + '</search></div>');
+	await evaluate(`document.querySelector("#slotHost").attachShadow({mode:"open"}).innerHTML = '<div inert><slot></slot></div>'`);
+	await refused();
+	await setup(region);
+	await evaluate('document.querySelector("search").addEventListener("click", () => regionActions++);true');
+	await refused();
+	assert.equal((await call("browse_run", {tab,url,steps:["click","Search"]})).isError, true);
+	assert.deepEqual(await evaluate("[clicks,submits,regionActions,scrolls]"), [[],[],0,0]);
 	await setup("", '<search role="search">' + button + "</search>");
 	await click("SEARCH");
 	assert.deepEqual((await state()).clicks, ["go"]);
