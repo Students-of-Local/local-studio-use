@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -92,8 +92,10 @@ function installer(t) {
 	tool("cc", "exit 1");
 	tool("npm", 'if [[ $1 == run ]]; then mkdir -p "$LSC_CLI_OUT_DIR"; cp "$CLI" "$LSC_CLI_OUT_DIR/index.js"; fi');
 	tool("cargo", `[[ -z \${FAIL_BUILD:-} ]] || exit 42
+[[ -z \${SIGNAL_BUILD:-} ]] || { kill -TERM "$PPID"; exit 0; }
 out="\${!#}/release"
 mkdir -p "$out"
+if [[ -n \${BAD_HELPER:-} ]]; then cp /bin/false "$out/local-studio-computer"; exit 0; fi
 printf '%s\\n' '#!/bin/bash' 'if [[ $1 == --version ]]; then echo "local-studio-computer fixture"; else exit 1; fi' > "$out/local-studio-computer"`);
 	tool("mv", `if [[ $1 == -T ]]; then
    [[ $(dirname "$(dirname "$3")") == "$(dirname "$4")" ]] || exit 86
@@ -168,5 +170,50 @@ test("check each required tool and the Node version before building", desktop, t
 		if (missing === "Node.js 22") break;
 		if (missing === "node") writeFileSync(join(bin, missing), '#!/bin/bash\necho /bin/false\n', {mode:0o700});
 		else symlinkSync("/bin/true", join(bin, missing));
+	}
+});
+
+test("escaped TOML keys keep refusals, ordinary comments allow registration", linux, t => {
+	const { home, run } = fixture(t);
+	const path = join(home, ".codex/config.toml");
+	const setup = [process.execPath, cli, "setup", "--json"];
+	const refusal = String.raw`"mcp\u005fservers".local-studio-browser.enabled = false`;
+	writeFileSync(path, refusal);
+	const result = JSON.parse(run(setup));
+	assert.equal(readFileSync(path, "utf8"), refusal);
+	assert.ok(result.skipped.some(s => s.startsWith("Codex")));
+	writeFileSync(path, '# Configure mcp_servers below\nmodel = "existing"\n');
+	run(setup);
+	assert.match(readFileSync(path, "utf8"), /\[mcp_servers\.local-studio-use\]/);
+});
+
+test("read-only configuration does not prevent other clients or doctor", desktop, t => {
+	const { home, install, run, dest } = installer(t);
+	const path = join(home, ".codex/config.toml");
+	const original = 'model = "existing"\n';
+	writeFileSync(path, original, {mode:0o400});
+	const output = install(["--mcp"]);
+	assert.match(output, /Codex.*could not write/);
+	assert.match(output, /Configured Gemini CLI/);
+	assert.match(output, /Local Studio Use Doctor/);
+	assert.equal(readFileSync(path, "utf8"), original);
+	const gemini = join(home, ".gemini/settings.json");
+	writeFileSync(gemini, "{}");
+	chmodSync(gemini, 0o400);
+	const reply = JSON.parse(run([dest, "setup", "--json"], {}, "", 1));
+	assert.equal(reply.ok, false);
+	assert.equal(reply.skipped.filter(s => s.includes("could not write")).length, 2);
+	assert.equal(readFileSync(gemini, "utf8"), "{}");
+});
+
+test("signals and bad executables leave the old release active and no staging files", desktop, t => {
+	const { home, install, dest } = installer(t);
+	install();
+	const old = readlinkSync(dest);
+	const releases = join(home, ".local/share/local-studio-use");
+	for (const [extra, code] of [[{SIGNAL_BUILD:"1"},130],[{BAD_HELPER:"1"},1],[{CLI:"/dev/null"},1]]) {
+		install([], extra, code);
+		assert.equal(readlinkSync(dest), old);
+		assert.equal(readdirSync(releases).length, 1);
 	}
 });

@@ -315,6 +315,18 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 	];
 	const updated: string[] = [];
 	const skipped: string[] = [];
+	const failures: string[] = [];
+	function save(name: string, path: string, content: string) {
+		try {
+			writeFileSync(path, content);
+			updated.push(`${name} (${path})`);
+		} catch (error) {
+			if (process.platform !== "linux") throw error;
+			const message = name + " (could not write configuration)";
+			skipped.push(message);
+			failures.push(message);
+		}
+	}
 
 	for (const target of harnessTargets()) {
 		const dir = dirname(target.configPath);
@@ -332,10 +344,11 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 			}
 			// Only edit the simple table syntax our legacy migrator understands.
 			// Never append a duplicate server or migrate a section with ambiguous boundaries.
-			if ([MCP_SERVER_NAME, ...LEGACY_SERVER_NAMES].some(name => tomlHasSubtable(raw, name)) || raw.split(/\r?\n/).some(line =>
+			if ([MCP_SERVER_NAME, ...LEGACY_SERVER_NAMES].some(name => tomlHasSubtable(raw, name)) || raw.split(/\r?\n/).some(line => !/^\s*#/.test(line) && (
+				/^[^=]*\\/.test(line) ||
 				/"""|'''/.test(line) ||
 				(/mcp_servers/.test(line) && !/^\[mcp_servers\.(?:[a-zA-Z0-9_-]+|"[a-zA-Z0-9_-]+"|'[a-zA-Z0-9_-]+')(?:\.[a-zA-Z0-9_-]+)*\]\s*(?:#.*)?$/.test(line)) ||
-				(/^\s*\[/.test(line) && (!line.startsWith("[") || line.includes("\\"))))) {
+				(/^\s*\[/.test(line) && (!line.startsWith("[") || line.includes("\\")))))) {
 				skipped.push(target.name + " (unsupported TOML preserved)");
 				continue;
 			}
@@ -363,8 +376,7 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 			} else {
 				raw = raw.replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 			}
-			writeFileSync(target.configPath, raw);
-			updated.push(`${target.name} (${target.configPath})`);
+			save(target.name, target.configPath, raw);
 			continue;
 		}
 
@@ -420,13 +432,12 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 		}
 		obj[target.key] = bucket;
 
-		writeFileSync(target.configPath, `${JSON.stringify(obj, null, 2)}\n`);
-		updated.push(`${target.name} (${target.configPath})`);
+		save(target.name, target.configPath, `${JSON.stringify(obj, null, 2)}\n`);
 	}
 
 	if (opts.json) {
-		process.stdout.write(`${JSON.stringify({ ok: true, updated, skipped }, null, 2)}\n`);
-		return 0;
+		process.stdout.write(`${JSON.stringify({ ok: !failures.length, updated, skipped }, null, 2)}\n`);
+		return failures.length ? 1 : 0;
 	}
 
 	process.stdout.write(`${banner("Setup")}\n`);
@@ -435,5 +446,6 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 	} else {
 		process.stdout.write(`  ${sym.dot} No harness config directories updated.\n`);
 	}
-	return 0;
+	for (const failure of failures) process.stdout.write(`  ${sym.warn} ${failure}\n`);
+	return failures.length ? 1 : 0;
 }

@@ -95,11 +95,13 @@ printf 'Installed %s\n' "$dest"
 if [[ $(command -v lsu || :) != "$dest" ]]; then
     printf 'Use %q or add %q first on PATH.\n' "$dest" "$bin"
 fi
+status=0
 if [[ ${1-} == --mcp ]]; then
     echo 'Registering MCP clients. Local desktop access defaults to Full Access.'
-    "$dest" setup
+    "$dest" setup || status=$?
 fi
 if ! "$dest" doctor; then
     printf 'Installed. Desktop checks need attention. In the desktop session, run %q doctor again.\n' "$dest" >&2
     exit 1
 fi
+exit "$status"
