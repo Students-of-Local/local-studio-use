@@ -767,8 +767,17 @@ export class ZeroExtPage {
 			}
 			const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
 			const control = e => (e.tagName === 'LABEL' && e.control) || e;
+			// A bare Search label also selects the HTML <search> container.
+			// Never activate the container or redirect a click to an unrelated control.
+			const region = t.trim().toLowerCase() === 'search' && el instanceof HTMLElement && el.localName === 'search' ? el : null;
+			if (region) {
+				if (region.matches('[role]:not([role="search" i]), [tabindex], [contenteditable], [onclick]') || region.onclick) {
+					return {ok:false, err:'Ambiguous search control'};
+				}
+				el = null;
+			}
 			if (!el) {
-				const needle = t.toLowerCase();
+				const needle = region ? 'search' : t.toLowerCase();
 				const cands = queryAllDeep(document, interactiveSelector + ', a, label');
 				const matching = cands.filter(e => {
 					const aria = e.getAttribute('aria-label');
@@ -782,6 +791,24 @@ export class ZeroExtPage {
 				el = matching.find(e => e === control(e) && visible(e)) || matching.find(visible) || matching[0];
 			}
 			if (!el) return { ok: false, err: 'Element not found: ' + t };
+			if (region) {
+				const available = node => {
+					if (!region.contains(node) || !node.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
+					for (let root = node; root; root = root.getRootNode().host) {
+						if (root.closest('a[href], [hidden], [inert], [aria-hidden="true" i], [aria-disabled="true" i]')) return false;
+					}
+					return true;
+				};
+				const named = el;
+				el = control(el);
+				const button = el instanceof HTMLButtonElement ? el.type !== 'reset' :
+					el instanceof HTMLInputElement ? el.type === 'submit' || el.type === 'button' :
+					// A role alone does not stop an enclosing label or link's default action.
+					el instanceof HTMLElement && el.matches('[role="button"]') && !el.closest('a, area, label, button, select, textarea, summary');
+				if (!button || !available(el) || (named !== el && !available(named))) {
+					return {ok:false, err:'Search button is unavailable'};
+				}
+			}
 			const disabled = ':disabled, [aria-disabled=true]';
 			if (!visible(el) || el.matches(disabled) || control(el).matches(disabled)) return {ok:false,err:'Control is unavailable'};
 			el.scrollIntoView({ block: 'center', inline: 'center' });
