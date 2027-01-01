@@ -1,11 +1,12 @@
 //! Windows and workspaces from the window manager: Hyprland and Sway over their IPC sockets, X11 through EWMH, and on
 //! GNOME and KDE under Wayland nothing (they offer no window list to other programs), where AT-SPI's frames stand in.
 
+use serde::Deserialize;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The agent workspace on Hyprland: a special workspace, never on screen unless someone toggles it.
 pub const HYPR_AGENT: &str = "special:local-studio";
@@ -14,6 +15,7 @@ pub const SWAY_AGENT: &str = "local-studio-agent";
 
 #[derive(Clone, Debug)]
 pub struct WmWindow {
+    pub capture: Option<((i32, u32), String)>,
     pub id: i64,
     pub pid: u32,
     pub title: String,
@@ -117,6 +119,16 @@ impl Backend {
             Backend::X11(d) => x11::windows(d),
             Backend::AtspiOnly(_) => Ok(vec![]),
         }
+    }
+
+    // Identity only. A slow active-window or monitor query must not age a final check.
+    pub fn sheet_windows(&self) -> Result<Vec<WmWindow>, String> {
+        let Backend::Hyprland(path) = self else { return Err("Hyprland required".into()) };
+        let end = Instant::now() + Duration::from_secs(3);
+        let (clients, peer) = hypr_peer(path, "j/clients", end)?;
+        let rows = parse_hypr_clients(&clients, None, peer, true)?;
+        hypr_time(end, true)?;
+        Ok(rows)
     }
 
     /// The agent workspace's number, when the window manager has one now.
@@ -253,62 +265,100 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 fn hypr(sock: &Path, cmd: &str) -> Result<String, String> {
-    let mut s = UnixStream::connect(sock).map_err(|e| format!("hyprland socket: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).map_err(|e| e.to_string())?;
-    Ok(out)
+    hypr_peer(sock, cmd, Instant::now() + Duration::from_secs(3)).map(|r| r.0)
 }
 
-/// Hyprland's clients, as `j/clients` lists them (also what the unit tests feed in).
-pub fn parse_hypr_clients(json: &str, active: Option<&str>) -> Vec<WmWindow> {
+fn hypr_time(end: Instant, cancellable: bool) -> Result<Duration, String> {
+    if cancellable && crate::cancel::is_current_cancelled() { return Err("Hyprland request cancelled".into()); }
+    end.checked_duration_since(Instant::now()).ok_or_else(|| "Hyprland request timed out".into())
+}
+
+fn hypr_peer(sock: &Path, cmd: &str, end: Instant) -> Result<(String, Option<(i32, u32)>), String> {
+    use futures_util::future::{select, Either};
+    // A dispatched action must still read its acknowledgement if its caller cancels.
+    let remaining = || hypr_time(end, cmd == "j/clients");
+    let exchange = async {
+        let s = async_io::Async::<UnixStream>::connect(sock).await.map_err(|e| format!("hyprland socket: {e}"))?;
+        let peer = crate::wl::peer(s.get_ref()).ok();
+        let mut bytes = cmd.as_bytes();
+        while !bytes.is_empty() {
+            remaining()?;
+            let n = s.write_with(|mut stream| stream.write(bytes)).await.map_err(|e| e.to_string())?;
+            if n == 0 { return Err("Hyprland connection closed".into()); }
+            bytes = &bytes[n..];
+        }
+        let (mut reply, mut buf) = (Vec::new(), [0; 8192]);
+        loop {
+            remaining()?;
+            let n = s.read_with(|mut stream| stream.read(&mut buf)).await.map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            if reply.len() + n > 4 * 1024 * 1024 { return Err("Oversized Hyprland reply".into()); }
+            reply.extend_from_slice(&buf[..n]);
+        }
+        Ok((String::from_utf8(reply).map_err(|e| e.to_string())?, peer))
+    };
+    // Poll cancellation without restarting a pending connect, write or read.
+    let mut pending = std::pin::pin!(exchange);
+    loop {
+        let timer = async_io::Timer::after(remaining()?.min(Duration::from_millis(25)));
+        if let Either::Right((result, _)) = async_io::block_on(select(timer, pending.as_mut())) {
+            return result;
+        }
+    }
+}
+
+/// Both paths keep incomplete identities for duplicate checks. Malformed inventories
+/// can still be listed, but must neither offer keys nor authorize a capture.
+fn parse_hypr_clients(
+    json: &str, active: Option<&str>, peer: Option<(i32, u32)>, strict: bool,
+) -> Result<Vec<WmWindow>, String> {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|c| c["mapped"].as_bool() != Some(false))
-                .filter_map(|c| {
-                    let addr = c["address"].as_str()?;
-                    let id = i64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
-                    let ws = c["workspace"]["name"].as_str().map(str::to_string);
-                    let hidden = c["hidden"].as_bool() == Some(true)
-                        || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
-                    let at = c["at"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
-                    let size = c["size"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
-                    Some(WmWindow {
-                        id,
-                        pid: c["pid"].as_i64().unwrap_or(0).max(0) as u32,
-                        title: c["title"].as_str().unwrap_or("").to_string(),
-                        app: c["class"]
-                            .as_str()
-                            .or(c["initialClass"].as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        workspace: ws,
-                        visible: !hidden,
-                        rect: at.zip(size).map(|((x, y), (w, h))| (x, y, w, h)),
-                        focused: active == Some(addr),
-                        dialog: false,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let clients = v.as_array().ok_or("invalid Hyprland client list")?;
+    let mut verified = peer.is_some();
+    let mut rows = Vec::new();
+    for c in clients {
+        if c["mapped"] == false { continue; }
+        let addr = c["address"].as_str().unwrap_or_default();
+        let Some(id) = addr.strip_prefix("0x")
+            .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| i64::from_str_radix(s, 16).ok()).filter(|id| *id > 0)
+        else { verified = false; continue };
+        let pid = match &c["pid"] {
+            v if v.is_null() || v == -1 => Some(0),
+            v => v.as_u64().and_then(|p| u32::try_from(p).ok()),
+        };
+        let stable = c["stableId"].as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let at = <[i32; 2]>::deserialize(&c["at"]).ok();
+        let size = <[i32; 2]>::deserialize(&c["size"]).ok();
+        let rect = at.zip(size).map(|([x, y], [w, h])| (x, y, w, h));
+        verified &= c["mapped"] == true && rect.is_some() && pid.is_some()
+            && (c["stableId"].is_null() || stable.is_some());
+        let ws = c["workspace"]["name"].as_str().map(str::to_string);
+        let hidden = c["hidden"].as_bool() == Some(true)
+            || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
+        rows.push(WmWindow {
+            capture: peer.zip(stable.map(str::to_owned)),
+            id,
+            pid: pid.unwrap_or(0),
+            title: c["title"].as_str().unwrap_or("").to_string(),
+            app: c["class"].as_str().or(c["initialClass"].as_str()).unwrap_or("").to_string(),
+            workspace: ws,
+            visible: !hidden,
+            rect,
+            focused: active == Some(addr),
+            dialog: false,
+        });
+    }
+    if !verified {
+        if strict { return Err("invalid Hyprland capture inventory".into()); }
+        for row in &mut rows { row.capture = None; }
+    }
+    Ok(rows)
 }
 
 fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
-    let clients = hypr(sock, "j/clients")?;
+    let (clients, peer) = hypr_peer(sock, "j/clients", Instant::now() + Duration::from_secs(3))?;
     let active: Value = serde_json::from_str(&hypr(sock, "j/activewindow").unwrap_or_default())
         .unwrap_or(Value::Null);
     // Workspaces shown on a monitor right now, so a window on another one isn't taken for visible.
@@ -329,7 +379,7 @@ fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut list = parse_hypr_clients(&clients, active["address"].as_str());
+    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer, false)?;
     for w in list.iter_mut() {
         w.visible = w.workspace.as_ref().is_some_and(|ws| shown.contains(ws));
     }
@@ -428,6 +478,7 @@ pub fn parse_sway_tree(tree: &Value, visible: &[String]) -> Vec<WmWindow> {
         if is_view {
             let r = &n["rect"];
             out.push(WmWindow {
+                capture: None,
                 id: n["id"].as_i64().unwrap_or(0),
                 pid: n["pid"].as_i64().unwrap_or(0).max(0) as u32,
                 title: n["name"].as_str().unwrap_or("").to_string(),
@@ -583,6 +634,7 @@ pub mod x11 {
                     ))
                 });
             out.push(WmWindow {
+                capture: None,
                 id: id as i64,
                 pid,
                 title,
@@ -764,6 +816,119 @@ pub mod x11 {
 mod tests {
     use super::*;
 
+    const CLIENT: &str = r#"[{"address":"0x100001234","stableId":"ad","pid":37,"mapped":true,"at":[0,0],"size":[10,10]}]"#;
+
+    fn inventory_reply(send: impl FnOnce(UnixStream) + Send + 'static) -> Result<Vec<WmWindow>, String> {
+        let path = std::env::temp_dir().join(format!("sheet-{}-{}", std::process::id(), now_nanos()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = listener.try_clone().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut request = [0; 9];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/clients");
+            send(stream);
+        });
+        let result = Backend::Hyprland(path.clone()).sheet_windows();
+        listener.set_nonblocking(true).unwrap();
+        let extra = listener.accept();
+        std::fs::remove_file(path).unwrap();
+        worker.join().unwrap();
+        assert_eq!(extra.unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "extra inventory query");
+        result
+    }
+
+    #[test]
+    fn release_inventory_uses_only_one_client_list_and_its_peer() {
+        let list = inventory_reply(|mut s| s.write_all(CLIENT.as_bytes()).unwrap()).unwrap();
+        assert_eq!(list[0].id, 0x100001234);
+        let (peer, key) = list[0].capture.as_ref().unwrap();
+        assert_eq!(peer.0 as u32, std::process::id());
+        assert_eq!(key, "ad");
+    }
+
+    #[test]
+    fn mixed_inventory_retains_available_windows_and_withholds_invalid_previews() {
+        for other in [r#"{"address":"0x2","pid":5,"mapped":true}"#,
+            r#"{"address":"0x2","pid":5,"mapped":true,"at":[2147483648,0],"size":[1,1]}"#,
+            r#"{"address":"0x2","pid":4294967296,"mapped":true,"at":[0,0],"size":[1,1]}"#] {
+            let json = format!("[{other},{}", &CLIENT[1..]);
+            let rows = parse_hypr_clients(&json, Some("0x100001234"), Some((42, 1)), false).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows[1].focused && rows[1].pid == 37 && rows[1].rect == Some((0,0,10,10)));
+            assert!(rows[0].rect.is_none() || rows[0].pid == 0);
+            assert!(rows.iter().all(|w| w.capture.is_none()));
+            assert!(inventory_reply(move |mut s| s.write_all(json.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_inventory_unknown_pid_retains_collision_evidence() {
+        let json = format!(r#"[{{"address":"0x2","stableId":"ad","mapped":true,"at":[0,0],"size":[1,1]}},{}"#, &CLIENT[1..]);
+        let listed = parse_hypr_clients(&json, None, Some((42, 1)), false).unwrap();
+        assert_eq!((listed[0].pid, listed[1].pid), (0, 37));
+        assert!(listed[0].capture.is_some() && listed[0].capture == listed[1].capture);
+        let rows = inventory_reply(move |mut s| s.write_all(json.as_bytes()).unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, 0);
+        assert!(rows[0].capture.is_some() && rows[0].capture == rows[1].capture);
+    }
+
+    #[test]
+    fn inventory_rejects_malformed_identity_and_geometry() {
+        for bad in [CLIENT.replace("[0,0]", "[]"), CLIENT.replace("[10,10]", "[1]"),
+            CLIENT.replace("37", "-4294967296"),
+            CLIENT.replace("0x100001234", "0x0x11"), CLIENT.replace("37", "4294967296"),
+            CLIENT.replace("ad\"", "!\""), "null".into(), "[{}]".into(), format!("[{{}},{}]", &CLIENT[1..CLIENT.len()-1])] {
+            assert!(inventory_reply(move |mut s| s.write_all(bad.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn inventory_stops_an_oversized_stream() {
+        assert!(inventory_reply(|mut s| {
+            let data = [b' '; 8192];
+            for _ in 0..1024 {
+                if s.write_all(&data).is_err() { return; }
+            }
+            panic!("the entire oversized reply was consumed");
+        }).is_err());
+    }
+
+    #[test]
+    fn inventory_absolute_deadline_survives_a_trickle() {
+        let start = std::time::Instant::now();
+        let result = inventory_reply(|mut s| {
+            for _ in 0..42 {
+                if s.write_all(b" ").is_err() { return; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = s.write_all(CLIENT.as_bytes());
+        });
+        assert!(result.is_err() && start.elapsed() < Duration::from_millis(3900));
+    }
+
+    #[test]
+    fn inventory_cancel_during_release_does_not_wait_for_the_peer() {
+        if std::env::var_os("LSC_INVENTORY_CHILD").is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "desktop::tests::inventory_cancel_during_release_does_not_wait_for_the_peer"])
+                .env_clear().env("LSC_INVENTORY_CHILD","1").env("TMPDIR", std::env::temp_dir()).status().unwrap().success());
+            return;
+        }
+        let ticket = crate::cancel::register(&Value::from(412));
+        ticket.begin();
+        inventory_reply(|mut s| s.write_all(CLIENT.as_bytes()).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let result = inventory_reply(|mut s| {
+            s.write_all(b"[").unwrap();
+            crate::cancel::cancel(None);
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let _ = s.read(&mut [0]);
+        });
+        assert!(result.is_err() && start.elapsed() < Duration::from_millis(500));
+    }
+
     #[test]
     fn sway_versions_read_from_get_version() {
         let v: Value =
@@ -788,7 +953,7 @@ mod tests {
            "workspace":{"id":-98,"name":"special:local-studio"},"class":"gnome-calculator","title":"Calculator","pid":4300},
           {"address":"0x1","mapped":false,"workspace":{"id":1,"name":"1"},"class":"x","title":"y","pid":1}
         ]"#;
-        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"));
+        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None, false).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].id, 0x55d4c0a1b2c0);
         assert!(w[0].focused && w[0].visible);

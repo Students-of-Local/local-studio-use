@@ -44,7 +44,7 @@ fn dispatch(engine: &mut Engine, raw: &str, input: &Map<String, Value>) -> HResu
         return Err(tools::asked_for_lend(input));
     }
     // The managing verbs aren't listed, so the cap answers before the unknown-tool check would.
-    if engine.connector && tools::MANAGING.contains(&name.as_str()) {
+    if engine.connector && (name == "contact_sheet" || tools::MANAGING.contains(&name.as_str())) {
         return Err(HandsError::new(
             Code::PermissionDenied,
             format!("{name} isn't open to an assistant connected from another machine"),
@@ -111,7 +111,7 @@ pub fn serve(connector: bool) -> i32 {
                 }
                 "hands/grants" => reply_locked(&worker_out, id, json!({"result": engine.grants()})),
                 "ping" => reply_locked(&worker_out, id, json!({"result": {}})),
-                "tools/list" => reply_locked(&worker_out, id, json!({"result": tools::list()})),
+                "tools/list" => reply_locked(&worker_out, id, json!({"result": tools::list(connector)})),
                 "tools/call" => {
                     let Some(name) = params.get("name").and_then(Value::as_str) else {
                         reply_locked(
@@ -202,5 +202,127 @@ pub fn serve(connector: bool) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
+    use std::{env, fs, thread};
+
+    fn refused(engine: &mut Engine, name: &str, args: Value, code: &str) {
+        let (parts, failed) = call(engine, name, args.as_object().unwrap());
+        assert!(failed && parts.len() == 1 && parts[0]["type"] == "text");
+        let result: Value = serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["error"]["code"], code, "{name}: {result}");
+    }
+
+    #[test]
+    fn sheet_dispatch_uses_current_local_enumeration_and_permissions() {
+        if env::var_os("LSC_DISPATCH_CHILD").is_none() {
+            let home = env::temp_dir().join(format!("ls-sheet-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", "mcp::tests::sheet_dispatch_uses_current_local_enumeration_and_permissions"])
+                .env_clear().current_dir(&home).env("LSC_DISPATCH_CHILD", "1")
+                .env("HOME", &home).env("XDG_RUNTIME_DIR", &home).env("LOCAL_STUDIO_BROWSER_DIR", &home)
+                .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/no-bus", home.display()))
+                .env("HYPRLAND_INSTANCE_SIGNATURE", "test").env("WAYLAND_DISPLAY", "wayland-0")
+                .env("LSU_LOCAL_DEFAULT_ACCESS", "full").status();
+            fs::remove_dir_all(home).unwrap();
+            assert!(status.unwrap().success());
+            return;
+        }
+        let root = env::current_dir().unwrap();
+        assert_eq!(root, crate::desktop::runtime_dir());
+        assert_eq!(root, crate::access::config_dir());
+        fs::create_dir_all("hypr/test").unwrap();
+        let ipc = UnixListener::bind("hypr/test/.socket.sock").unwrap();
+        let display = UnixListener::bind("wayland-0").unwrap();
+        let wl = display.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            for stage in ["unsupported", "list", "list", "collision", "revoke"] {
+                crate::wl::tests::serve_sheet(wl.accept().unwrap().0, stage);
+            }
+        });
+        let compositor = thread::spawn(move || {
+            let mut reads = 0;
+            for stream in ipc.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0; 64];
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 { break; }
+                if &buf[..n] != b"j/clients" { s.write_all(b"[]").unwrap(); continue; }
+                reads += 1;
+                // Both addresses share their low bits. Replace both generations before the second list.
+                let ids = if reads == 2 { ["b","a"] } else { ["a","b"] };
+                let mut rows = ["0x100001234", "0x200001234"].into_iter().zip(ids).map(|(address, stable)| {
+                    json!({"address":address,"stableId":stable,"pid":1234,"at":[0,0],"size":[1,1],"mapped":true})
+                }).collect::<Vec<_>>();
+                // Unrelated windows remain listed but are not eligible for capture.
+                rows.push(json!({"address":"0x400001234","stableId":"d","pid":0,"at":[0,0],"size":[1,1],"mapped":true}));
+                rows.push(json!({"address":"0x500001234","pid":567,"at":[0,0],"size":[1,1],"mapped":true}));
+                // A third colliding address exists only during the first capture.
+                if reads == 4 {
+                    rows.push(json!({"address":"0x300001234","stableId":"c","pid":1234,"at":[0,0],"size":[1,1],"mapped":true}));
+                }
+                // Revoke Full on the second sheet's release read, after both frames have been delivered.
+                if reads == 7 { fs::write("hands.json", r#"{"access":"read_only"}"#).unwrap(); }
+                s.write_all(json!(rows).to_string().as_bytes()).unwrap();
+            }
+            reads
+        });
+        for connector in [true, false] {
+            let listed = tools::list(connector);
+            assert_eq!(listed["tools"].as_array().unwrap().iter().any(|t| t["name"] == "contact_sheet"), !connector);
+        }
+        let mut remote = Engine::new(true);
+        for alias in ["contact_sheet", "computer_contact_sheet", "contact-sheet", "computer_contact-sheet"] {
+            refused(&mut remote, alias, json!({"windows":["a","b"]}), "permission_denied");
+        }
+        let mut local = Engine::new(false);
+        let unsupported = dispatch(&mut local, "windows", &Map::new()).unwrap().data.unwrap();
+        let rows = unsupported["windows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|w| w.get("sheet_key").is_none()));
+        let mut enumerate = || {
+            let data = dispatch(&mut local, "windows", &Map::new()).unwrap().data.unwrap();
+            let rows = data["windows"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert!(rows[2..].iter().all(|w| w.get("sheet_key").is_none()));
+            rows[..2].iter().map(|w| w["sheet_key"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let old = enumerate();
+        let keys = enumerate();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| !old.contains(k)));
+        let forged = format!("{}-9", keys[0].rsplit_once('-').unwrap().0);
+        for args in [json!({}), json!({"windows":"a"}), json!({"windows":[]}), json!({"windows":[keys[0]]}),
+            json!({"windows":[1,2]}), json!({"windows":[keys[0],keys[0]]}), json!({"windows":["1","2","3","4","5"]}),
+            json!({"windows":["4294971956","8589939252"]}), json!({"windows":old}),
+            json!({"windows":[forged,keys[1]]}), json!({"windows":keys,"out":"x.png"})] {
+            refused(&mut local, "contact_sheet", args, "bad_arguments");
+        }
+        let args = json!({"windows":keys});
+        let (parts, failed) = call(&mut local, "contact_sheet", args.as_object().unwrap());
+        assert!(!failed && parts.len() == 2, "{parts:?}");
+        let result: Value = serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap();
+        let mut expected = crate::sheet::Sheet::new(2);
+        for (red, id) in [(3, 0x100001234_i64), (4, 0x200001234_i64)] {
+            expected.push(&crate::shot::Image { w: 1, h: 1, rgba: vec![red, 2, 1, 255] }, id);
+        }
+        let (png, tiles) = expected.finish().unwrap();
+        assert_eq!(result["data"]["tiles"], tiles);
+        assert_eq!(parts[1]["data"], crate::shot::base64(&png));
+        refused(&mut local, "contact_sheet", args.clone(), "not_supported");
+        assert_eq!(local.mode(), Mode::ReadOnly);
+        refused(&mut local, "contact_sheet", args, "not_supported");
+        server.join().unwrap();
+        display.set_nonblocking(true).unwrap();
+        assert_eq!(display.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        drop(std::os::unix::net::UnixStream::connect("hypr/test/.socket.sock").unwrap());
+        assert_eq!(compositor.join().unwrap(), 7);
     }
 }

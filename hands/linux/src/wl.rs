@@ -233,14 +233,29 @@ struct Event {
 }
 
 fn read_event_by(sock: &mut UnixStream, deadline: Instant) -> Result<Event, String> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or_else(|| "wayland read: timed out".to_string())?;
-    sock.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-        .ok();
+    read_event(sock, deadline, false)
+}
+
+fn read_event(sock: &mut UnixStream, deadline: Instant, cancellable: bool) -> Result<Event, String> {
+    // A slow partial header or body must not restart the capture budget.
+    let mut read = |mut bytes: &mut [u8]| -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let left = deadline.checked_duration_since(Instant::now()).ok_or(std::io::ErrorKind::TimedOut)?;
+            if cancellable && crate::cancel::is_current_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            sock.set_read_timeout(Some(if cancellable { left.min(IO_SLICE) } else { left }))?;
+            let n = match sock.read(bytes) {
+                Err(e) if cancellable && matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                result => result?,
+            };
+            if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    };
     let mut head = [0u8; 8];
-    sock.read_exact(&mut head)
-        .map_err(|e| format!("wayland read: {e}"))?;
+    read(&mut head).map_err(|e| format!("wayland read: {e}"))?;
     let obj = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
     let word = u32::from_ne_bytes([head[4], head[5], head[6], head[7]]);
     let size = (word >> 16) as usize;
@@ -248,8 +263,7 @@ fn read_event_by(sock: &mut UnixStream, deadline: Instant) -> Result<Event, Stri
         return Err("wayland: a malformed event".into());
     }
     let mut body = vec![0u8; size - 8];
-    sock.read_exact(&mut body)
-        .map_err(|e| format!("wayland read: {e}"))?;
+    read(&mut body).map_err(|e| format!("wayland read: {e}"))?;
     Ok(Event {
         obj,
         op: (word & 0xffff) as u16,
@@ -305,8 +319,11 @@ fn connect_and_list(
     display: &Path,
     deadline: Instant,
 ) -> Result<(UnixStream, Vec<(u32, String, u32)>), String> {
-    let mut sock =
-        UnixStream::connect(display).map_err(|e| format!("{}: {e}", display.display()))?;
+    let sock = UnixStream::connect(display).map_err(|e| format!("{}: {e}", display.display()))?;
+    registry(sock, deadline)
+}
+
+fn registry(mut sock: UnixStream, deadline: Instant) -> Result<(UnixStream, Vec<(u32, String, u32)>), String> {
     // wl_display.get_registry (new id 2), then wl_display.sync (callback 3) to learn every global.
     let mut out = encode(1, 1, &[Arg::U(2)]);
     out.extend(encode(1, 0, &[Arg::U(3)]));
@@ -562,6 +579,20 @@ fn shm_to_rgba(
     Ok(out)
 }
 
+fn upright(sx: usize, sy: usize, sw: usize, sh: usize, transform: u32) -> (usize, usize) {
+    // Buffer coordinates -> upright image coordinates (+y down; inverse of wl_output::transform).
+    match transform {
+        1 => (sh - 1 - sy, sx),          // 90 CCW buffer -> rotate 90 CW
+        2 => (sw - 1 - sx, sh - 1 - sy), // 180
+        3 => (sy, sw - 1 - sx),          // 270 CCW buffer -> rotate 90 CCW
+        4 => (sw - 1 - sx, sy),          // flipped horizontally
+        5 => (sy, sx),                   // flipped + 90
+        6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
+        7 => (sh - 1 - sy, sw - 1 - sx), // flipped + 270
+        _ => (sx, sy),
+    }
+}
+
 /// Applies `wl_output::transform` (0..=7) to normalize captured RGBA pixels into upright top-to-bottom order.
 fn apply_transform(
     rgba: Vec<u8>,
@@ -593,17 +624,7 @@ fn apply_transform(
     let mut out = vec![0u8; expected];
     for sy in 0..sh {
         for sx in 0..sw {
-            // Buffer coordinates -> upright image coordinates (+y down; inverse of wl_output::transform).
-            let (dx, dy) = match transform {
-                1 => (sh - 1 - sy, sx),          // 90 CCW buffer -> rotate 90 CW
-                2 => (sw - 1 - sx, sh - 1 - sy), // 180
-                3 => (sy, sw - 1 - sx),          // 270 CCW buffer -> rotate 90 CCW
-                4 => (sw - 1 - sx, sy),          // flipped horizontally
-                5 => (sy, sx),                   // flipped + 90
-                6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
-                7 => (sh - 1 - sy, sw - 1 - sx), // flipped + 270
-                _ => unreachable!(),
-            };
+            let (dx, dy) = upright(sx, sy, sw, sh, transform);
             let si = (sy * sw + sx) * 4;
             let di = (dy * dw + dx) * 4;
             out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
@@ -613,6 +634,7 @@ fn apply_transform(
 }
 
 /// Validates dimensions/bounds, allocates a memfd `ShmBuf`, and creates the `wl_shm_pool` + `wl_buffer`.
+#[allow(clippy::too_many_arguments)]
 fn alloc_capture_shm(
     sock: &mut UnixStream,
     pool_id: u32,
@@ -621,6 +643,7 @@ fn alloc_capture_shm(
     h: u32,
     stride: u32,
     fmt: u32,
+    deadline: Option<Instant>,
 ) -> Result<ShmBuf, String> {
     let min_stride = w
         .checked_mul(4)
@@ -644,13 +667,14 @@ fn alloc_capture_shm(
     let isize = i32::try_from(size).map_err(|_| "capture buffer size exceeds i32".to_string())?;
     let shm = ShmBuf::new(size)?;
     // wl_shm.create_pool(id=pool_id, fd, size)
+    if let Some(end) = deadline { before_send(sock, end)?; }
     send_fds(
         sock,
         &encode(4, 0, &[Arg::U(pool_id), Arg::I(isize)]),
         &[shm.fd.as_raw_fd()],
     )?;
     // wl_shm_pool.create_buffer(id=buf_id, offset=0, w, h, stride, format)
-    sock.write_all(&encode(
+    let create = encode(
         pool_id,
         0,
         &[
@@ -661,8 +685,11 @@ fn alloc_capture_shm(
             Arg::I(ist),
             Arg::U(fmt),
         ],
-    ))
-    .map_err(|e| format!("wayland send: {e}"))?;
+    );
+    match deadline {
+        Some(end) => send_by(sock, &create, end)?,
+        None => sock.write_all(&create).map_err(|e| format!("wayland send: {e}"))?,
+    }
     Ok(shm)
 }
 
@@ -792,6 +819,334 @@ fn capture_window_on(
     CaptureAttempt::Unsupported
 }
 
+pub fn peer(sock: &UnixStream) -> Result<(i32, u32), String> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&cred) as libc::socklen_t;
+    let mut len = size;
+    let rc = unsafe { libc::getsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+                                      std::ptr::addr_of_mut!(cred).cast(), &mut len) };
+    if rc != 0 || len != size || cred.pid <= 0 { return Err("Unknown compositor peer".into()); }
+    Ok((cred.pid, cred.uid))
+}
+
+// A sheet keeps the foreign-toplevel list alive on the same connection as all
+// capture sources. A rejected event invalidates the entire operation.
+const IO_SLICE: Duration = Duration::from_millis(25);
+
+fn remaining(end: Instant) -> Result<Duration, String> {
+    if crate::cancel::is_current_cancelled() { return Err("Capture cancelled".into()); }
+    end.checked_duration_since(Instant::now()).ok_or_else(|| "Capture deadline exceeded".into())
+}
+
+fn before_send(sock: &UnixStream, end: Instant) -> Result<(), String> {
+    sock.set_write_timeout(Some(remaining(end)?.min(IO_SLICE))).map_err(|e| e.to_string())
+}
+
+fn send_by(sock: &mut UnixStream, mut bytes: &[u8], end: Instant) -> Result<(), String> {
+    while !bytes.is_empty() {
+        before_send(sock, end)?;
+        match sock.write(bytes) {
+            Ok(0) => return Err("Wayland connection closed".into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn authorized(allowed: &dyn Fn() -> bool) -> Result<(), String> {
+    if allowed() { Ok(()) } else { Err("Window capture authorization changed".into()) }
+}
+
+/// Average each source box directly from the single mapping. Rotate the destination
+/// index, keeping source reads contiguous even for a 90-degree transform.
+fn preview(shm: &ShmBuf, width: u32, height: u32, fmt: u32, transform: u32,
+           end: Instant, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || transform > 7 || shm.len > MAX_CAPTURE_BYTES ||
+        w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(shm.len) {
+        return Err("Invalid preview buffer".into());
+    }
+    let (r, g, b, alpha) = match fmt {
+        WL_SHM_ARGB8888 | WL_SHM_XRGB8888 => (2, 1, 0, (fmt == WL_SHM_ARGB8888).then_some(3)),
+        DRM_ABGR8888 | DRM_XBGR8888 => (0, 1, 2, (fmt == DRM_ABGR8888).then_some(3)),
+        DRM_BGRA8888 | DRM_BGRX8888 => (1, 2, 3, (fmt == DRM_BGRA8888).then_some(0)),
+        DRM_RGBA8888 | DRM_RGBX8888 => (3, 2, 1, (fmt == DRM_RGBA8888).then_some(0)),
+        _ => return Err("Unsupported capture format".into()),
+    };
+    let rotated = transform % 2 == 1;
+    let (max_w, max_h) = if rotated { (540, 776) } else { (776, 540) };
+    let long = w.max(h) as u64;
+    let limit = long.min(max_w * long / w as u64).min(max_h * long / h as u64);
+    let fit = |n| ((n as u64 * limit + long / 2) / long).max(1) as usize;
+    let (nw, nh) = (fit(w), fit(h));
+    let (dw, dh) = if rotated { (nh, nw) } else { (nw, nh) };
+    let mut rgba = vec![0; dw * dh * 4];
+    let src = shm.as_slice();
+    let edge = |i: usize, size: usize, count: usize| (i as u64 * size as u64 / count as u64) as usize;
+    let (mut pixels, mut poll, mut recheck) = (0, 0, 0);
+    for y in 0..nh {
+        let (y0, y1) = (edge(y, h, nh), edge(y+1, h, nh));
+        for x in 0..nw {
+            // Bound work between cancellation checks even for very thin sources.
+            if pixels >= poll {
+                remaining(end)?;
+                poll = pixels + 65536;
+                if pixels >= recheck {
+                    authorized(allowed)?;
+                    recheck = pixels + (w * h / 12).max(262144);
+                }
+            }
+            let (x0, x1) = (edge(x, w, nw), edge(x+1, w, nw));
+            let mut sum = [0u64; 4];
+            for sy in y0..y1 {
+                let row = &src[(sy*w+x0)*4..(sy*w+x1)*4];
+                for p in row.chunks_exact(4) {
+                    let a = alpha.map_or(255, |index| p[index]);
+                    sum[0] += u64::from(unpremul(p[r], a));
+                    sum[1] += u64::from(unpremul(p[g], a));
+                    sum[2] += u64::from(unpremul(p[b], a));
+                    sum[3] += u64::from(a);
+                }
+            }
+            let count = (x1-x0) * (y1-y0);
+            pixels += count;
+            let (dx, dy) = upright(x, y, nw, nh, transform);
+            let i = (dy*dw+dx)*4;
+            rgba[i..i+4].copy_from_slice(&sum.map(|v| (v / count as u64) as u8));
+        }
+    }
+    authorized(allowed)?;
+    remaining(end)?;
+    Ok(CapturedFrame { w: dw as u32, h: dh as u32, rgba })
+}
+
+#[derive(Default)]
+struct LiveHandle {
+    identified: bool,
+    done: bool,
+    closed: bool,
+}
+
+pub struct SheetCapture {
+    sock: UnixStream,
+    globals: [u32; 4],
+    handles: HashMap<u32, LiveHandle>,
+    identities: HashMap<String, u32>,
+    selected: Vec<u32>,
+    next: u32,
+}
+
+impl SheetCapture {
+    pub fn open(expected: (i32, u32)) -> Result<Self, String> {
+        use std::os::unix::fs::FileTypeExt;
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let rt = crate::desktop::runtime_dir();
+        let display = if let Some(pin) = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty()) {
+            rt.join(pin)
+        } else {
+            // Do not probe an arbitrary compositor or fall through a stale explicit pin.
+            let mut found = None;
+            for item in std::fs::read_dir(rt).map_err(|e| e.to_string())? {
+                let entry = item.map_err(|e| e.to_string())?;
+                if entry.file_name().as_encoded_bytes().starts_with(b"wayland-")
+                    && entry.file_type().map_err(|e| e.to_string())?.is_socket()
+                    && found.replace(entry.path()).is_some() { return Err("Ambiguous Wayland display".into()); }
+            }
+            found.ok_or("No Wayland display")?
+        };
+        Self::open_on(&display, expected, deadline)
+    }
+
+    fn open_on(path: &Path, expected: (i32, u32), end: Instant) -> Result<Self, String> {
+        use futures_util::future::{select, Either};
+        let mut connect = std::pin::pin!(async_io::Async::<UnixStream>::connect(path));
+        let mut sock = loop {
+            let timer = async_io::Timer::after(remaining(end)?.min(IO_SLICE));
+            if let Either::Right((result, _)) = async_io::block_on(select(timer, connect.as_mut())) {
+                break result.and_then(|s| s.into_inner()).map_err(|e| e.to_string())?;
+            }
+        };
+        if peer(&sock)? != expected { return Err("Wrong compositor".into()); }
+        sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+        let required = [WL_SHM, EXT_TOPLEVEL_LIST, EXT_TOPLEVEL_SOURCE_MGR, EXT_COPY_CAPTURE_MGR];
+        let mut globals = [0; 4];
+        let mut get = encode(1, 1, &[Arg::U(2)]);
+        get.extend(encode(1, 0, &[Arg::U(3)]));
+        send_by(&mut sock, &get, end)?;
+        loop {
+            let e = read_event(&mut sock, end, true)?;
+            match (e.obj, e.op) {
+                (1, 0) | (2, 1) => return Err("Wayland registry changed".into()),
+                (3, 0) => break,
+                (2, 0) => {
+                    let name = u32_at(&e.body, 0).ok_or("Missing global name")?;
+                    let (iface, off) = str_at(&e.body, 4).ok_or("Missing global interface")?;
+                    if let Some(i) = required.iter().position(|s| *s == iface) {
+                        if globals[i] != 0 || globals.contains(&name) || u32_at(&e.body, off).unwrap_or(0) == 0 {
+                            return Err("Invalid Wayland capture global".into());
+                        }
+                        globals[i] = name;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if globals.contains(&0) { return Err("Missing per-window capture protocol".into()); }
+        let mut bind = Vec::new();
+        for (i, iface) in required.iter().enumerate() {
+            bind.extend(encode(2, 0, &[Arg::U(globals[i]), Arg::S(iface), Arg::U(1), Arg::U(4 + i as u32)]));
+        }
+        send_by(&mut sock, &bind, end)?;
+        let mut session = Self {
+            sock, globals, handles: HashMap::new(), identities: HashMap::new(), selected: vec![], next: 8,
+        };
+        session.sync(end)?;
+        Ok(session)
+    }
+
+    // Handle all list traffic even while negotiating a frame for another window.
+    fn event(&mut self, end: Instant) -> Result<Event, String> {
+        let e = read_event(&mut self.sock, end, true)?;
+        match (e.obj, e.op) {
+            (1, 0) | (5, 1) => return Err("Wayland capture inventory unavailable".into()),
+            (2, 1) if self.globals.contains(&u32_at(&e.body, 0).ok_or("Invalid global removal")?) =>
+                return Err("Capture protocol removed".into()),
+            (5, 0) => {
+                let id = u32_at(&e.body, 0).ok_or("Missing toplevel object")?;
+                if id < 0xff00_0000 || self.handles.len() >= 16384 || self.handles.insert(id, LiveHandle::default()).is_some() {
+                    return Err("Invalid or duplicate toplevel object".into());
+                }
+            }
+            (obj, op) if obj >= 0xff00_0000 => {
+                let h = self.handles.get_mut(&obj).ok_or("Unknown toplevel")?;
+                if h.closed { return Err("Event for closed toplevel".into()); }
+                match op {
+                    0 if self.selected.contains(&obj) => return Err("Selected window closed".into()),
+                    0 => h.closed = true,
+                    1 if h.identified => h.done = true,
+                    2 | 3 => h.done = false,
+                    4 if !h.identified => {
+                        let (id, off) = str_at(&e.body, 0).ok_or("Missing identifier")?;
+                        if id.is_empty() || id.len() > 32 || !id.is_ascii() || off != e.body.len()
+                            || e.body.get(4 + id.len()) != Some(&0) || self.identities.insert(id, obj).is_some() {
+                            return Err("Malformed or duplicate window identifier".into());
+                        }
+                        h.identified = true;
+                    }
+                    _ => return Err("Incomplete or changed window identity".into()),
+                }
+            }
+            _ => {}
+        }
+        Ok(e)
+    }
+
+    fn complete(&self) -> bool {
+        self.handles.values().all(|h| h.closed || h.done)
+    }
+
+    fn sync(&mut self, end: Instant) -> Result<(), String> {
+        let callback = self.next;
+        self.next += 1;
+        send_by(&mut self.sock, &encode(1, 0, &[Arg::U(callback)]), end)?;
+        let mut synced = false;
+        while !synced || !self.complete() {
+            let e = self.event(end)?;
+            synced |= (e.obj, e.op) == (callback, 0);
+        }
+        remaining(end)?;
+        Ok(())
+    }
+
+    pub fn supports(&self, stable: &str) -> bool {
+        self.identities.get(stable).is_some_and(|obj| {
+            let h = &self.handles[obj];
+            !h.closed && h.done
+        })
+    }
+
+    pub fn prepare(&mut self, stable: &[&str]) -> Result<(), String> {
+        if !self.selected.is_empty() || !(2..=4).contains(&stable.len()) { return Err("Invalid selection".into()); }
+        let mut selected = Vec::new();
+        for id in stable {
+            if !self.supports(id) || selected.contains(&self.identities[*id]) {
+                return Err("Missing or duplicate selected window".into());
+            }
+            selected.push(self.identities[*id]);
+        }
+        self.selected = selected;
+        self.verify()
+    }
+
+    pub fn verify(&mut self) -> Result<(), String> {
+        self.sync(Instant::now() + CAPTURE_TIMEOUT)
+    }
+
+    pub fn capture(&mut self, stable: &str, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
+        self.capture_by(stable, Instant::now() + CAPTURE_TIMEOUT, allowed)
+    }
+
+    fn capture_by(&mut self, stable: &str, end: Instant, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
+        self.sync(end)?;
+        let handle = *self.identities.get(stable).ok_or("Missing selected window")?;
+        if !self.selected.contains(&handle) || !self.supports(stable) { return Err("Unverified window".into()); }
+        let src = self.next;
+        self.next += 5;
+        let (session, pool, buf, frame) = (src + 1, src + 2, src + 3, src + 4);
+        let mut request = encode(6, 0, &[Arg::U(src), Arg::U(handle)]);
+        request.extend(encode(7, 0, &[Arg::U(session), Arg::U(src), Arg::U(0)]));
+        authorized(allowed)?;
+        send_by(&mut self.sock, &request, end)?;
+        let mut dims = None;
+        let mut formats = Vec::new();
+        loop {
+            let e = self.event(end)?;
+            if e.obj != session { continue; }
+            match e.op {
+                0 => dims = u32_at(&e.body, 0).zip(u32_at(&e.body, 4)),
+                1 => formats.push(u32_at(&e.body, 0).ok_or("Missing format")?),
+                4 => break,
+                5 => return Err("Capture session stopped".into()),
+                _ => {}
+            }
+        }
+        if !self.complete() { return Err("Unresolved window during capture".into()); }
+        let (w, h) = dims.ok_or("Missing capture dimensions")?;
+        let fmt = pick_shm_format(&formats).ok_or("Unsupported pixel format")?;
+        let stride = w.checked_mul(4).ok_or("Capture stride overflow")?;
+        authorized(allowed)?;
+        let shm = alloc_capture_shm(&mut self.sock, pool, buf, w, h, stride, fmt, Some(end))?;
+        let mut out = encode(session, 0, &[Arg::U(frame)]);
+        out.extend(encode(frame, 1, &[Arg::U(buf)]));
+        out.extend(encode(frame, 2, &[Arg::I(0), Arg::I(0), Arg::U(w), Arg::U(h)]));
+        out.extend(encode(frame, 3, &[]));
+        authorized(allowed)?;
+        send_by(&mut self.sock, &out, end)?;
+        let mut transform = 0;
+        loop {
+            let e = self.event(end)?;
+            match (e.obj, e.op) {
+                (o, 0) if o == frame => transform = u32_at(&e.body, 0).ok_or("Invalid transform")?,
+                (o, 3) if o == frame => break,
+                (o, 4) if o == frame => return Err("Window capture failed".into()),
+                (o, 5) if o == session => return Err("Capture session stopped".into()),
+                _ => {}
+            }
+        }
+        if !self.complete() { return Err("Unresolved window during capture".into()); }
+        authorized(allowed)?;
+        let mut bye = encode(frame, 0, &[]);
+        bye.extend(encode(buf, 0, &[]));
+        bye.extend(encode(pool, 1, &[]));
+        bye.extend(encode(session, 1, &[]));
+        bye.extend(encode(src, 0, &[]));
+        send_by(&mut self.sock, &bye, end)?;
+        preview(&shm, w, h, fmt, transform, end, allowed)
+    }
+}
+
 fn capture_hyprland(
     sock: &mut UnixStream,
     shm_name: u32,
@@ -867,7 +1222,7 @@ fn capture_hyprland(
         .find(|&(f, _, _, _)| f == best_fmt)
         .unwrap();
 
-    let shm = alloc_capture_shm(sock, 7, 8, w, h, stride, fmt)?;
+    let shm = alloc_capture_shm(sock, 7, 8, w, h, stride, fmt, None)?;
     // frame.copy(buffer=8, ignore_damage=1)
     sock.write_all(&encode(6, 0, &[Arg::U(8), Arg::I(1)]))
         .map_err(|e| format!("wayland send: {e}"))?;
@@ -1045,7 +1400,7 @@ fn capture_ext(
         let frame_id = next_id + 2;
         next_id += 3;
 
-        let shm = alloc_capture_shm(sock, pool_id, buf_id, w, h, stride, fmt)?;
+        let shm = alloc_capture_shm(sock, pool_id, buf_id, w, h, stride, fmt, None)?;
         let iw = i32::try_from(w).map_err(|_| "capture width exceeds i32".to_string())?;
         let ih = i32::try_from(h).map_err(|_| "capture height exceeds i32".to_string())?;
         // create_frame(frame_id), attach_buffer(buf_id), damage_buffer(0,0,w,h), capture()
@@ -1179,7 +1534,7 @@ fn capture_ext(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TempSock {
@@ -1482,6 +1837,243 @@ mod tests {
         );
         assert!(matches!(r2, CaptureAttempt::Unsupported));
         server.join().unwrap();
+    }
+
+    const FIRST: u32 = 0xff000001;
+    const SECOND: u32 = 0xff000002;
+
+    fn expect_sync(s: &mut UnixStream, mut pending: Vec<u8>) {
+        let request = recv_with_fds(s).0;
+        assert_eq!((request.obj, request.op), (1, 0));
+        pending.extend(encode(u32_at(&request.body, 0).unwrap(), 0, &[Arg::U(1)]));
+        s.write_all(&pending).unwrap();
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(crate) fn serve_sheet(s: UnixStream, case: &str) {
+        serve_controlled(s, case, &AtomicBool::new(true))
+    }
+
+    fn serve_controlled(mut s: UnixStream, case: &str, access: &AtomicBool) {
+        s.set_read_timeout(Some(CAPTURE_TIMEOUT)).unwrap();
+        let eof = |mut s: &UnixStream| assert!(matches!(s.read(&mut [0]).map_err(|e| e.kind()),
+            Ok(0) | Err(std::io::ErrorKind::ConnectionReset)), "unexpected request for {case}");
+        if case == "peer" { return eof(&s); }
+        recv_with_fds(&s);
+        let mut registry = Vec::new();
+        let globals = [WL_SHM, EXT_TOPLEVEL_LIST, EXT_TOPLEVEL_SOURCE_MGR, EXT_COPY_CAPTURE_MGR, HYPR_EXPORT_MGR];
+        for (i, iface) in globals.iter().enumerate() {
+            if case == "unsupported" && *iface == EXT_TOPLEVEL_SOURCE_MGR { continue; }
+            registry.extend(encode(2, 0, &[Arg::U(i as u32 + 1), Arg::S(iface), Arg::U(1)]));
+        }
+        expect_sync(&mut s, registry);
+        if case == "unsupported" { return eof(&s); }
+        for _ in 0..4 { recv_with_fds(&s); }
+        let mut list = encode(5, 0, &[Arg::U(FIRST)]);
+        list.extend(encode(FIRST, 4, &[Arg::S("a")]));
+        list.extend(encode(FIRST, 1, &[]));
+        if case != "missing" { list.extend(encode(5, 0, &[Arg::U(SECOND)])); }
+        if case == "collision" {
+            list.extend(encode(5, 0, &[Arg::U(SECOND + 1)]));
+            list.extend(encode(SECOND + 1, 4, &[Arg::S("c")]));
+            list.extend(encode(SECOND + 1, 1, &[]));
+        }
+        expect_sync(&mut s, list); // The second identifier and done arrive after sync.
+        if case == "missing" { return eof(&s); }
+        let mut late = encode(SECOND, 4, &[Arg::S(if case == "duplicate" { "a" } else { "b" })]);
+        if case == "closed" { late.extend(encode(SECOND, 0, &[])); }
+        if !matches!(case, "stall" | "cancel" | "closed") { late.extend(encode(SECOND, 1, &[])); }
+        s.write_all(&late).unwrap();
+        if case == "cancel" {
+            crate::cancel::cancel(None);
+            let _ = s.write_all(&encode(SECOND, 1, &[]));
+        }
+        if matches!(case, "list" | "stall" | "cancel" | "duplicate" | "closed") { return eof(&s); }
+        expect_sync(&mut s, vec![]); // preflight both objects before the first export
+        for (i, handle) in [FIRST, SECOND].into_iter().enumerate() {
+            if case == "revoke_sync" {
+                let request = recv_with_fds(&s).0;
+                assert_eq!((request.obj, request.op), (1, 0));
+                access.store(false, Ordering::SeqCst);
+                s.write_all(&encode(u32_at(&request.body, 0).unwrap(), 0, &[Arg::U(1)])).unwrap();
+                return eof(&s); // No create_source after revocation.
+            }
+            expect_sync(&mut s, vec![]);
+            let source = recv_with_fds(&s).0;
+            assert_eq!((source.obj, source.op, u32_at(&source.body, 4)), (6, 0, Some(handle)));
+            let session = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
+            let (width, height) = match case {
+                "large" if i == 0 => (8192, 4096),
+                "oversize" => (33554433, 1),
+                "overflow" => (u32::MAX, 1),
+                _ => (1, 1),
+            };
+            let mut dims = encode(session, 0, &[Arg::U(width), Arg::U(height)]);
+            dims.extend(encode(session, 1, &[Arg::U(WL_SHM_XRGB8888)]));
+            dims.extend(encode(session, 4, &[]));
+            if case == "revoke_session" { access.store(false, Ordering::SeqCst); }
+            s.write_all(&dims).unwrap();
+            if matches!(case, "oversize" | "overflow" | "revoke_session") { return eof(&s); }
+            let (_, fds) = recv_with_fds(&s);
+            recv_with_fds(&s);
+            if case == "revoke_alloc" { return eof(&s); } // No frame request after allocation.
+            let frame = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
+            for _ in 0..3 { recv_with_fds(&s); }
+            let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
+            f.write_all(&[1, 2, i as u8 + 3, 0]).unwrap();
+            if case == "frame_stall" { return eof(&s); }
+            if case == "cancel_frame" { crate::cancel::cancel(None); return eof(&s); }
+            if case == "retry" { s.write_all(&encode(frame, 4, &[Arg::U(1)])).unwrap(); return eof(&s); }
+            let mut ready = Vec::new();
+            if i == 1 {
+                match case {
+                    "lost" => ready.extend(encode(FIRST, 0, &[])),
+                    "changed" => ready.extend(encode(FIRST, 4, &[Arg::S("new")])),
+                    "reannounced" => ready.extend(encode(5, 0, &[Arg::U(FIRST)])),
+                    "unresolved" | "transient" => {
+                        ready.extend(encode(5, 0, &[Arg::U(SECOND + 1)]));
+                        if case == "transient" {
+                            ready.extend(encode(SECOND + 1, 4, &[Arg::S("a")]));
+                            ready.extend(encode(SECOND + 1, 0, &[]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let reject = !ready.is_empty();
+            ready.extend(encode(frame, 3, &[]));
+            if case == "revoke_frame" { access.store(false, Ordering::SeqCst); }
+            s.write_all(&ready).unwrap();
+            if reject || case == "revoke_frame" { return eof(&s); }
+            for _ in 0..5 { recv_with_fds(&s); } // release frame, buffer, pool, session and source
+        }
+        if case == "revoke" { return eof(&s); }
+        let pending = match case {
+            "release" => encode(FIRST, 0, &[]),
+            "collision" => encode(SECOND + 1, 0, &[]),
+            _ => vec![],
+        };
+        expect_sync(&mut s, pending);
+    }
+
+    fn run_sheet_case(case: &'static str) {
+        let (guard, listener) = TempSock::bind("stable");
+        let access = std::sync::Arc::new(AtomicBool::new(true));
+        let peer_access = access.clone();
+        let server = std::thread::spawn(move || serve_controlled(listener.accept().unwrap().0, case, &peer_access));
+        let expected = (std::process::id() as i32 + i32::from(case == "peer"), unsafe { libc::getuid() });
+        let start = Instant::now();
+        let budget = if case.ends_with("stall") { Duration::from_millis(200) } else { CAPTURE_TIMEOUT };
+        let result = (|| {
+            let mut session = SheetCapture::open_on(&guard.path, expected, start + budget)?;
+            session.prepare(&["a", "b"])?;
+            for (i, stable) in ["a", "b"].into_iter().enumerate() {
+                let checks = std::cell::Cell::new(0);
+                let frame = session.capture_by(stable, Instant::now() + budget, &|| {
+                    checks.set(checks.get() + 1);
+                    access.load(Ordering::SeqCst) && !(case == "revoke_alloc" && checks.get() == 3)
+                })?;
+                if case == "large" && i == 0 {
+                    assert_eq!((frame.w, frame.h, frame.rgba.len()), (776, 388, 776 * 388 * 4));
+                    assert!(checks.get() > 6);
+                } else {
+                    assert_eq!(frame.rgba, [i as u8 + 3, 2, 1, 255]);
+                }
+            }
+            session.verify()
+        })();
+        assert_eq!(result.is_ok(), matches!(case, "ok" | "large"), "{case}: {result:?}");
+        if budget < CAPTURE_TIMEOUT || case.starts_with("cancel") { assert!(start.elapsed() < Duration::from_secs(2)); }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sheet_keeps_exact_objects_live_until_final_sync() {
+        for case in ["peer", "unsupported", "missing", "duplicate", "closed", "stall", "frame_stall",
+                     "revoke_sync", "revoke_session", "revoke_alloc", "revoke_frame",
+                     "transient", "unresolved", "changed", "reannounced", "oversize", "overflow", "retry", "lost", "release", "ok"] {
+            run_sheet_case(case);
+        }
+    }
+
+    #[test]
+    fn preview_matches_all_formats_and_upright_transforms() {
+        let raw = ShmBuf::new(24).unwrap();
+        let mut f = std::fs::File::from(raw.fd.try_clone().unwrap());
+        for i in 1..=6 { f.write_all(&[10 + i, 20, 30, 128]).unwrap(); }
+        let order = [[0,1,2,3,4,5], [3,0,4,1,5,2], [5,4,3,2,1,0], [2,5,1,4,0,3],
+                     [2,1,0,5,4,3], [0,3,1,4,2,5], [3,4,5,0,1,2], [5,2,4,1,3,0]];
+        let end = Instant::now() + CAPTURE_TIMEOUT;
+        for fmt in [WL_SHM_XRGB8888, WL_SHM_ARGB8888, DRM_ABGR8888, DRM_XBGR8888,
+                    DRM_BGRA8888, DRM_BGRX8888, DRM_RGBA8888, DRM_RGBX8888] {
+            let reference = shm_to_rgba(raw.as_slice(), 3, 2, 12, fmt, false).unwrap();
+            for (t, indices) in order.iter().enumerate() {
+                let p = preview(&raw, 3, 2, fmt, t as u32, end, &|| true).unwrap();
+                assert_eq!((p.w, p.h), if t % 2 == 0 { (3, 2) } else { (2, 3) });
+                for (dst, &i) in p.rgba.chunks_exact(4).zip(indices) {
+                    assert_eq!(dst, &reference[4*i..4*i+4], "format {fmt} transform {t}");
+                }
+            }
+        }
+        assert!(preview(&raw, 3, 2, 1, 8, end, &|| true).is_err());
+        assert!(preview(&raw, u32::MAX, u32::MAX, 1, 0, end, &|| true).is_err());
+    }
+
+    #[test]
+    fn sheet_peak_storage_is_one_source_plus_a_preview() {
+        // Isolate the Linux resident high-water mark from other tests and allocations.
+        if std::env::var_os("LSC_SHEET_PEAK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wl::tests::sheet_peak_storage_is_one_source_plus_a_preview", "--nocapture"])
+                .env("LSC_SHEET_PEAK_CHILD", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let peak = || std::fs::read_to_string("/proc/self/status").unwrap().lines()
+            .find_map(|line| line.strip_prefix("VmHWM:")).unwrap().split_whitespace().next().unwrap().parse::<usize>().unwrap();
+        let before = peak();
+        run_sheet_case("large");
+        let growth = peak() - before;
+        eprintln!("Peak RSS increase for a 128 MiB source: {growth} KiB");
+        assert!(growth <= (MAX_CAPTURE_BYTES >> 10) + 16 * 1024);
+    }
+
+    #[test]
+    fn sheet_cancellation_and_blocked_write_are_bounded() {
+        if std::env::var_os("LSC_SHEET_CANCEL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wl::tests::sheet_cancellation_and_blocked_write_are_bounded"])
+                .env("LSC_SHEET_CANCEL_CHILD", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        for case in ["cancel", "cancel_frame"] {
+            let ticket = crate::cancel::register(&serde_json::json!(1));
+            ticket.begin();
+            run_sheet_case(case);
+        }
+        for revoke in [true, false] {
+            let ticket = crate::cancel::register(&serde_json::json!(2));
+            ticket.begin();
+            let raw = ShmBuf::new(1024 * 768 * 4).unwrap();
+            let checks = std::cell::Cell::new(0);
+            let result = preview(&raw, 1024, 768, 1, 0, Instant::now() + CAPTURE_TIMEOUT, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() != 2 { return true; }
+                if !revoke { crate::cancel::cancel(None); }
+                !revoke
+            });
+            assert!(result.is_err());
+            assert_eq!(checks.get(), 2);
+        }
+        let (mut tx, _rx) = UnixStream::pair().unwrap();
+        tx.set_nonblocking(true).unwrap();
+        while tx.write(&[0; 8192]).is_ok() {}
+        tx.set_nonblocking(false).unwrap();
+        let start = Instant::now();
+        assert!(send_by(&mut tx, &[1], start + Duration::from_millis(80)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
