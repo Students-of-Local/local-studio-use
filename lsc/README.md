@@ -15,6 +15,9 @@ node dist/index.js doctor
 
 Use `node dist/index.js` in place of `lsu` when running from source. On macOS and Linux, discovery prefers Ardia when its application or native engine is installed. Otherwise it uses the next Chromium browser listed by `lsu doctor`. Set `LSU_BROWSER_BIN` (or `LSC_BROWSER_BIN`) to choose a browser executable explicitly. Use the app binary on macOS, not the automation CLI. Desktop commands look for the native `local-studio-computer` helper alongside the CLI, in the user bin directory or on PATH. Set `LSU_HELPER_BIN` (or `LOCAL_STUDIO_COMPUTER_BIN`) to select a specific build.
 
+**Linux desktop check.** Run `lsu doctor` in your logged-in desktop session. On Hyprland the helper uses the named session, or looks for one responsive compositor when a client lacks the session variables. Start the client from a terminal in the intended session if more than one is running. Reconnect it after changing sessions. A working AT-SPI service from at-spi2-core lets apps expose controls. On an accessibility-only desktop only those windows are listed. Screenshots are optional.
+Run `lsu doctor --json` or ask the agent for `computer_status` to recheck. The JSON `readiness` field distinguishes working desktop access, accessibility-only access, missing permissions or services, unavailable window listing and unverified reports. A failed desktop check does not prevent private browser use.
+
 ## Open the panel in your own tab
 
 Run `lsu panel` and open the printed file URL. Drag **Local Studio** to the bookmarks bar, or use **Add by hand** to set the bookmark URL. Supply a new filename such as `lsu panel my-panel.html` to keep an earlier setup page.

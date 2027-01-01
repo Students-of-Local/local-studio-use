@@ -79,6 +79,7 @@ export function connectorHelperEnv(from: NodeJS.ProcessEnv = process.env): NodeJ
 
 export interface Grant {
 	name: string;
+	reason?: string;
 	ok: boolean;
 	text: string;
 }
@@ -626,6 +627,7 @@ export class ComputerClient {
 	async grantReport(timeout = GRANTS_TIMEOUT_MS): Promise<GrantReport> {
 		try {
 			const res = (await this.request("hands/grants", {}, timeout)) as GrantReport;
+			if (process.platform === "linux" && !Array.isArray(res?.missing)) return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: [], program: res?.program, incomplete: true };
 			return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: Array.isArray(res?.missing) ? res.missing : [], program: res?.program };
 		} catch (err) {
 			if ((err as { code?: number }).code === NO_METHOD) return { grants: [], missing: [] };
@@ -791,13 +793,16 @@ export class LocalComputer {
 				}
 				report = await this.client.grantReport();
 			} catch {
+				if (process.platform === "linux") return linuxReadiness({ grants: [], missing: [], answered: false }).message;
 				return `${this.client?.isStopped ? "The computer-use helper stopped." : "The computer-use helper isn't answering."} Run '${COMMAND_NAME} doctor' to diagnose.`;
 			}
+			if (process.platform === "linux") return linuxReadiness(report).message;
 			const blocked = grantsText(report.missing);
 			if (blocked) return blocked;
 			const answered = this.client.server ? ` (${this.client.server})` : "";
 			return `Local Studio Use is ready: ${this.tools.length} computer_* tools via ${helper ? helperName(helper) : HANDS_COMMAND}${answered}. Background mode active.`;
 		}
+		if (process.platform === "linux") return linuxReadiness({ grants: [], missing: [], answered: false, helper: helper?.path ?? null }).message;
 		if (!helper) {
 			return `Local Studio Use native helper (${HANDS_COMMAND}) is not installed. ${handsHowTo()}`;
 		}
@@ -866,6 +871,7 @@ export class LocalComputer {
 }
 
 interface GrantReport {
+	incomplete?: boolean;
 	grants: Grant[];
 	missing: MissingGrant[];
 	program?: { name: string; path: string };
@@ -874,6 +880,47 @@ interface GrantReport {
 export interface ComputerReport extends GrantReport {
 	helper: string | null;
 	answered: boolean;
+}
+
+/** Use the same live grant snapshot for CLI diagnostics and MCP, without enumerating personal windows. */
+export function linuxReadiness(report: GrantReport & Partial<ComputerReport>) {
+	const result = (state: "unknown" | "blocked" | "degraded" | "accessibility_only" | "ready", message: string) => ({
+		state, ok: state === "ready" || state === "accessibility_only", message,
+	});
+	const recheck = `Run '${COMMAND_NAME} doctor' from the logged-in desktop.`;
+	if (report.helper === null) return result("unknown", `Native helper not installed. ${handsHowTo("linux")}`);
+	if (report.answered === false) return result("unknown", `Native helper did not answer. ${recheck}`);
+	const missing = report.missing.map(m => typeof m === "string" ? m : m?.grant)
+		.map(name => typeof name === "string" ? name.toLowerCase() : "");
+	const row = (name: string) => {
+		const matches = report.grants.filter(g => g?.name === name);
+		return matches.length === 1 && typeof matches[0].ok === "boolean" ? matches[0] : undefined;
+	};
+	const apps = row("Apps"), windows = row("Windows"), shot = row("Screenshots");
+	if (apps?.ok === false || missing.includes("accessibility") || missing.includes("apps")) {
+		const noSession = [apps?.text, ...report.missing.map(m => m?.message)].some(t => typeof t === "string" && /session bus/i.test(t));
+		return result("blocked", noSession
+			? `Cannot reach the desktop session bus. ${recheck}`
+			: `AT-SPI is unavailable. Check that at-spi2-core is installed and running. ${recheck}`);
+	}
+	if (!apps || typeof apps.text !== "string" || !apps.text.trim() || report.incomplete || apps.reason !== undefined || missing.some(name => !["windows", "screenshots"].includes(name))) {
+		return result("unknown", `Desktop access unverified. Check the native helper version. ${recheck}`);
+	}
+	const screenshots = missing.includes("screenshots") || shot?.ok === false ? "unavailable"
+		: shot?.ok && typeof shot.text === "string" && shot.text.trim() && shot.reason === undefined ? "available" : "unverified";
+	const capture = screenshots === "available" ? "Screenshots available." : `Screenshots ${screenshots} (optional).`;
+	const desktop = (state: "ready" | "accessibility_only" | "degraded", summary: string, next = "") => ({
+		...result(state, [summary, capture, next].filter(Boolean).join(" ")), screenshots,
+	});
+	if (!missing.includes("windows") && typeof windows?.text === "string" && windows.text.trim()) {
+		if (windows?.ok && windows.reason === undefined) return desktop("ready", "AT-SPI and window listing available.");
+		if (windows?.ok === false && windows.reason === "accessibility_only") {
+			return desktop("accessibility_only", "Accessibility-only desktop. Only windows exposed through AT-SPI can be listed.");
+		}
+	}
+	const why = windows?.reason === "hyprland_unavailable" ? "Hyprland IPC unavailable"
+		: windows?.reason === "ipc_unavailable" ? "Window manager IPC unavailable" : "Window access unverified";
+	return desktop("degraded", `AT-SPI connected. ${why}.`, `Reconnect LSU from the active desktop session. ${recheck}`);
 }
 
 export async function computerReport(budget = REPORT_BUDGET_MS): Promise<ComputerReport> {

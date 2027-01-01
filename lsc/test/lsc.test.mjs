@@ -934,7 +934,7 @@ test("lsu grant resolves ssh/helper/app targets and bridges macOS SSH sessions t
 	);
 	assert.match(
 		doctorGrantHint("linux", { grants: [{ name: "Apps", ok: false, text: "off" }], missing: [] }, {}) ?? "",
-		/lsu grant --apply/,
+		/at-spi2-core.*lsu doctor/,
 	);
 
 	// `lsu grant --help` exits 0 with examples.

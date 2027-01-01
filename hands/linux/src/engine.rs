@@ -466,10 +466,14 @@ const CLICK_ACTIONS: &[&str] = &[
 
 impl Engine {
     pub fn new(connector: bool) -> Engine {
+        Self::with_backend(connector, Backend::detect())
+    }
+
+    fn with_backend(connector: bool, backend: Backend) -> Engine {
         Engine {
             connector,
             probes: std::sync::OnceLock::new(),
-            backend: Backend::detect(),
+            backend,
             atspi: None,
             snaps: HashMap::new(),
             latest: None,
@@ -484,8 +488,9 @@ impl Engine {
         self.probes.get_or_init(|| {
             let (send, recv) = std::sync::mpsc::sync_channel::<Probe>(1);
             let connector = self.connector;
+            let backend = self.backend.clone();
             std::thread::spawn(move || {
-                let mut reader = Engine::new(connector);
+                let mut reader = Engine::with_backend(connector, backend);
                 for probe in recv { probe(&mut reader); }
             });
             send
@@ -517,7 +522,13 @@ impl Engine {
         // Asked each time: a bus that was up at the first call may be gone.
         self.atspi = None;
         let mut missing = vec![];
-        let apps = match self.atspi() {
+        // Leave time within doctor's two seconds for discovery and helper startup.
+        let start = Instant::now();
+        let deadline = |ms| start + Duration::from_millis(ms);
+        let apps = match read_until(self.probes(), deadline(650), || false, |reader| {
+            reader.atspi = None;
+            reader.atspi().map(drop)
+        }).unwrap_or_else(|| Err(HandsError::new(Code::Timeout, "accessibility check timed out"))) {
             Ok(_) => Ok("Apps that expose accessibility can be read and used".to_string()),
             Err(e) => {
                 missing.push(json!({"grant": "accessibility", "message": e.message, "suggestion": e.suggestion}));
@@ -525,16 +536,32 @@ impl Engine {
             }
         };
         let windows = if self.backend.has_wm() {
-            match self.backend.windows() {
+            match read_until(self.probes(), deadline(1050), || false, |r| r.backend.check_windows())
+                .unwrap_or_else(|| Err("window check timed out".into())) {
                 Ok(_) => Ok(format!("{} lists its windows", self.backend.name())),
                 Err(e) => Err(format!("the window manager ({}) didn't answer: {e}", self.backend.name())),
             }
         } else {
             Err("this desktop doesn't list its windows, so only what apps expose through accessibility is seen".to_string())
         };
-        let rows: Vec<Value> = [("Apps", apps), ("Windows", windows), ("Screenshots", shot::available(&self.backend, self.mode()))]
+        let shots = read_until(self.probes(), deadline(1400), || false, |r| shot::available(&r.backend, r.mode()))
+            .unwrap_or_else(|| Err("screenshot check timed out".into()));
+        let rows: Vec<Value> = [("Apps", apps), ("Windows", windows), ("Screenshots", shots)]
             .into_iter()
-            .map(|(name, r)| json!({"name": name, "ok": r.is_ok(), "text": r.unwrap_or_else(|e| e)}))
+            .map(|(name, r)| {
+                let ok = r.is_ok();
+                let mut row = json!({"name": name, "ok": ok, "text": r.unwrap_or_else(|e| e)});
+                if name == "Windows" && !ok {
+                    row["reason"] = match &self.backend {
+                        Backend::Hyprland(_) => "hyprland_unavailable",
+                        Backend::AtspiOnly(d) if d.to_lowercase().contains("hyprland") => "hyprland_unavailable",
+                        Backend::AtspiOnly(d) if d == "IPC unavailable" => "ipc_unavailable",
+                        Backend::AtspiOnly(_) => "accessibility_only",
+                        _ => "ipc_unavailable",
+                    }.into();
+                }
+                row
+            })
             .collect();
         json!({"missing": missing, "grants": rows})
     }
