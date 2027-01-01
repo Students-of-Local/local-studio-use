@@ -307,7 +307,12 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 }
 
 export function runSetup(opts: { json?: boolean; command?: string } = {}): number {
-	const cmd = opts.command ?? COMMAND_NAME;
+	// A graphical client may have neither Node nor lsu on PATH. Keep each argument separate.
+	const source = process.platform === "linux" && !process.versions.bun && opts.command === undefined && process.argv[1];
+	const cmd = opts.command ?? (source ? process.execPath : COMMAND_NAME);
+	const argsFor = (browserOnly: boolean) => [
+		...(source ? [source] : []), "mcp", ...(browserOnly ? ["--tools", "browse"] : []),
+	];
 	const updated: string[] = [];
 	const skipped: string[] = [];
 
@@ -337,7 +342,7 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 				raw = raw.replace(tomlSectionPattern(legacy), "");
 			}
 			if (!hasCurrent) {
-				const args = browserOnly ? `["mcp", "--tools", "browse"]` : `["mcp"]`;
+				const args = JSON.stringify(argsFor(browserOnly));
 				const block = `\n[mcp_servers.${MCP_SERVER_NAME}]\ncommand = ${JSON.stringify(cmd)}\nargs = ${args}\n`;
 				raw = raw.trimEnd() + "\n" + block;
 			} else {
@@ -384,7 +389,7 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 			delete bucket[legacy];
 		}
 		if (!hasCurrent) {
-			const mcpArgs = browserOnly ? ["mcp", "--tools", "browse"] : ["mcp"];
+			const mcpArgs = argsFor(browserOnly);
 			if (target.key === "mcp") {
 				bucket[MCP_SERVER_NAME] = {
 					type: "local",
