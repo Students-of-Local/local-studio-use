@@ -555,6 +555,7 @@ impl Engine {
                     row["reason"] = match &self.backend {
                         Backend::Hyprland(_) => "hyprland_unavailable",
                         Backend::AtspiOnly(d) if d.to_lowercase().contains("hyprland") => "hyprland_unavailable",
+                        Backend::AtspiOnly(d) if d == "IPC unavailable" => "ipc_unavailable",
                         Backend::AtspiOnly(_) => "accessibility_only",
                         _ => "ipc_unavailable",
                     }.into();

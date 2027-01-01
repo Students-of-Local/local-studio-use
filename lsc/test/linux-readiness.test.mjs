@@ -58,12 +58,13 @@ test("Linux doctor and one live MCP session agree on each desktop capability and
 		[all, [{ grant: "Screenshots" }], "ready", /screenshots.*optional/i],
 		[all, [], "ready", /screenshots available/i],
 	]) {
-		writeFileSync(join(dir, "state"), JSON.stringify(grants ? { result: { grants, missing } } : { error: { code: -32601, message: "unsupported" } }));
+		writeFileSync(join(dir, "state"), JSON.stringify(grants ? { result: { grants, missing, program: { name: "Fixture", path: "/opt/fixture" } } } : { error: { code: -32601, message: "unsupported" } }));
 		const run = args => spawnSync(process.execPath, [cli, "doctor", ...args], { env, encoding: "utf8", timeout: 5000 });
 		const json = run(["--json"]), text = run([]);
 		const report = JSON.parse(json.stdout);
 		const ok = state === "ready" || state === "accessibility_only";
 		assert.equal(report.ok, ok);
+		if (grants) assert.deepEqual(report.computer.program, { name: "Fixture", path: "/opt/fixture" });
 		assert.equal(json.status, ok ? 0 : 1);
 		assert.equal(text.status, json.status);
 		assert.equal(report.readiness.state, state);

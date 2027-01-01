@@ -627,7 +627,7 @@ export class ComputerClient {
 	async grantReport(timeout = GRANTS_TIMEOUT_MS): Promise<GrantReport> {
 		try {
 			const res = (await this.request("hands/grants", {}, timeout)) as GrantReport;
-			if (process.platform === "linux" && !Array.isArray(res?.missing)) return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: [], incomplete: true };
+			if (process.platform === "linux" && !Array.isArray(res?.missing)) return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: [], program: res?.program, incomplete: true };
 			return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: Array.isArray(res?.missing) ? res.missing : [], program: res?.program };
 		} catch (err) {
 			if ((err as { code?: number }).code === NO_METHOD) return { grants: [], missing: [] };
