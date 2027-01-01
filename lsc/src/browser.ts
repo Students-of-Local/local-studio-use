@@ -962,6 +962,28 @@ export class ZeroExtPage {
 		}
 	}
 
+	/** Ask the compositor for a scaled viewport. Clip coordinates are relative to the document. */
+	async thumbnail(scale: number): Promise<string> {
+		let changed = false;
+		const off = this.cdp.onEvent((method, params) => {
+			if (method === "Page.frameNavigated" && !(params.frame as {parentId?: string}).parentId) changed = true;
+		});
+		try {
+			const { cssVisualViewport: view } = await this.cdp.send<{
+				cssVisualViewport: { pageX: number; pageY: number; scale: number };
+			}>("Page.getLayoutMetrics");
+			if (view.scale !== 1 || changed) throw new Error("Viewport changed");
+			const { data } = await this.cdp.send<{ data: string }>("Page.captureScreenshot", {
+				format: "png", captureBeyondViewport: false, optimizeForSpeed: true,
+				clip: { x: view.pageX, y: view.pageY, width: 1280, height: 800, scale },
+			});
+			if (changed) throw new Error("Document changed");
+			return data;
+		} finally {
+			off();
+		}
+	}
+
 	/** Captures PNG screenshot, optionally overlaying Local Studio cobalt Set-of-Marks badges cleanly. */
 	async screenshot(opts: { annotate?: boolean; path?: string; fullPage?: boolean } = {}): Promise<{ base64: string; path?: string; marks?: number }> {
 		let marks = 0;
@@ -1037,6 +1059,7 @@ export class ZeroExtBrowser {
 
 	private starting?: Promise<CdpConnection>;
 	private connected?: CdpConnection;
+	private contextId?: string;
 	private cleaning?: Promise<void>;
 	private spawned?: ChildProcess;
 	private profileDir?: string;
@@ -1101,6 +1124,14 @@ export class ZeroExtBrowser {
 			throw new Error("Browser exited during startup");
 		}
 		const connection = this.connected;
+		// Linux Ardia's default context embeds targets in its shell, where hidden views
+		// can stop painting. One disposable context keeps all of this session's tabs together.
+		if (process.platform === "linux" && [LINUX_ARDIA, "/usr/bin/ardia", "/usr/lib/ardia/ardia-launch"].includes(executable)) {
+			const { browserContextId } = await connection.send<{ browserContextId: string }>(
+				"Target.createBrowserContext", { disposeOnDetach: true });
+			if (!browserContextId) throw new Error("Ardia did not create a private browser context");
+			this.contextId = browserContextId;
+		}
 		connection.onEvent((method, params, sessionId) => {
 			if (method !== "Target.detachedFromTarget" && method !== "Target.targetCrashed") return;
 			const sid = typeof params.sessionId === "string" ? params.sessionId : sessionId;
@@ -1134,7 +1165,12 @@ export class ZeroExtBrowser {
 			throw error;
 		}));
 		signal?.throwIfAborted();
-		const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", background: true });
+		// A hidden Linux tab can stop receiving compositor frames after the first capture.
+		// Keep a headless surface per persistent target. Temporary reads need no preview.
+		const surface = process.platform === "linux" && !temporary ? { newWindow: true } : {};
+		const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", {
+			url: "about:blank", background: true, browserContextId: this.contextId, ...surface,
+		});
 		let closing: Promise<void> | undefined;
 		const close = (): Promise<void> => closing ??= cdp.send<{success:boolean}>("Target.closeTarget", {targetId}).then(result => {
 			if (!result.success) throw new Error("Chromium refused to close tab");
@@ -1246,6 +1282,7 @@ export class ZeroExtBrowser {
 		return this.cleaning ??= this.release().finally(() => {
 			this.starting = undefined;
 			this.connected = undefined;
+			this.contextId = undefined;
 			this.spawned = undefined;
 			this.profileDir = undefined;
 			this.cleaning = undefined;
