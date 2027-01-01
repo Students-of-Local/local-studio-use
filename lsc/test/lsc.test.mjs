@@ -479,14 +479,15 @@ test("setup preserves refusals and custom configs, migrates default legacy entri
 	writeFileSync(gemini,JSON.stringify({mcpServers:{"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
 	// Default legacy pair migrates cleanly to local-studio-use
 	writeFileSync(pi,JSON.stringify({mcpServers:{"local-studio-computer":{command:"lsc",args:["mcp"]},"local-studio-browser":{command:"local-studio-browser",args:["mcp"]}}}));
+	const launch = process.platform === "linux" ? { command: process.execPath, args: [cliBin, "mcp"] } : { command: "lsu", args: ["mcp"] };
 	const before=[toml,json,omp].map(file=>readFileSync(file,"utf8"));
 	await runCli(["setup","--json"],{HOME:home,USERPROFILE:home});
 	assert.deepEqual([toml,json,omp].map(file=>readFileSync(file,"utf8")),before);
 	assert.deepEqual(JSON.parse(readFileSync(gemini, "utf8")).mcpServers, {
-		"local-studio-use": { command: "lsu", args: ["mcp", "--tools", "browse"] },
+		"local-studio-use": { ...launch, args: [...launch.args, "--tools", "browse"] },
 	});
 	assert.deepEqual(JSON.parse(readFileSync(pi, "utf8")).mcpServers, {
-		"local-studio-use": { command: "lsu", args: ["mcp"] },
+		"local-studio-use": launch,
 	});
 	// Plain default TOML migrates cleanly
 	writeFileSync(toml,"[mcp_servers.local-studio-computer]\ncommand = \"lsc\"\nargs = [\"mcp\"]\n");
