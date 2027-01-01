@@ -233,12 +233,22 @@ struct Event {
 }
 
 fn read_event_by(sock: &mut UnixStream, deadline: Instant) -> Result<Event, String> {
+    read_event(sock, deadline, false)
+}
+
+fn read_event(sock: &mut UnixStream, deadline: Instant, cancellable: bool) -> Result<Event, String> {
     // A slow partial header or body must not restart the capture budget.
     let mut read = |mut bytes: &mut [u8]| -> std::io::Result<()> {
         while !bytes.is_empty() {
             let left = deadline.checked_duration_since(Instant::now()).ok_or(std::io::ErrorKind::TimedOut)?;
-            sock.set_read_timeout(Some(left))?;
-            let n = sock.read(bytes)?;
+            if cancellable && crate::cancel::is_current_cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            sock.set_read_timeout(Some(if cancellable { left.min(IO_SLICE) } else { left }))?;
+            let n = match sock.read(bytes) {
+                Err(e) if cancellable && matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                result => result?,
+            };
             if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
             bytes = &mut bytes[n..];
         }
@@ -620,6 +630,7 @@ fn apply_transform(
 }
 
 /// Validates dimensions/bounds, allocates a memfd `ShmBuf`, and creates the `wl_shm_pool` + `wl_buffer`.
+#[allow(clippy::too_many_arguments)]
 fn alloc_capture_shm(
     sock: &mut UnixStream,
     pool_id: u32,
@@ -628,6 +639,7 @@ fn alloc_capture_shm(
     h: u32,
     stride: u32,
     fmt: u32,
+    deadline: Option<Instant>,
 ) -> Result<ShmBuf, String> {
     let min_stride = w
         .checked_mul(4)
@@ -651,13 +663,14 @@ fn alloc_capture_shm(
     let isize = i32::try_from(size).map_err(|_| "capture buffer size exceeds i32".to_string())?;
     let shm = ShmBuf::new(size)?;
     // wl_shm.create_pool(id=pool_id, fd, size)
+    if let Some(end) = deadline { before_send(sock, end)?; }
     send_fds(
         sock,
         &encode(4, 0, &[Arg::U(pool_id), Arg::I(isize)]),
         &[shm.fd.as_raw_fd()],
     )?;
     // wl_shm_pool.create_buffer(id=buf_id, offset=0, w, h, stride, format)
-    sock.write_all(&encode(
+    let create = encode(
         pool_id,
         0,
         &[
@@ -668,8 +681,11 @@ fn alloc_capture_shm(
             Arg::I(ist),
             Arg::U(fmt),
         ],
-    ))
-    .map_err(|e| format!("wayland send: {e}"))?;
+    );
+    match deadline {
+        Some(end) => send_by(sock, &create, end)?,
+        None => sock.write_all(&create).map_err(|e| format!("wayland send: {e}"))?,
+    }
     Ok(shm)
 }
 
@@ -788,7 +804,7 @@ fn capture_window_on(
             find_global(&globals, EXT_COPY_CAPTURE_MGR),
         ) {
             return match capture_ext(
-                &mut sock, shm_name, list_name, src_name, cap_name, app, title, None, deadline,
+                &mut sock, shm_name, list_name, src_name, cap_name, app, title, deadline,
             ) {
                 Ok(frame) => CaptureAttempt::Captured(frame),
                 Err(e) => CaptureAttempt::Failed(e),
@@ -809,39 +825,254 @@ pub fn peer(sock: &UnixStream) -> Result<(i32, u32), String> {
     Ok((cred.pid, cred.uid))
 }
 
-pub fn capture_stable(stable: &str, expected: (i32, u32)) -> Result<CapturedFrame, String> {
-    use std::os::unix::fs::FileTypeExt;
-    let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    let rt = crate::desktop::runtime_dir();
-    let display = if let Some(pin) = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty()) {
-        rt.join(pin)
-    } else {
-        // Do not probe an arbitrary compositor or fall through a stale explicit pin.
-        let mut found = None;
-        for item in std::fs::read_dir(rt).map_err(|e| e.to_string())? {
-            let entry = item.map_err(|e| e.to_string())?;
-            if entry.file_name().as_encoded_bytes().starts_with(b"wayland-")
-                && entry.file_type().map_err(|e| e.to_string())?.is_socket()
-                && found.replace(entry.path()).is_some() { return Err("Ambiguous Wayland display".into()); }
-        }
-        found.ok_or("No Wayland display")?
-    };
-    stable_on(&display, stable, expected, deadline)
+// A sheet keeps the foreign-toplevel list alive on the same connection as all
+// capture sources. A rejected event invalidates the entire operation.
+const IO_SLICE: Duration = Duration::from_millis(25);
+
+fn remaining(end: Instant) -> Result<Duration, String> {
+    if crate::cancel::is_current_cancelled() { return Err("Capture cancelled".into()); }
+    end.checked_duration_since(Instant::now()).ok_or_else(|| "Capture deadline exceeded".into())
 }
 
-fn stable_on(path: &Path, stable: &str, expected: (i32, u32), deadline: Instant) -> Result<CapturedFrame, String> {
-    use futures_util::future::{select, Either};
-    let connect = async_io::Async::<UnixStream>::connect(path);
-    let Either::Right((result, _)) = async_io::block_on(select(async_io::Timer::at(deadline), std::pin::pin!(connect)))
-        else { return Err("Wayland connect timeout".into()) };
-    let sock = result.and_then(|s| s.into_inner()).map_err(|e| e.to_string())?;
-    if peer(&sock)? != expected || stable.is_empty() { return Err("Wrong compositor or unknown identity".into()); }
-    sock.set_nonblocking(false).and_then(|_| sock.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now()))))
-        .map_err(|e| e.to_string())?;
-    let (mut sock, globals) = registry(sock, deadline)?;
-    let require = |name| find_global(&globals, name).map(|g| g.0).ok_or("Missing per-window capture protocol");
-    capture_ext(&mut sock, require(WL_SHM)?, require(EXT_TOPLEVEL_LIST)?, require(EXT_TOPLEVEL_SOURCE_MGR)?,
-        require(EXT_COPY_CAPTURE_MGR)?, "", "", Some(stable), deadline)
+fn before_send(sock: &UnixStream, end: Instant) -> Result<(), String> {
+    sock.set_write_timeout(Some(remaining(end)?.min(IO_SLICE))).map_err(|e| e.to_string())
+}
+
+fn send_by(sock: &mut UnixStream, mut bytes: &[u8], end: Instant) -> Result<(), String> {
+    while !bytes.is_empty() {
+        before_send(sock, end)?;
+        match sock.write(bytes) {
+            Ok(0) => return Err("Wayland connection closed".into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct LiveHandle {
+    identified: bool,
+    done: bool,
+    closed: bool,
+}
+
+pub struct SheetCapture {
+    sock: UnixStream,
+    globals: [u32; 4],
+    handles: HashMap<u32, LiveHandle>,
+    identities: HashMap<String, u32>,
+    selected: Vec<u32>,
+    next: u32,
+}
+
+impl SheetCapture {
+    pub fn open(expected: (i32, u32)) -> Result<Self, String> {
+        use std::os::unix::fs::FileTypeExt;
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let rt = crate::desktop::runtime_dir();
+        let display = if let Some(pin) = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty()) {
+            rt.join(pin)
+        } else {
+            // Do not probe an arbitrary compositor or fall through a stale explicit pin.
+            let mut found = None;
+            for item in std::fs::read_dir(rt).map_err(|e| e.to_string())? {
+                let entry = item.map_err(|e| e.to_string())?;
+                if entry.file_name().as_encoded_bytes().starts_with(b"wayland-")
+                    && entry.file_type().map_err(|e| e.to_string())?.is_socket()
+                    && found.replace(entry.path()).is_some() { return Err("Ambiguous Wayland display".into()); }
+            }
+            found.ok_or("No Wayland display")?
+        };
+        Self::open_on(&display, expected, deadline)
+    }
+
+    fn open_on(path: &Path, expected: (i32, u32), end: Instant) -> Result<Self, String> {
+        use futures_util::future::{select, Either};
+        let mut connect = std::pin::pin!(async_io::Async::<UnixStream>::connect(path));
+        let mut sock = loop {
+            let timer = async_io::Timer::after(remaining(end)?.min(IO_SLICE));
+            if let Either::Right((result, _)) = async_io::block_on(select(timer, connect.as_mut())) {
+                break result.and_then(|s| s.into_inner()).map_err(|e| e.to_string())?;
+            }
+        };
+        if peer(&sock)? != expected { return Err("Wrong compositor".into()); }
+        sock.set_nonblocking(false).map_err(|e| e.to_string())?;
+        let required = [WL_SHM, EXT_TOPLEVEL_LIST, EXT_TOPLEVEL_SOURCE_MGR, EXT_COPY_CAPTURE_MGR];
+        let mut globals = [0; 4];
+        let mut get = encode(1, 1, &[Arg::U(2)]);
+        get.extend(encode(1, 0, &[Arg::U(3)]));
+        send_by(&mut sock, &get, end)?;
+        loop {
+            let e = read_event(&mut sock, end, true)?;
+            match (e.obj, e.op) {
+                (1, 0) | (2, 1) => return Err("Wayland registry changed".into()),
+                (3, 0) => break,
+                (2, 0) => {
+                    let name = u32_at(&e.body, 0).ok_or("Missing global name")?;
+                    let (iface, off) = str_at(&e.body, 4).ok_or("Missing global interface")?;
+                    if let Some(i) = required.iter().position(|s| *s == iface) {
+                        if globals[i] != 0 || globals.contains(&name) || u32_at(&e.body, off).unwrap_or(0) == 0 {
+                            return Err("Invalid Wayland capture global".into());
+                        }
+                        globals[i] = name;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if globals.contains(&0) { return Err("Missing per-window capture protocol".into()); }
+        let mut bind = Vec::new();
+        for (i, iface) in required.iter().enumerate() {
+            bind.extend(encode(2, 0, &[Arg::U(globals[i]), Arg::S(iface), Arg::U(1), Arg::U(4 + i as u32)]));
+        }
+        send_by(&mut sock, &bind, end)?;
+        let mut session = Self {
+            sock, globals, handles: HashMap::new(), identities: HashMap::new(), selected: vec![], next: 8,
+        };
+        session.sync(end)?;
+        Ok(session)
+    }
+
+    // Handle all list traffic even while negotiating a frame for another window.
+    fn event(&mut self, end: Instant) -> Result<Event, String> {
+        let e = read_event(&mut self.sock, end, true)?;
+        match (e.obj, e.op) {
+            (1, 0) | (5, 1) => return Err("Wayland capture inventory unavailable".into()),
+            (2, 1) if self.globals.contains(&u32_at(&e.body, 0).ok_or("Invalid global removal")?) =>
+                return Err("Capture protocol removed".into()),
+            (5, 0) => {
+                let id = u32_at(&e.body, 0).ok_or("Missing toplevel object")?;
+                if id < 0xff00_0000 || self.handles.len() >= 16384 || self.handles.insert(id, LiveHandle::default()).is_some() {
+                    return Err("Invalid or duplicate toplevel object".into());
+                }
+            }
+            (obj, op) if obj >= 0xff00_0000 => {
+                let h = self.handles.get_mut(&obj).ok_or("Unknown toplevel")?;
+                if h.closed { return Err("Event for closed toplevel".into()); }
+                match op {
+                    0 if self.selected.contains(&obj) => return Err("Selected window closed".into()),
+                    0 => h.closed = true,
+                    1 if h.identified => h.done = true,
+                    2 | 3 => h.done = false,
+                    4 if !h.identified => {
+                        let (id, off) = str_at(&e.body, 0).ok_or("Missing identifier")?;
+                        if id.is_empty() || id.len() > 32 || !id.is_ascii() || off != e.body.len()
+                            || e.body.get(4 + id.len()) != Some(&0) || self.identities.insert(id, obj).is_some() {
+                            return Err("Malformed or duplicate window identifier".into());
+                        }
+                        h.identified = true;
+                    }
+                    _ => return Err("Incomplete or changed window identity".into()),
+                }
+            }
+            _ => {}
+        }
+        Ok(e)
+    }
+
+    fn complete(&self) -> bool {
+        self.handles.values().all(|h| h.closed || h.done)
+    }
+
+    fn sync(&mut self, end: Instant) -> Result<(), String> {
+        let callback = self.next;
+        self.next += 1;
+        send_by(&mut self.sock, &encode(1, 0, &[Arg::U(callback)]), end)?;
+        let mut synced = false;
+        while !synced || !self.complete() {
+            let e = self.event(end)?;
+            synced |= (e.obj, e.op) == (callback, 0);
+        }
+        remaining(end)?;
+        Ok(())
+    }
+
+    pub fn supports(&self, stable: &str) -> bool {
+        self.identities.get(stable).is_some_and(|obj| {
+            let h = &self.handles[obj];
+            !h.closed && h.done
+        })
+    }
+
+    pub fn prepare(&mut self, stable: &[&str]) -> Result<(), String> {
+        if !self.selected.is_empty() || !(2..=4).contains(&stable.len()) { return Err("Invalid selection".into()); }
+        let mut selected = Vec::new();
+        for id in stable {
+            if !self.supports(id) || selected.contains(&self.identities[*id]) {
+                return Err("Missing or duplicate selected window".into());
+            }
+            selected.push(self.identities[*id]);
+        }
+        self.selected = selected;
+        self.verify()
+    }
+
+    pub fn verify(&mut self) -> Result<(), String> {
+        self.sync(Instant::now() + CAPTURE_TIMEOUT)
+    }
+
+    pub fn capture(&mut self, stable: &str) -> Result<CapturedFrame, String> {
+        self.capture_by(stable, Instant::now() + CAPTURE_TIMEOUT)
+    }
+
+    fn capture_by(&mut self, stable: &str, end: Instant) -> Result<CapturedFrame, String> {
+        self.sync(end)?;
+        let handle = *self.identities.get(stable).ok_or("Missing selected window")?;
+        if !self.selected.contains(&handle) || !self.supports(stable) { return Err("Unverified window".into()); }
+        let src = self.next;
+        self.next += 5;
+        let (session, pool, buf, frame) = (src + 1, src + 2, src + 3, src + 4);
+        let mut request = encode(6, 0, &[Arg::U(src), Arg::U(handle)]);
+        request.extend(encode(7, 0, &[Arg::U(session), Arg::U(src), Arg::U(0)]));
+        send_by(&mut self.sock, &request, end)?;
+        let mut dims = None;
+        let mut formats = Vec::new();
+        loop {
+            let e = self.event(end)?;
+            if e.obj != session { continue; }
+            match e.op {
+                0 => dims = u32_at(&e.body, 0).zip(u32_at(&e.body, 4)),
+                1 => formats.push(u32_at(&e.body, 0).ok_or("Missing format")?),
+                4 => break,
+                5 => return Err("Capture session stopped".into()),
+                _ => {}
+            }
+        }
+        if !self.complete() { return Err("Unresolved window during capture".into()); }
+        let (w, h) = dims.ok_or("Missing capture dimensions")?;
+        let fmt = pick_shm_format(&formats).ok_or("Unsupported pixel format")?;
+        let stride = w.checked_mul(4).ok_or("Capture stride overflow")?;
+        let shm = alloc_capture_shm(&mut self.sock, pool, buf, w, h, stride, fmt, Some(end))?;
+        let mut out = encode(session, 0, &[Arg::U(frame)]);
+        out.extend(encode(frame, 1, &[Arg::U(buf)]));
+        out.extend(encode(frame, 2, &[Arg::I(0), Arg::I(0), Arg::U(w), Arg::U(h)]));
+        out.extend(encode(frame, 3, &[]));
+        send_by(&mut self.sock, &out, end)?;
+        let mut transform = 0;
+        loop {
+            let e = self.event(end)?;
+            match (e.obj, e.op) {
+                (o, 0) if o == frame => transform = u32_at(&e.body, 0).ok_or("Invalid transform")?,
+                (o, 3) if o == frame => break,
+                (o, 4) if o == frame => return Err("Window capture failed".into()),
+                (o, 5) if o == session => return Err("Capture session stopped".into()),
+                _ => {}
+            }
+        }
+        if !self.complete() { return Err("Unresolved window during capture".into()); }
+        let mut bye = encode(frame, 0, &[]);
+        bye.extend(encode(buf, 0, &[]));
+        bye.extend(encode(pool, 1, &[]));
+        bye.extend(encode(session, 1, &[]));
+        bye.extend(encode(src, 0, &[]));
+        send_by(&mut self.sock, &bye, end)?;
+        let rgba = shm_to_rgba(shm.as_slice(), w, h, stride, fmt, false)?;
+        let (w, h, rgba) = apply_transform(rgba, w, h, transform)?;
+        remaining(end)?;
+        Ok(CapturedFrame { w, h, rgba })
+    }
 }
 
 fn capture_hyprland(
@@ -919,7 +1150,7 @@ fn capture_hyprland(
         .find(|&(f, _, _, _)| f == best_fmt)
         .unwrap();
 
-    let shm = alloc_capture_shm(sock, 7, 8, w, h, stride, fmt)?;
+    let shm = alloc_capture_shm(sock, 7, 8, w, h, stride, fmt, None)?;
     // frame.copy(buffer=8, ignore_damage=1)
     sock.write_all(&encode(6, 0, &[Arg::U(8), Arg::I(1)]))
         .map_err(|e| format!("wayland send: {e}"))?;
@@ -961,7 +1192,6 @@ fn capture_ext(
     cap_name: u32,
     app: &str,
     title: &str,
-    stable: Option<&str>,
     deadline: Instant,
 ) -> Result<CapturedFrame, String> {
     let mut out = encode(
@@ -1004,11 +1234,6 @@ fn capture_ext(
     sock.write_all(&out)
         .map_err(|e| format!("wayland send: {e}"))?;
 
-    let mut selected = None;
-    let mut done = false;
-    let mut synced = false;
-    let mut identifiers = std::collections::HashSet::new();
-    let mut identified = std::collections::HashSet::new();
     let mut handles: HashMap<u32, ForeignToplevel> = HashMap::new();
     loop {
         let e = read_event_by(sock, deadline)?;
@@ -1020,7 +1245,6 @@ fn capture_ext(
             }
             (5, 0) => {
                 if let Some(id) = u32_at(&e.body, 0) {
-                    if stable.is_some() && handles.contains_key(&id) { return Err("Duplicate object".into()); }
                     handles.insert(
                         id,
                         ForeignToplevel {
@@ -1030,26 +1254,17 @@ fn capture_ext(
                     );
                 }
             }
-            (8, 0) => synced = true,
+            (8, 0) => break,
             (obj, op) => {
                 if let Some(h) = handles.get_mut(&obj) {
                     match op {
                         0 => h.closed = true,
-                        1 if selected == Some(obj) => done = true,
-                        4 if stable.is_some() => {
-                            let (id, end) = str_at(&e.body, 0).ok_or("Invalid stable identifier")?;
-                            if end != e.body.len() || e.body.get(4+id.len()) != Some(&0) ||
-                                id.is_empty() || id.len() > 32 || !identified.insert(obj) || !identifiers.insert(id.clone()) {
-                                return Err("Missing or duplicate stable identifier".into());
-                            }
-                            if stable == Some(id.as_str()) { selected = Some(obj); }
-                        }
-                        2 if stable.is_none() => {
+                        2 => {
                             if let Some((t, _)) = str_at(&e.body, 0) {
                                 h.title = t;
                             }
                         }
-                        3 if stable.is_none() => {
+                        3 => {
                             if let Some((a, _)) = str_at(&e.body, 0) {
                                 h.app_id = a;
                             }
@@ -1059,20 +1274,13 @@ fn capture_ext(
                 }
             }
         }
-        if selected.is_some_and(|id| handles[&id].closed) { return Err("Selected window closed".into()); }
-        if synced && (selected.is_none() || done) { break; }
     }
 
-    if stable.is_some() && handles.values().any(|h| !h.closed && !identified.contains(&h.id)) {
-        return Err("Missing window identifier".into());
-    }
-    let handle_id = match stable {
-        Some(_) => selected.ok_or("Missing stable window")?,
-        None => match_toplevel(&handles.into_values().collect::<Vec<_>>(), app, title)?,
-    };
+    let list: Vec<ForeignToplevel> = handles.into_values().collect();
+    let handle_id = match_toplevel(&list, app, title)?;
 
-    // For exact captures, keep listening for closure of this object through frame.ready.
-    let mut out = if stable.is_none() { encode(5, 0, &[]) } else { vec![] };
+    // Stop further toplevel list events (opcode 0), then create_source(9, handle_id) and create_session(10, 9, 0).
+    let mut out = encode(5, 0, &[]);
     out.extend(encode(6, 0, &[Arg::U(9), Arg::U(handle_id)]));
     out.extend(encode(7, 0, &[Arg::U(10), Arg::U(9), Arg::U(0)]));
     sock.write_all(&out)
@@ -1083,7 +1291,6 @@ fn capture_ext(
     loop {
         let e = read_event_by(sock, deadline)?;
         match (e.obj, e.op) {
-            (id, 0) if Some(id) == selected => return Err("Window closed during capture".into()),
             (1, 0) => {
                 let code = u32_at(&e.body, 4).unwrap_or(0);
                 let text = str_at(&e.body, 8).map(|(s, _)| s).unwrap_or_default();
@@ -1121,7 +1328,7 @@ fn capture_ext(
         let frame_id = next_id + 2;
         next_id += 3;
 
-        let shm = alloc_capture_shm(sock, pool_id, buf_id, w, h, stride, fmt)?;
+        let shm = alloc_capture_shm(sock, pool_id, buf_id, w, h, stride, fmt, None)?;
         let iw = i32::try_from(w).map_err(|_| "capture width exceeds i32".to_string())?;
         let ih = i32::try_from(h).map_err(|_| "capture height exceeds i32".to_string())?;
         // create_frame(frame_id), attach_buffer(buf_id), damage_buffer(0,0,w,h), capture()
@@ -1142,7 +1349,6 @@ fn capture_ext(
         loop {
             let e = read_event_by(sock, deadline)?;
             match (e.obj, e.op) {
-                (id, 0) if Some(id) == selected => return Err("Window closed during capture".into()),
                 (1, 0) => {
                     let code = u32_at(&e.body, 4).unwrap_or(0);
                     let text = str_at(&e.body, 8).map(|(s, _)| s).unwrap_or_default();
@@ -1176,7 +1382,7 @@ fn capture_ext(
                 (o, 3) if o == frame_id => break, // ready
                 (o, 4) if o == frame_id => {
                     let reason = u32_at(&e.body, 0).unwrap_or(0);
-                    if stable.is_none() && reason == EXT_FAIL_BUFFER_CONSTRAINTS && attempt == 0 {
+                    if reason == EXT_FAIL_BUFFER_CONSTRAINTS && attempt == 0 {
                         // buffer_constraints: destroy old frame/buffer/pool, wait for session.done if not yet
                         // committed, then retry with the updated session constraints.
                         let mut cleanup = encode(frame_id, 0, &[]);
@@ -1256,7 +1462,7 @@ fn capture_ext(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TempSock {
@@ -1561,60 +1767,152 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn stable_capture_binds_only_the_completed_live_object_and_never_retries() {
-        for case in ["peer", "missing", "duplicate", "closed", "stall", "lost", "oversize", "retry", "ok"] {
-            let (guard, listener) = TempSock::bind("stable");
-            let server = std::thread::spawn(move || {
-                let (mut s, _) = listener.accept().unwrap();
-                s.set_read_timeout(Some(CAPTURE_TIMEOUT)).unwrap();
-                let eof = |mut s: &UnixStream| assert!(matches!(s.read(&mut [0]).map_err(|e| e.kind()),
-                    Ok(0) | Err(std::io::ErrorKind::ConnectionReset)), "{case}");
-                if case == "peer" { return eof(&s); }
-                for _ in 0..2 { recv_with_fds(&s); }
-                let globals = [WL_SHM, EXT_TOPLEVEL_LIST, EXT_TOPLEVEL_SOURCE_MGR, EXT_COPY_CAPTURE_MGR, HYPR_EXPORT_MGR];
-                for (index, iface) in globals.iter().enumerate() {
-                    s.write_all(&encode(2, 0, &[Arg::U(index as u32 + 1), Arg::S(iface), Arg::U(1)])).unwrap();
-                }
-                s.write_all(&encode(3, 0, &[Arg::U(1)])).unwrap();
-                for _ in 0..5 { recv_with_fds(&s); }
-                // A transient second window with the same low address bits cannot redirect the stable selection.
-                let (target, other) = (0xff000001, 0xff000002);
-                let mut events = encode(5, 0, &[Arg::U(other)]);
-                events.extend(encode(other, 4, &[Arg::S(if case == "duplicate" { "a" } else { "b" })]));
-                events.extend(encode(other, 1, &[]));
-                events.extend(encode(5, 0, &[Arg::U(target)]));
-                if case != "missing" { events.extend(encode(target, 4, &[Arg::S("a")])); }
-                if case == "closed" { events.extend(encode(target, 0, &[])); }
-                events.extend(encode(8, 0, &[Arg::U(2)]));
-                s.write_all(&events).unwrap();
-                if matches!(case, "missing" | "duplicate" | "closed" | "stall") { return eof(&s); }
-                s.write_all(&encode(target, 1, &[])).unwrap(); // done after registry sync
-                let src = recv_with_fds(&s).0;
-                assert_eq!((src.obj, src.op, u32_at(&src.body, 4)), (6, 0, Some(target)));
-                recv_with_fds(&s);
-                let mut dims = encode(10, 0, &[Arg::U(if case=="oversize" { 33554433 } else { 1 }), Arg::U(1)]);
-                dims.extend(encode(10, 1, &[Arg::U(WL_SHM_XRGB8888)]));
-                dims.extend(encode(10, 4, &[]));
-                s.write_all(&dims).unwrap();
-                if case == "oversize" { return eof(&s); }
-                let (_, fds) = recv_with_fds(&s);
-                for _ in 0..5 { recv_with_fds(&s); }
-                let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
-                f.write_all(&[1, 2, 3, 0]).unwrap();
-                if case == "lost" { s.write_all(&encode(target, 0, &[])).unwrap(); }
-                if case == "retry" { s.write_all(&encode(13, 4, &[Arg::U(1)])).unwrap(); return eof(&s); }
-                let _ = s.write_all(&encode(13, 3, &[]));
-            });
-            let expected = (std::process::id() as i32 + i32::from(case == "peer"), unsafe { libc::getuid() });
-            let start = Instant::now();
-            let budget = if case == "stall" { Duration::from_millis(200) } else { CAPTURE_TIMEOUT };
-            let frame = stable_on(&guard.path, "a", expected, start + budget);
-            if case == "ok" { assert_eq!(frame.unwrap().rgba, [3, 2, 1, 255]); }
-            else { assert!(frame.is_err(), "{case}"); }
-            if case == "stall" { assert!(start.elapsed() < Duration::from_secs(2)); }
-            server.join().unwrap();
+    const FIRST: u32 = 0xff000001;
+    const SECOND: u32 = 0xff000002;
+
+    fn expect_sync(s: &mut UnixStream, mut pending: Vec<u8>) {
+        let request = recv_with_fds(s).0;
+        assert_eq!((request.obj, request.op), (1, 0));
+        pending.extend(encode(u32_at(&request.body, 0).unwrap(), 0, &[Arg::U(1)]));
+        s.write_all(&pending).unwrap();
+    }
+
+    pub(crate) fn serve_sheet(mut s: UnixStream, case: &str) {
+        s.set_read_timeout(Some(CAPTURE_TIMEOUT)).unwrap();
+        let eof = |mut s: &UnixStream| assert!(matches!(s.read(&mut [0]).map_err(|e| e.kind()),
+            Ok(0) | Err(std::io::ErrorKind::ConnectionReset)), "unexpected request for {case}");
+        if case == "peer" { return eof(&s); }
+        recv_with_fds(&s);
+        let mut registry = Vec::new();
+        let globals = [WL_SHM, EXT_TOPLEVEL_LIST, EXT_TOPLEVEL_SOURCE_MGR, EXT_COPY_CAPTURE_MGR, HYPR_EXPORT_MGR];
+        for (i, iface) in globals.iter().enumerate() {
+            if case == "unsupported" && *iface == EXT_TOPLEVEL_SOURCE_MGR { continue; }
+            registry.extend(encode(2, 0, &[Arg::U(i as u32 + 1), Arg::S(iface), Arg::U(1)]));
         }
+        expect_sync(&mut s, registry);
+        if case == "unsupported" { return eof(&s); }
+        for _ in 0..4 { recv_with_fds(&s); }
+        let mut list = encode(5, 0, &[Arg::U(FIRST)]);
+        list.extend(encode(FIRST, 4, &[Arg::S("a")]));
+        list.extend(encode(FIRST, 1, &[]));
+        if case != "missing" { list.extend(encode(5, 0, &[Arg::U(SECOND)])); }
+        if case == "collision" {
+            list.extend(encode(5, 0, &[Arg::U(SECOND + 1)]));
+            list.extend(encode(SECOND + 1, 4, &[Arg::S("c")]));
+            list.extend(encode(SECOND + 1, 1, &[]));
+        }
+        expect_sync(&mut s, list); // The second identifier and done arrive after sync.
+        if case == "missing" { return eof(&s); }
+        let mut late = encode(SECOND, 4, &[Arg::S(if case == "duplicate" { "a" } else { "b" })]);
+        if case == "closed" { late.extend(encode(SECOND, 0, &[])); }
+        if !matches!(case, "stall" | "cancel" | "closed") { late.extend(encode(SECOND, 1, &[])); }
+        s.write_all(&late).unwrap();
+        if case == "cancel" {
+            crate::cancel::cancel(None);
+            let _ = s.write_all(&encode(SECOND, 1, &[]));
+        }
+        if matches!(case, "list" | "stall" | "cancel" | "duplicate" | "closed") { return eof(&s); }
+        expect_sync(&mut s, vec![]); // preflight both objects before the first export
+        for (i, handle) in [FIRST, SECOND].into_iter().enumerate() {
+            expect_sync(&mut s, vec![]);
+            let source = recv_with_fds(&s).0;
+            assert_eq!((source.obj, source.op, u32_at(&source.body, 4)), (6, 0, Some(handle)));
+            let session = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
+            let width = match case { "oversize" => 33554433, "overflow" => u32::MAX, _ => 1 };
+            let mut dims = encode(session, 0, &[Arg::U(width), Arg::U(1)]);
+            dims.extend(encode(session, 1, &[Arg::U(WL_SHM_XRGB8888)]));
+            dims.extend(encode(session, 4, &[]));
+            s.write_all(&dims).unwrap();
+            if matches!(case, "oversize" | "overflow") { return eof(&s); }
+            let (_, fds) = recv_with_fds(&s);
+            recv_with_fds(&s);
+            let frame = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
+            for _ in 0..3 { recv_with_fds(&s); }
+            let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
+            f.write_all(&[1, 2, i as u8 + 3, 0]).unwrap();
+            if case == "frame_stall" { return eof(&s); }
+            if case == "cancel_frame" { crate::cancel::cancel(None); return eof(&s); }
+            if case == "retry" { s.write_all(&encode(frame, 4, &[Arg::U(1)])).unwrap(); return eof(&s); }
+            let mut ready = Vec::new();
+            if i == 1 {
+                match case {
+                    "lost" => ready.extend(encode(FIRST, 0, &[])),
+                    "changed" => ready.extend(encode(FIRST, 4, &[Arg::S("new")])),
+                    "reannounced" => ready.extend(encode(5, 0, &[Arg::U(FIRST)])),
+                    "unresolved" | "transient" => {
+                        ready.extend(encode(5, 0, &[Arg::U(SECOND + 1)]));
+                        if case == "transient" {
+                            ready.extend(encode(SECOND + 1, 4, &[Arg::S("a")]));
+                            ready.extend(encode(SECOND + 1, 0, &[]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let reject = !ready.is_empty();
+            ready.extend(encode(frame, 3, &[]));
+            s.write_all(&ready).unwrap();
+            if reject { return eof(&s); }
+            for _ in 0..5 { recv_with_fds(&s); } // release frame, buffer, pool, session and source
+        }
+        if case == "revoke" { return eof(&s); }
+        let pending = match case {
+            "release" => encode(FIRST, 0, &[]),
+            "collision" => encode(SECOND + 1, 0, &[]),
+            _ => vec![],
+        };
+        expect_sync(&mut s, pending);
+    }
+
+    fn run_sheet_case(case: &'static str) {
+        let (guard, listener) = TempSock::bind("stable");
+        let server = std::thread::spawn(move || serve_sheet(listener.accept().unwrap().0, case));
+        let expected = (std::process::id() as i32 + i32::from(case == "peer"), unsafe { libc::getuid() });
+        let start = Instant::now();
+        let budget = if case.ends_with("stall") { Duration::from_millis(200) } else { CAPTURE_TIMEOUT };
+        let result = (|| {
+            let mut session = SheetCapture::open_on(&guard.path, expected, start + budget)?;
+            session.prepare(&["a", "b"])?;
+            for (i, stable) in ["a", "b"].into_iter().enumerate() {
+                let frame = session.capture_by(stable, Instant::now() + budget)?;
+                assert_eq!(frame.rgba, [i as u8 + 3, 2, 1, 255]);
+            }
+            session.verify()
+        })();
+        assert_eq!(result.is_ok(), case == "ok", "{case}: {result:?}");
+        if budget < CAPTURE_TIMEOUT || case.starts_with("cancel") { assert!(start.elapsed() < Duration::from_secs(2)); }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sheet_keeps_exact_objects_live_until_final_sync() {
+        for case in ["peer", "unsupported", "missing", "duplicate", "closed", "stall", "frame_stall",
+                     "transient", "unresolved", "changed", "reannounced", "oversize", "overflow", "retry", "lost", "release", "ok"] {
+            run_sheet_case(case);
+        }
+    }
+
+    #[test]
+    fn sheet_cancellation_and_blocked_write_are_bounded() {
+        if std::env::var_os("LSC_SHEET_CANCEL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wl::tests::sheet_cancellation_and_blocked_write_are_bounded"])
+                .env("LSC_SHEET_CANCEL_CHILD", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        for case in ["cancel", "cancel_frame"] {
+            let ticket = crate::cancel::register(&serde_json::json!(1));
+            ticket.begin();
+            run_sheet_case(case);
+        }
+        let (mut tx, _rx) = UnixStream::pair().unwrap();
+        tx.set_nonblocking(true).unwrap();
+        while tx.write(&[0; 8192]).is_ok() {}
+        tx.set_nonblocking(false).unwrap();
+        let start = Instant::now();
+        assert!(send_by(&mut tx, &[1], start + Duration::from_millis(80)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

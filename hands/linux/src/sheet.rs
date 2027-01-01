@@ -16,7 +16,7 @@ impl Sheet {
         Self { canvas, count, tiles: Vec::new() }
     }
 
-    pub fn push(&mut self, image: Image, id: i64) {
+    pub fn push(&mut self, image: &Image, id: i64) {
         let i = self.tiles.len();
         let (w, h) = (image.w, image.h);
         if i >= self.count || self.count > 4 || w == 0 || h == 0 || image.rgba.len() > 128 << 20
@@ -28,7 +28,8 @@ impl Sheet {
         // Each 800 x 600 cell leaves a 12px margin and a 36px number band.
         let long = w.max(h) as u64;
         let fit = (776 * long / w as u64).min(540 * long / h as u64);
-        let frame = if fit < long { shot::fit(&image, fit as u32) } else { image };
+        let fitted;
+        let frame = if fit < long { fitted = shot::fit(image, fit as u32); &fitted } else { image };
         let (width, height) = (frame.w, frame.h);
         let left = if self.count == 3 && i == 2 { 400 } else { (i % 2) as u32 * 800 };
         let x = left + (800 - width) / 2;
@@ -70,7 +71,7 @@ fn ordered_viewports_preserve_all_corners_and_keep_numbers_outside() {
         for (x, y, c) in [(0, 0, 1), (w - 8, 0, 2), (0, h - 8, 3), (w - 8, h - 8, 4)] {
             fill_rect(&mut image, x as i32, y as i32, 8, 8, [id, c, 0, 255]);
         }
-        sheet.push(image, id as i64);
+        sheet.push(&image, id as i64);
     }
     let (png, tiles) = sheet.finish().unwrap();
     let out = shot::decode(&png).unwrap();

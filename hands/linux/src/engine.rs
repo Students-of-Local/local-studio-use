@@ -95,6 +95,25 @@ fn read_until<T: Send + 'static>(
 struct Selection { id: i64, pid: u32, peer: (i32,u32), stable: String }
 
 impl Selection {
+    fn candidates<'a>(windows: impl Iterator<Item=&'a WmWindow>) -> HashMap<i64, Self> {
+        let mut by_id = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut seen_keys = HashSet::new();
+        let mut ambiguous = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for w in windows {
+            if !seen.insert(w.id) { duplicates.insert(w.id); }
+            if let Some((_, stable)) = &w.capture {
+                if !seen_keys.insert(stable) { ambiguous.insert(stable.clone()); }
+            }
+            if let Some(row) = Self::from(w) {
+                by_id.insert(w.id, row);
+            }
+        }
+        by_id.retain(|id, row| !duplicates.contains(id) && !ambiguous.contains(&row.stable));
+        by_id
+    }
+
     fn from(w: &WmWindow) -> Option<Self> {
         let (peer, stable) = w.capture.clone()?;
         (w.pid > 0 && (1..=9_007_199_254_740_991).contains(&w.id))
@@ -1081,23 +1100,30 @@ impl Engine {
         if selected.iter().map(|s| s.id).collect::<HashSet<_>>().len() != selected.len() {
             return Err(bad("Choose 2 to 4 distinct sheet_key values from windows."));
         }
-        Self::render_sheet(&selected, || !self.connector && self.mode() == Mode::Full && !cancel::is_current_cancelled(),
-            || self.backend.windows(), crate::wl::capture_stable)
+        let allowed = || !self.connector && self.mode() == Mode::Full && !cancel::is_current_cancelled();
+        let peer = selected[0].peer;
+        if !allowed() || selected.iter().any(|w| w.peer != peer) { return Err(unavailable()); }
+        let mut session = crate::wl::SheetCapture::open(peer).map_err(|_| unavailable())?;
+        let keys: Vec<_> = selected.iter().map(|w| w.stable.as_str()).collect();
+        session.prepare(&keys).map_err(|_| unavailable())?;
+        let result = Self::render_sheet(&selected, allowed, || self.backend.sheet_windows(),
+            |stable| session.capture(stable).map(|f| shot::Image { w: f.w, h: f.h, rgba: f.rgba }))?;
+        // A handle can close after its own frame, including during encoding or IPC.
+        session.verify().map_err(|_| unavailable())?;
+        if !allowed() { return Err(unavailable()); }
+        Ok(result)
     }
 
-    fn render_sheet(selected: &[&Selection], allowed: impl Fn() -> bool,
+    fn render_sheet<F: std::borrow::Borrow<shot::Image>>(selected: &[&Selection], allowed: impl Fn() -> bool,
         mut inventory: impl FnMut() -> Result<Vec<WmWindow>, String>,
-        mut capture: impl FnMut(&str, (i32,u32)) -> Result<crate::wl::CapturedFrame, String>) -> HResult<Out> {
+        mut capture: impl FnMut(&str) -> Result<F, String>) -> HResult<Out> {
         let unavailable = || not_supported("No verified window previews. Refresh windows or use snapshot.");
         let mut verify = || -> HResult<()> {
             if !allowed() { return Err(unavailable()); }
             let current = inventory().map_err(|_| unavailable())?;
-            for target in selected {
-                let mut matching = current.iter().filter(|w| w.id == target.id ||
-                    w.capture.as_ref().is_some_and(|(_, key)| key == &target.stable));
-                if matching.next().and_then(Selection::from).as_ref() != Some(*target) || matching.next().is_some() {
-                    return Err(unavailable());
-                }
+            let live = Selection::candidates(current.iter());
+            if selected.iter().any(|target| live.get(&target.id) != Some(*target)) {
+                return Err(unavailable());
             }
             Ok(())
         };
@@ -1105,8 +1131,8 @@ impl Engine {
         let mut sheet = crate::sheet::Sheet::new(selected.len());
         for target in selected {
             if !allowed() { return Err(unavailable()); }
-            let f = capture(&target.stable, target.peer).map_err(|_| unavailable())?;
-            sheet.push(shot::Image { w:f.w, h:f.h, rgba:f.rgba }, target.id);
+            let frame = capture(&target.stable).map_err(|_| unavailable())?;
+            sheet.push(frame.borrow(), target.id);
         }
         if !allowed() { return Err(unavailable()); }
         let (png, tiles) = sheet.finish().map_err(engine_err)?;
@@ -1122,6 +1148,14 @@ impl Engine {
         let mode = self.mode();
         let all = self.all_windows()?;
         let mut selections = HashMap::new();
+        let mut candidates = if !self.connector && mode == Mode::Full {
+            Selection::candidates(all.iter().map(|w| &w.wm))
+        } else { HashMap::new() };
+        if let Some(first) = candidates.values().next() {
+            let peer = first.peer;
+            let session = crate::wl::SheetCapture::open(peer).ok();
+            candidates.retain(|_, w| w.peer == peer && session.as_ref().is_some_and(|s| s.supports(&w.stable)));
+        }
         let generation = snapshot_id(self.seq);
         self.seq += 1;
         let list: Vec<Value> = all
@@ -1129,12 +1163,10 @@ impl Engine {
             .filter(|w| self.allowed(w, mode))
             .map(|w| {
                 let mut v = json!({"id": w.wm.id, "app": w.wm.app, "pid": w.wm.pid, "title": w.wm.title, "kind": w.kind, "scope": w.scope, "accessible": w.frame.is_some(), "visible": w.wm.visible});
-                if !self.connector && mode == Mode::Full {
-                    if let Some(selection) = Selection::from(&w.wm) {
-                        let key = format!("{generation}-{}-{}", self.seq, selections.len());
-                        v["sheet_key"] = json!(key);
-                        selections.insert(key, selection);
-                    }
+                if let Some(selection) = candidates.remove(&w.wm.id) {
+                    let key = format!("{generation}-{}-{}", self.seq, selections.len());
+                    v["sheet_key"] = json!(key);
+                    selections.insert(key, selection);
                 }
                 if let Some(ws) = &w.wm.workspace {
                     v["workspace"] = json!(ws);
@@ -3666,6 +3698,49 @@ mod tests {
     }
 
     #[test]
+    fn sheet_releases_each_source_before_the_next_capture_even_on_late_failure() {
+        let windows = [4, 2, 1, 3].map(|n| WmWindow {
+            id: (n << 32) | 0x1234, pid: 12, capture: Some(((9, 10), n.to_string())),
+            title: String::new(), app: String::new(), workspace: None,
+            visible: true, rect: None, focused: false, dialog: false,
+        });
+        let map = Selection::candidates(windows.iter());
+        let selected = windows.each_ref().map(|w| &map[&w.id]);
+        let mut ambiguous = windows.to_vec();
+        ambiguous[3].pid = 0;
+        ambiguous[3].capture = windows[1].capture.clone();
+        assert_eq!(Selection::candidates(ambiguous.iter()).len(), 2);
+        for case in ["ok", "failure", "revoked", "duplicate"] {
+            let n = std::cell::Cell::new(0);
+            let mut last = std::rc::Weak::new();
+            let result = Engine::render_sheet(&selected, || case != "revoked" || n.get() != 4, || {
+                let mut current = windows.to_vec();
+                if n.get() == 4 && case == "duplicate" { current.push(current[0].clone()); }
+                Ok(current)
+            }, |stable| {
+                assert!(last.upgrade().is_none(), "still retaining a prior source");
+                assert_eq!(selected[n.get()].stable, stable);
+                n.set(n.get() + 1);
+                if case == "failure" && n.get() == 4 { return Err("closed".into()); }
+                let frame = Rc::new(shot::Image { w: 800, h: 600, rgba: vec![n.get() as u8; 800 * 600 * 4] });
+                last = Rc::downgrade(&frame);
+                Ok(frame)
+            });
+            assert!(last.upgrade().is_none());
+            assert_eq!(n.get(), 4);
+            if case != "ok" { assert!(result.is_err(), "{case}"); continue; }
+            let out = result.unwrap();
+            assert_eq!(out.parts.len(), 1);
+            assert_eq!(out.parts[0]["mimeType"], "image/png");
+            let data = out.data.unwrap();
+            for (i, w) in windows.iter().enumerate() {
+                assert_eq!(data["tiles"][i]["window"], w.id);
+                assert_eq!(data["tiles"][i]["number"], i + 1);
+            }
+        }
+    }
+
+    #[test]
     fn sheet_never_releases_stale_or_partial_images() {
         let windows = || [1,2].map(|id| WmWindow {
             id, pid: 12, capture: Some(((9, 10), id.to_string())), title: String::new(), app: String::new(),
@@ -3687,10 +3762,10 @@ mod tests {
                     }
                 }
                 Ok(live)
-            }, |_, _| {
+            }, |_| {
                 n.set(n.get()+1);
                 if change == "capture" && n.get() == 2 { return Err("lost".into()); }
-                Ok(crate::wl::CapturedFrame { w:1,h:1,rgba:vec![255;4] })
+                Ok(shot::Image { w:1,h:1,rgba:vec![255;4] })
             });
             assert!(result.is_err(), "{change}");
             assert_eq!(n.get(), match change { "stale"=>0, "cancel"=>1, _=>2 });

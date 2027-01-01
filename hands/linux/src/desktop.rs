@@ -120,6 +120,13 @@ impl Backend {
         }
     }
 
+    // Identity only. A slow active-window or monitor query must not age a final check.
+    pub fn sheet_windows(&self) -> Result<Vec<WmWindow>, String> {
+        let Backend::Hyprland(path) = self else { return Err("Hyprland required".into()) };
+        let (clients, peer) = hypr_peer(path, "j/clients")?;
+        Ok(parse_hypr_clients(&clients, None, peer))
+    }
+
     /// The agent workspace's number, when the window manager has one now.
     pub fn agent_workspace(&self) -> Option<i64> {
         match self {
@@ -296,7 +303,7 @@ fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>)
                             .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                             .map(str::to_owned)),
                         id,
-                        pid: c["pid"].as_i64().unwrap_or(0).max(0) as u32,
+                        pid: c["pid"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0),
                         title: c["title"].as_str().unwrap_or("").to_string(),
                         app: c["class"]
                             .as_str()
@@ -773,6 +780,29 @@ pub mod x11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_inventory_uses_only_one_client_list_and_its_peer() {
+        use std::os::unix::net::UnixListener;
+        let path = std::env::temp_dir().join(format!("sheet-{}-{}", std::process::id(), now_nanos()));
+        let server = UnixListener::bind(&path).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            drop(server);
+            let mut request = [0; 9];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"j/clients");
+            stream.write_all(br#"[{"address":"0x100001234","stableId":"ad","pid":37,"mapped":true,"at":[0,0],"size":[10,10]}]"#).unwrap();
+        });
+        let windows = Backend::Hyprland(path.clone()).sheet_windows();
+        std::fs::remove_file(path).unwrap();
+        worker.join().unwrap();
+        let list = windows.unwrap();
+        assert_eq!(list[0].id, 0x100001234);
+        let (peer, key) = list[0].capture.as_ref().unwrap();
+        assert_eq!(peer.0 as u32, std::process::id());
+        assert_eq!(key, "ad");
+    }
 
     #[test]
     fn sway_versions_read_from_get_version() {
