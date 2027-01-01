@@ -92,33 +92,36 @@ fn read_until<T: Send + 'static>(
 }
 
 #[derive(Clone, PartialEq, Debug)]
-struct Selection { id: i64, pid: u32, peer: (i32,u32), stable: String }
+struct Selection { id: i64, pid: u32, peer: (i32,u32), started: u64, stable: String }
 
 impl Selection {
     fn candidates<'a>(windows: impl Iterator<Item=&'a WmWindow>) -> HashMap<i64, Self> {
         let mut by_id = HashMap::new();
+        // Every capture candidate in one j/clients reply belongs to the same peer.
+        let mut compositor = None;
         let mut seen = HashSet::new();
         let mut seen_keys = HashSet::new();
         let mut ambiguous = HashSet::new();
         let mut duplicates = HashSet::new();
         for w in windows {
             if !seen.insert(w.id) { duplicates.insert(w.id); }
-            if let Some((_, stable)) = &w.capture {
-                if !seen_keys.insert(stable) { ambiguous.insert(stable.clone()); }
-            }
-            if let Some(row) = Self::from(w) {
-                by_id.insert(w.id, row);
+            let Some((peer, stable)) = &w.capture else { continue };
+            if !seen_keys.insert(stable) { ambiguous.insert(stable.clone()); }
+            let (expected, start) = compositor.get_or_insert_with(|| (*peer, Self::start(*peer)));
+            if peer != expected { return HashMap::new(); }
+            let Some(started) = *start else { return HashMap::new() };
+            if w.pid > 0 && (1..=9_007_199_254_740_991).contains(&w.id) {
+                by_id.insert(w.id, Self { id: w.id, pid: w.pid, peer: *peer, started, stable: stable.clone() });
             }
         }
         by_id.retain(|id, row| !duplicates.contains(id) && !ambiguous.contains(&row.stable));
         by_id
     }
 
-    fn from(w: &WmWindow) -> Option<Self> {
-        let (peer, stable) = w.capture.clone()?;
-        (w.pid > 0 && (1..=9_007_199_254_740_991).contains(&w.id))
-            .then_some(Self { id: w.id, pid: w.pid, peer, stable })
+    fn start(peer: (i32,u32)) -> Option<u64> {
+        access::start_time(peer.0.try_into().ok()?)
     }
+
 }
 
 pub struct Engine {
@@ -1100,14 +1103,17 @@ impl Engine {
         if selected.iter().map(|s| s.id).collect::<HashSet<_>>().len() != selected.len() {
             return Err(bad("Choose 2 to 4 distinct sheet_key values from windows."));
         }
-        let allowed = || !self.connector && self.mode() == Mode::Full && !cancel::is_current_cancelled();
-        let peer = selected[0].peer;
-        if !allowed() || selected.iter().any(|w| w.peer != peer) { return Err(unavailable()); }
+        let (peer, started) = (selected[0].peer, selected[0].started);
+        let allowed = || !self.connector && !cancel::is_current_cancelled()
+            && self.mode() == Mode::Full && Selection::start(peer) == Some(started);
+        if !allowed() || selected.iter().any(|w| (w.peer, w.started) != (peer, started)) {
+            return Err(unavailable());
+        }
         let mut session = crate::wl::SheetCapture::open(peer).map_err(|_| unavailable())?;
         let keys: Vec<_> = selected.iter().map(|w| w.stable.as_str()).collect();
         session.prepare(&keys).map_err(|_| unavailable())?;
         let result = Self::render_sheet(&selected, allowed, || self.backend.sheet_windows(),
-            |stable| session.capture(stable).map(|f| shot::Image { w: f.w, h: f.h, rgba: f.rgba }))?;
+            |stable| session.capture(stable, &allowed).map(|f| shot::Image { w: f.w, h: f.h, rgba: f.rgba }))?;
         // A handle can close after its own frame, including during encoding or IPC.
         session.verify().map_err(|_| unavailable())?;
         if !allowed() { return Err(unavailable()); }
@@ -1152,9 +1158,10 @@ impl Engine {
             Selection::candidates(all.iter().map(|w| &w.wm))
         } else { HashMap::new() };
         if let Some(first) = candidates.values().next() {
-            let peer = first.peer;
-            let session = crate::wl::SheetCapture::open(peer).ok();
-            candidates.retain(|_, w| w.peer == peer && session.as_ref().is_some_and(|s| s.supports(&w.stable)));
+            let (peer, started) = (first.peer, first.started);
+            let session = crate::wl::SheetCapture::open(peer).ok()
+                .filter(|_| Selection::start(peer) == Some(started) && self.mode() == Mode::Full);
+            candidates.retain(|_, w| session.as_ref().is_some_and(|s| s.supports(&w.stable)));
         }
         let generation = snapshot_id(self.seq);
         self.seq += 1;
@@ -3700,7 +3707,7 @@ mod tests {
     #[test]
     fn sheet_releases_each_source_before_the_next_capture_even_on_late_failure() {
         let windows = [4, 2, 1, 3].map(|n| WmWindow {
-            id: (n << 32) | 0x1234, pid: 12, capture: Some(((9, 10), n.to_string())),
+            id: (n << 32) | 0x1234, pid: 12, capture: Some(((std::process::id() as i32, 10), n.to_string())),
             title: String::new(), app: String::new(), workspace: None,
             visible: true, rect: None, focused: false, dialog: false,
         });
@@ -3743,11 +3750,20 @@ mod tests {
     #[test]
     fn sheet_never_releases_stale_or_partial_images() {
         let windows = || [1,2].map(|id| WmWindow {
-            id, pid: 12, capture: Some(((9, 10), id.to_string())), title: String::new(), app: String::new(),
+            id, pid: 12, capture: Some(((std::process::id() as i32, 10), id.to_string())), title: String::new(), app: String::new(),
             workspace: None, visible: true, rect: None, focused: false, dialog: false,
         });
-        let targets = windows().map(|w| Selection::from(&w).unwrap());
-        let pair = [&targets[0], &targets[1]];
+        let targets = Selection::candidates(windows().iter());
+        let mut reused = targets[&1].clone();
+        reused.started += 1;
+        let mut calls = 0;
+        let reject = Engine::render_sheet(&[&reused, &targets[&2]], || true, || Ok(windows().to_vec()), |_| {
+            calls += 1;
+            Ok(shot::Image { w:1, h:1, rgba:vec![255;4] })
+        });
+        assert!(reject.is_err());
+        assert_eq!(calls, 0, "the same PID in a later compositor generation must not be captured");
+        let pair = [&targets[&1], &targets[&2]];
         for change in ["stale","lost","pid","compositor","closed","capture","cancel"] {
             let n = std::cell::Cell::new(0);
             let result = Engine::render_sheet(&pair, || change != "cancel" || n.get() == 0, || {

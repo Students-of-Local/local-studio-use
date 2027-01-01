@@ -579,6 +579,20 @@ fn shm_to_rgba(
     Ok(out)
 }
 
+fn upright(sx: usize, sy: usize, sw: usize, sh: usize, transform: u32) -> (usize, usize) {
+    // Buffer coordinates -> upright image coordinates (+y down; inverse of wl_output::transform).
+    match transform {
+        1 => (sh - 1 - sy, sx),          // 90 CCW buffer -> rotate 90 CW
+        2 => (sw - 1 - sx, sh - 1 - sy), // 180
+        3 => (sy, sw - 1 - sx),          // 270 CCW buffer -> rotate 90 CCW
+        4 => (sw - 1 - sx, sy),          // flipped horizontally
+        5 => (sy, sx),                   // flipped + 90
+        6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
+        7 => (sh - 1 - sy, sw - 1 - sx), // flipped + 270
+        _ => (sx, sy),
+    }
+}
+
 /// Applies `wl_output::transform` (0..=7) to normalize captured RGBA pixels into upright top-to-bottom order.
 fn apply_transform(
     rgba: Vec<u8>,
@@ -610,17 +624,7 @@ fn apply_transform(
     let mut out = vec![0u8; expected];
     for sy in 0..sh {
         for sx in 0..sw {
-            // Buffer coordinates -> upright image coordinates (+y down; inverse of wl_output::transform).
-            let (dx, dy) = match transform {
-                1 => (sh - 1 - sy, sx),          // 90 CCW buffer -> rotate 90 CW
-                2 => (sw - 1 - sx, sh - 1 - sy), // 180
-                3 => (sy, sw - 1 - sx),          // 270 CCW buffer -> rotate 90 CCW
-                4 => (sw - 1 - sx, sy),          // flipped horizontally
-                5 => (sy, sx),                   // flipped + 90
-                6 => (sx, sh - 1 - sy),          // flipped + 180 (vertical flip / Y-inverted GL)
-                7 => (sh - 1 - sy, sw - 1 - sx), // flipped + 270
-                _ => unreachable!(),
-            };
+            let (dx, dy) = upright(sx, sy, sw, sh, transform);
             let si = (sy * sw + sx) * 4;
             let di = (dy * dw + dx) * 4;
             out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
@@ -851,6 +855,73 @@ fn send_by(sock: &mut UnixStream, mut bytes: &[u8], end: Instant) -> Result<(), 
     Ok(())
 }
 
+fn authorized(allowed: &dyn Fn() -> bool) -> Result<(), String> {
+    if allowed() { Ok(()) } else { Err("Window capture authorization changed".into()) }
+}
+
+/// Average each source box directly from the single mapping. Rotate the destination
+/// index, keeping source reads contiguous even for a 90-degree transform.
+fn preview(shm: &ShmBuf, width: u32, height: u32, fmt: u32, transform: u32,
+           end: Instant, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || transform > 7 || shm.len > MAX_CAPTURE_BYTES ||
+        w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(shm.len) {
+        return Err("Invalid preview buffer".into());
+    }
+    let (r, g, b, alpha) = match fmt {
+        WL_SHM_ARGB8888 | WL_SHM_XRGB8888 => (2, 1, 0, (fmt == WL_SHM_ARGB8888).then_some(3)),
+        DRM_ABGR8888 | DRM_XBGR8888 => (0, 1, 2, (fmt == DRM_ABGR8888).then_some(3)),
+        DRM_BGRA8888 | DRM_BGRX8888 => (1, 2, 3, (fmt == DRM_BGRA8888).then_some(0)),
+        DRM_RGBA8888 | DRM_RGBX8888 => (3, 2, 1, (fmt == DRM_RGBA8888).then_some(0)),
+        _ => return Err("Unsupported capture format".into()),
+    };
+    let rotated = transform % 2 == 1;
+    let (max_w, max_h) = if rotated { (540, 776) } else { (776, 540) };
+    let long = w.max(h) as u64;
+    let limit = long.min(max_w * long / w as u64).min(max_h * long / h as u64);
+    let fit = |n| ((n as u64 * limit + long / 2) / long).max(1) as usize;
+    let (nw, nh) = (fit(w), fit(h));
+    let (dw, dh) = if rotated { (nh, nw) } else { (nw, nh) };
+    let mut rgba = vec![0; dw * dh * 4];
+    let src = shm.as_slice();
+    let edge = |i: usize, size: usize, count: usize| (i as u64 * size as u64 / count as u64) as usize;
+    let (mut pixels, mut poll, mut recheck) = (0, 0, 0);
+    for y in 0..nh {
+        let (y0, y1) = (edge(y, h, nh), edge(y+1, h, nh));
+        for x in 0..nw {
+            // Bound work between cancellation checks even for very thin sources.
+            if pixels >= poll {
+                remaining(end)?;
+                poll = pixels + 65536;
+                if pixels >= recheck {
+                    authorized(allowed)?;
+                    recheck = pixels + (w * h / 12).max(262144);
+                }
+            }
+            let (x0, x1) = (edge(x, w, nw), edge(x+1, w, nw));
+            let mut sum = [0u64; 4];
+            for sy in y0..y1 {
+                let row = &src[(sy*w+x0)*4..(sy*w+x1)*4];
+                for p in row.chunks_exact(4) {
+                    let a = alpha.map_or(255, |index| p[index]);
+                    sum[0] += u64::from(unpremul(p[r], a));
+                    sum[1] += u64::from(unpremul(p[g], a));
+                    sum[2] += u64::from(unpremul(p[b], a));
+                    sum[3] += u64::from(a);
+                }
+            }
+            let count = (x1-x0) * (y1-y0);
+            pixels += count;
+            let (dx, dy) = upright(x, y, nw, nh, transform);
+            let i = (dy*dw+dx)*4;
+            rgba[i..i+4].copy_from_slice(&sum.map(|v| (v / count as u64) as u8));
+        }
+    }
+    authorized(allowed)?;
+    remaining(end)?;
+    Ok(CapturedFrame { w: dw as u32, h: dh as u32, rgba })
+}
+
 #[derive(Default)]
 struct LiveHandle {
     identified: bool,
@@ -1013,11 +1084,11 @@ impl SheetCapture {
         self.sync(Instant::now() + CAPTURE_TIMEOUT)
     }
 
-    pub fn capture(&mut self, stable: &str) -> Result<CapturedFrame, String> {
-        self.capture_by(stable, Instant::now() + CAPTURE_TIMEOUT)
+    pub fn capture(&mut self, stable: &str, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
+        self.capture_by(stable, Instant::now() + CAPTURE_TIMEOUT, allowed)
     }
 
-    fn capture_by(&mut self, stable: &str, end: Instant) -> Result<CapturedFrame, String> {
+    fn capture_by(&mut self, stable: &str, end: Instant, allowed: &dyn Fn() -> bool) -> Result<CapturedFrame, String> {
         self.sync(end)?;
         let handle = *self.identities.get(stable).ok_or("Missing selected window")?;
         if !self.selected.contains(&handle) || !self.supports(stable) { return Err("Unverified window".into()); }
@@ -1026,6 +1097,7 @@ impl SheetCapture {
         let (session, pool, buf, frame) = (src + 1, src + 2, src + 3, src + 4);
         let mut request = encode(6, 0, &[Arg::U(src), Arg::U(handle)]);
         request.extend(encode(7, 0, &[Arg::U(session), Arg::U(src), Arg::U(0)]));
+        authorized(allowed)?;
         send_by(&mut self.sock, &request, end)?;
         let mut dims = None;
         let mut formats = Vec::new();
@@ -1044,11 +1116,13 @@ impl SheetCapture {
         let (w, h) = dims.ok_or("Missing capture dimensions")?;
         let fmt = pick_shm_format(&formats).ok_or("Unsupported pixel format")?;
         let stride = w.checked_mul(4).ok_or("Capture stride overflow")?;
+        authorized(allowed)?;
         let shm = alloc_capture_shm(&mut self.sock, pool, buf, w, h, stride, fmt, Some(end))?;
         let mut out = encode(session, 0, &[Arg::U(frame)]);
         out.extend(encode(frame, 1, &[Arg::U(buf)]));
         out.extend(encode(frame, 2, &[Arg::I(0), Arg::I(0), Arg::U(w), Arg::U(h)]));
         out.extend(encode(frame, 3, &[]));
+        authorized(allowed)?;
         send_by(&mut self.sock, &out, end)?;
         let mut transform = 0;
         loop {
@@ -1062,16 +1136,14 @@ impl SheetCapture {
             }
         }
         if !self.complete() { return Err("Unresolved window during capture".into()); }
+        authorized(allowed)?;
         let mut bye = encode(frame, 0, &[]);
         bye.extend(encode(buf, 0, &[]));
         bye.extend(encode(pool, 1, &[]));
         bye.extend(encode(session, 1, &[]));
         bye.extend(encode(src, 0, &[]));
         send_by(&mut self.sock, &bye, end)?;
-        let rgba = shm_to_rgba(shm.as_slice(), w, h, stride, fmt, false)?;
-        let (w, h, rgba) = apply_transform(rgba, w, h, transform)?;
-        remaining(end)?;
-        Ok(CapturedFrame { w, h, rgba })
+        preview(&shm, w, h, fmt, transform, end, allowed)
     }
 }
 
@@ -1777,7 +1849,13 @@ pub(crate) mod tests {
         s.write_all(&pending).unwrap();
     }
 
-    pub(crate) fn serve_sheet(mut s: UnixStream, case: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(crate) fn serve_sheet(s: UnixStream, case: &str) {
+        serve_controlled(s, case, &AtomicBool::new(true))
+    }
+
+    fn serve_controlled(mut s: UnixStream, case: &str, access: &AtomicBool) {
         s.set_read_timeout(Some(CAPTURE_TIMEOUT)).unwrap();
         let eof = |mut s: &UnixStream| assert!(matches!(s.read(&mut [0]).map_err(|e| e.kind()),
             Ok(0) | Err(std::io::ErrorKind::ConnectionReset)), "unexpected request for {case}");
@@ -1814,18 +1892,32 @@ pub(crate) mod tests {
         if matches!(case, "list" | "stall" | "cancel" | "duplicate" | "closed") { return eof(&s); }
         expect_sync(&mut s, vec![]); // preflight both objects before the first export
         for (i, handle) in [FIRST, SECOND].into_iter().enumerate() {
+            if case == "revoke_sync" {
+                let request = recv_with_fds(&s).0;
+                assert_eq!((request.obj, request.op), (1, 0));
+                access.store(false, Ordering::SeqCst);
+                s.write_all(&encode(u32_at(&request.body, 0).unwrap(), 0, &[Arg::U(1)])).unwrap();
+                return eof(&s); // No create_source after revocation.
+            }
             expect_sync(&mut s, vec![]);
             let source = recv_with_fds(&s).0;
             assert_eq!((source.obj, source.op, u32_at(&source.body, 4)), (6, 0, Some(handle)));
             let session = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
-            let width = match case { "oversize" => 33554433, "overflow" => u32::MAX, _ => 1 };
-            let mut dims = encode(session, 0, &[Arg::U(width), Arg::U(1)]);
+            let (width, height) = match case {
+                "large" if i == 0 => (8192, 4096),
+                "oversize" => (33554433, 1),
+                "overflow" => (u32::MAX, 1),
+                _ => (1, 1),
+            };
+            let mut dims = encode(session, 0, &[Arg::U(width), Arg::U(height)]);
             dims.extend(encode(session, 1, &[Arg::U(WL_SHM_XRGB8888)]));
             dims.extend(encode(session, 4, &[]));
+            if case == "revoke_session" { access.store(false, Ordering::SeqCst); }
             s.write_all(&dims).unwrap();
-            if matches!(case, "oversize" | "overflow") { return eof(&s); }
+            if matches!(case, "oversize" | "overflow" | "revoke_session") { return eof(&s); }
             let (_, fds) = recv_with_fds(&s);
             recv_with_fds(&s);
+            if case == "revoke_alloc" { return eof(&s); } // No frame request after allocation.
             let frame = u32_at(&recv_with_fds(&s).0.body, 0).unwrap();
             for _ in 0..3 { recv_with_fds(&s); }
             let mut f = std::fs::File::from(fds.into_iter().next().unwrap());
@@ -1851,8 +1943,9 @@ pub(crate) mod tests {
             }
             let reject = !ready.is_empty();
             ready.extend(encode(frame, 3, &[]));
+            if case == "revoke_frame" { access.store(false, Ordering::SeqCst); }
             s.write_all(&ready).unwrap();
-            if reject { return eof(&s); }
+            if reject || case == "revoke_frame" { return eof(&s); }
             for _ in 0..5 { recv_with_fds(&s); } // release frame, buffer, pool, session and source
         }
         if case == "revoke" { return eof(&s); }
@@ -1866,7 +1959,9 @@ pub(crate) mod tests {
 
     fn run_sheet_case(case: &'static str) {
         let (guard, listener) = TempSock::bind("stable");
-        let server = std::thread::spawn(move || serve_sheet(listener.accept().unwrap().0, case));
+        let access = std::sync::Arc::new(AtomicBool::new(true));
+        let peer_access = access.clone();
+        let server = std::thread::spawn(move || serve_controlled(listener.accept().unwrap().0, case, &peer_access));
         let expected = (std::process::id() as i32 + i32::from(case == "peer"), unsafe { libc::getuid() });
         let start = Instant::now();
         let budget = if case.ends_with("stall") { Duration::from_millis(200) } else { CAPTURE_TIMEOUT };
@@ -1874,12 +1969,21 @@ pub(crate) mod tests {
             let mut session = SheetCapture::open_on(&guard.path, expected, start + budget)?;
             session.prepare(&["a", "b"])?;
             for (i, stable) in ["a", "b"].into_iter().enumerate() {
-                let frame = session.capture_by(stable, Instant::now() + budget)?;
-                assert_eq!(frame.rgba, [i as u8 + 3, 2, 1, 255]);
+                let checks = std::cell::Cell::new(0);
+                let frame = session.capture_by(stable, Instant::now() + budget, &|| {
+                    checks.set(checks.get() + 1);
+                    access.load(Ordering::SeqCst) && !(case == "revoke_alloc" && checks.get() == 3)
+                })?;
+                if case == "large" && i == 0 {
+                    assert_eq!((frame.w, frame.h, frame.rgba.len()), (776, 388, 776 * 388 * 4));
+                    assert!(checks.get() > 6);
+                } else {
+                    assert_eq!(frame.rgba, [i as u8 + 3, 2, 1, 255]);
+                }
             }
             session.verify()
         })();
-        assert_eq!(result.is_ok(), case == "ok", "{case}: {result:?}");
+        assert_eq!(result.is_ok(), matches!(case, "ok" | "large"), "{case}: {result:?}");
         if budget < CAPTURE_TIMEOUT || case.starts_with("cancel") { assert!(start.elapsed() < Duration::from_secs(2)); }
         server.join().unwrap();
     }
@@ -1887,9 +1991,52 @@ pub(crate) mod tests {
     #[test]
     fn sheet_keeps_exact_objects_live_until_final_sync() {
         for case in ["peer", "unsupported", "missing", "duplicate", "closed", "stall", "frame_stall",
+                     "revoke_sync", "revoke_session", "revoke_alloc", "revoke_frame",
                      "transient", "unresolved", "changed", "reannounced", "oversize", "overflow", "retry", "lost", "release", "ok"] {
             run_sheet_case(case);
         }
+    }
+
+    #[test]
+    fn preview_matches_all_formats_and_upright_transforms() {
+        let raw = ShmBuf::new(24).unwrap();
+        let mut f = std::fs::File::from(raw.fd.try_clone().unwrap());
+        for i in 1..=6 { f.write_all(&[10 + i, 20, 30, 128]).unwrap(); }
+        let order = [[0,1,2,3,4,5], [3,0,4,1,5,2], [5,4,3,2,1,0], [2,5,1,4,0,3],
+                     [2,1,0,5,4,3], [0,3,1,4,2,5], [3,4,5,0,1,2], [5,2,4,1,3,0]];
+        let end = Instant::now() + CAPTURE_TIMEOUT;
+        for fmt in [WL_SHM_XRGB8888, WL_SHM_ARGB8888, DRM_ABGR8888, DRM_XBGR8888,
+                    DRM_BGRA8888, DRM_BGRX8888, DRM_RGBA8888, DRM_RGBX8888] {
+            let reference = shm_to_rgba(raw.as_slice(), 3, 2, 12, fmt, false).unwrap();
+            for (t, indices) in order.iter().enumerate() {
+                let p = preview(&raw, 3, 2, fmt, t as u32, end, &|| true).unwrap();
+                assert_eq!((p.w, p.h), if t % 2 == 0 { (3, 2) } else { (2, 3) });
+                for (dst, &i) in p.rgba.chunks_exact(4).zip(indices) {
+                    assert_eq!(dst, &reference[4*i..4*i+4], "format {fmt} transform {t}");
+                }
+            }
+        }
+        assert!(preview(&raw, 3, 2, 1, 8, end, &|| true).is_err());
+        assert!(preview(&raw, u32::MAX, u32::MAX, 1, 0, end, &|| true).is_err());
+    }
+
+    #[test]
+    fn sheet_peak_storage_is_one_source_plus_a_preview() {
+        // Isolate the Linux resident high-water mark from other tests and allocations.
+        if std::env::var_os("LSC_SHEET_PEAK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "wl::tests::sheet_peak_storage_is_one_source_plus_a_preview", "--nocapture"])
+                .env("LSC_SHEET_PEAK_CHILD", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let peak = || std::fs::read_to_string("/proc/self/status").unwrap().lines()
+            .find_map(|line| line.strip_prefix("VmHWM:")).unwrap().split_whitespace().next().unwrap().parse::<usize>().unwrap();
+        let before = peak();
+        run_sheet_case("large");
+        let growth = peak() - before;
+        eprintln!("Peak RSS increase for a 128 MiB source: {growth} KiB");
+        assert!(growth <= (MAX_CAPTURE_BYTES >> 10) + 16 * 1024);
     }
 
     #[test]
@@ -1905,6 +2052,20 @@ pub(crate) mod tests {
             let ticket = crate::cancel::register(&serde_json::json!(1));
             ticket.begin();
             run_sheet_case(case);
+        }
+        for revoke in [true, false] {
+            let ticket = crate::cancel::register(&serde_json::json!(2));
+            ticket.begin();
+            let raw = ShmBuf::new(1024 * 768 * 4).unwrap();
+            let checks = std::cell::Cell::new(0);
+            let result = preview(&raw, 1024, 768, 1, 0, Instant::now() + CAPTURE_TIMEOUT, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() != 2 { return true; }
+                if !revoke { crate::cancel::cancel(None); }
+                !revoke
+            });
+            assert!(result.is_err());
+            assert_eq!(checks.get(), 2);
         }
         let (mut tx, _rx) = UnixStream::pair().unwrap();
         tx.set_nonblocking(true).unwrap();

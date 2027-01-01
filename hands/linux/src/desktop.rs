@@ -1,11 +1,12 @@
 //! Windows and workspaces from the window manager: Hyprland and Sway over their IPC sockets, X11 through EWMH, and on
 //! GNOME and KDE under Wayland nothing (they offer no window list to other programs), where AT-SPI's frames stand in.
 
+use serde::Deserialize;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The agent workspace on Hyprland: a special workspace, never on screen unless someone toggles it.
 pub const HYPR_AGENT: &str = "special:local-studio";
@@ -123,8 +124,14 @@ impl Backend {
     // Identity only. A slow active-window or monitor query must not age a final check.
     pub fn sheet_windows(&self) -> Result<Vec<WmWindow>, String> {
         let Backend::Hyprland(path) = self else { return Err("Hyprland required".into()) };
-        let (clients, peer) = hypr_peer(path, "j/clients")?;
-        Ok(parse_hypr_clients(&clients, None, peer))
+        let end = Instant::now() + Duration::from_secs(3);
+        let (clients, peer) = hypr_peer(path, "j/clients", end)?;
+        let rows = parse_hypr_clients(&clients, None, peer)?;
+        if peer.is_none() || rows.iter().any(|w| w.pid == 0 || w.capture.is_none()) {
+            return Err("Incomplete Hyprland window identities".into());
+        }
+        hypr_time(end, true)?;
+        Ok(rows)
     }
 
     /// The agent workspace's number, when the window manager has one now.
@@ -261,49 +268,72 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 fn hypr(sock: &Path, cmd: &str) -> Result<String, String> {
-    hypr_peer(sock, cmd).map(|r| r.0)
+    hypr_peer(sock, cmd, Instant::now() + Duration::from_secs(3)).map(|r| r.0)
 }
 
-fn hypr_peer(sock: &Path, cmd: &str) -> Result<(String, Option<(i32, u32)>), String> {
-    let mut s = UnixStream::connect(sock).map_err(|e| format!("hyprland socket: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    s.write_all(cmd.as_bytes()).map_err(|e| e.to_string())?;
-    let mut out = String::new();
-    s.read_to_string(&mut out).map_err(|e| e.to_string())?;
-    Ok((out, crate::wl::peer(&s).ok()))
+fn hypr_time(end: Instant, cancellable: bool) -> Result<Duration, String> {
+    if cancellable && crate::cancel::is_current_cancelled() { return Err("Hyprland request cancelled".into()); }
+    end.checked_duration_since(Instant::now()).ok_or_else(|| "Hyprland request timed out".into())
+}
+
+fn hypr_peer(sock: &Path, cmd: &str, end: Instant) -> Result<(String, Option<(i32, u32)>), String> {
+    use futures_util::future::{select, Either};
+    // A dispatched action must still read its acknowledgement if its caller cancels.
+    let remaining = || hypr_time(end, cmd == "j/clients");
+    let exchange = async {
+        let s = async_io::Async::<UnixStream>::connect(sock).await.map_err(|e| format!("hyprland socket: {e}"))?;
+        let peer = crate::wl::peer(s.get_ref()).ok();
+        let mut bytes = cmd.as_bytes();
+        while !bytes.is_empty() {
+            remaining()?;
+            let n = s.write_with(|mut stream| stream.write(bytes)).await.map_err(|e| e.to_string())?;
+            if n == 0 { return Err("Hyprland connection closed".into()); }
+            bytes = &bytes[n..];
+        }
+        let (mut reply, mut buf) = (Vec::new(), [0; 8192]);
+        loop {
+            remaining()?;
+            let n = s.read_with(|mut stream| stream.read(&mut buf)).await.map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            if reply.len() + n > 4 * 1024 * 1024 { return Err("Oversized Hyprland reply".into()); }
+            reply.extend_from_slice(&buf[..n]);
+        }
+        Ok((String::from_utf8(reply).map_err(|e| e.to_string())?, peer))
+    };
+    // Poll cancellation without restarting a pending connect, write or read.
+    let mut pending = std::pin::pin!(exchange);
+    loop {
+        let timer = async_io::Timer::after(remaining()?.min(Duration::from_millis(25)));
+        if let Either::Right((result, _)) = async_io::block_on(select(timer, pending.as_mut())) {
+            return result;
+        }
+    }
 }
 
 /// Hyprland's clients, as `j/clients` lists them (also what the unit tests feed in).
-fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>) -> Vec<WmWindow> {
+fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>) -> Result<Vec<WmWindow>, String> {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     v.as_array()
-        .map(|a| {
+        .and_then(|a| {
             a.iter()
                 .filter(|c| c["mapped"].as_bool() != Some(false))
-                .filter_map(|c| {
+                .map(|c| {
+                    c["mapped"].as_bool()?;
                     let addr = c["address"].as_str()?;
-                    let id = i64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
+                    let hex = addr.strip_prefix("0x")?;
+                    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+                    let id = i64::from_str_radix(hex, 16).ok().filter(|id| *id > 0)?;
                     let ws = c["workspace"]["name"].as_str().map(str::to_string);
                     let hidden = c["hidden"].as_bool() == Some(true)
                         || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
-                    let at = c["at"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
-                    let size = c["size"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
+                    let [x, y] = <[i32; 2]>::deserialize(&c["at"]).ok()?;
+                    let [w, h] = <[i32; 2]>::deserialize(&c["size"]).ok()?;
                     Some(WmWindow {
                         capture: peer.zip(c["stableId"].as_str()
                             .filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                             .map(str::to_owned)),
                         id,
-                        pid: c["pid"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0),
+                        pid: u32::try_from(c["pid"].as_i64()?.max(0)).ok()?,
                         title: c["title"].as_str().unwrap_or("").to_string(),
                         app: c["class"]
                             .as_str()
@@ -312,18 +342,18 @@ fn parse_hypr_clients(json: &str, active: Option<&str>, peer: Option<(i32,u32)>)
                             .to_string(),
                         workspace: ws,
                         visible: !hidden,
-                        rect: at.zip(size).map(|((x, y), (w, h))| (x, y, w, h)),
+                        rect: Some((x, y, w, h)),
                         focused: active == Some(addr),
                         dialog: false,
                     })
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .ok_or_else(|| "invalid Hyprland client list".into())
 }
 
 fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
-    let (clients, peer) = hypr_peer(sock, "j/clients")?;
+    let (clients, peer) = hypr_peer(sock, "j/clients", Instant::now() + Duration::from_secs(3))?;
     let active: Value = serde_json::from_str(&hypr(sock, "j/activewindow").unwrap_or_default())
         .unwrap_or(Value::Null);
     // Workspaces shown on a monitor right now, so a window on another one isn't taken for visible.
@@ -344,7 +374,7 @@ fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer);
+    let mut list = parse_hypr_clients(&clients, active["address"].as_str(), peer)?;
     for w in list.iter_mut() {
         w.visible = w.workspace.as_ref().is_some_and(|ws| shown.contains(ws));
     }
@@ -781,27 +811,89 @@ pub mod x11 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn release_inventory_uses_only_one_client_list_and_its_peer() {
-        use std::os::unix::net::UnixListener;
+    const CLIENT: &str = r#"[{"address":"0x100001234","stableId":"ad","pid":37,"mapped":true,"at":[0,0],"size":[10,10]}]"#;
+
+    fn inventory_reply(send: impl FnOnce(UnixStream) + Send + 'static) -> Result<Vec<WmWindow>, String> {
         let path = std::env::temp_dir().join(format!("sheet-{}-{}", std::process::id(), now_nanos()));
-        let server = UnixListener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = listener.try_clone().unwrap();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
-            drop(server);
             let mut request = [0; 9];
             stream.read_exact(&mut request).unwrap();
             assert_eq!(&request, b"j/clients");
-            stream.write_all(br#"[{"address":"0x100001234","stableId":"ad","pid":37,"mapped":true,"at":[0,0],"size":[10,10]}]"#).unwrap();
+            send(stream);
         });
-        let windows = Backend::Hyprland(path.clone()).sheet_windows();
+        let result = Backend::Hyprland(path.clone()).sheet_windows();
+        listener.set_nonblocking(true).unwrap();
+        let extra = listener.accept();
         std::fs::remove_file(path).unwrap();
         worker.join().unwrap();
-        let list = windows.unwrap();
+        assert_eq!(extra.unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "extra inventory query");
+        result
+    }
+
+    #[test]
+    fn release_inventory_uses_only_one_client_list_and_its_peer() {
+        let list = inventory_reply(|mut s| s.write_all(CLIENT.as_bytes()).unwrap()).unwrap();
         assert_eq!(list[0].id, 0x100001234);
         let (peer, key) = list[0].capture.as_ref().unwrap();
         assert_eq!(peer.0 as u32, std::process::id());
         assert_eq!(key, "ad");
+    }
+
+    #[test]
+    fn inventory_rejects_malformed_identity_and_geometry() {
+        for bad in [CLIENT.replace("[0,0]", "[]"), CLIENT.replace("[10,10]", "[1]"),
+            CLIENT.replace("0x100001234", "0x0x11"), CLIENT.replace("37", "4294967296"),
+            CLIENT.replace("ad\"", "!\""), "null".into(), "[{}]".into(), format!("[{{}},{}]", &CLIENT[1..CLIENT.len()-1])] {
+            assert!(inventory_reply(move |mut s| s.write_all(bad.as_bytes()).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn inventory_stops_an_oversized_stream() {
+        assert!(inventory_reply(|mut s| {
+            let data = [b' '; 8192];
+            for _ in 0..1024 {
+                if s.write_all(&data).is_err() { return; }
+            }
+            panic!("the entire oversized reply was consumed");
+        }).is_err());
+    }
+
+    #[test]
+    fn inventory_absolute_deadline_survives_a_trickle() {
+        let start = std::time::Instant::now();
+        let result = inventory_reply(|mut s| {
+            for _ in 0..42 {
+                if s.write_all(b" ").is_err() { return; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = s.write_all(CLIENT.as_bytes());
+        });
+        assert!(result.is_err() && start.elapsed() < Duration::from_millis(3900));
+    }
+
+    #[test]
+    fn inventory_cancel_during_release_does_not_wait_for_the_peer() {
+        if std::env::var_os("LSC_INVENTORY_CHILD").is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "desktop::tests::inventory_cancel_during_release_does_not_wait_for_the_peer"])
+                .env_clear().env("LSC_INVENTORY_CHILD","1").env("TMPDIR", std::env::temp_dir()).status().unwrap().success());
+            return;
+        }
+        let ticket = crate::cancel::register(&Value::from(412));
+        ticket.begin();
+        inventory_reply(|mut s| s.write_all(CLIENT.as_bytes()).unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let result = inventory_reply(|mut s| {
+            s.write_all(b"[").unwrap();
+            crate::cancel::cancel(None);
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let _ = s.read(&mut [0]);
+        });
+        assert!(result.is_err() && start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
@@ -828,7 +920,7 @@ mod tests {
            "workspace":{"id":-98,"name":"special:local-studio"},"class":"gnome-calculator","title":"Calculator","pid":4300},
           {"address":"0x1","mapped":false,"workspace":{"id":1,"name":"1"},"class":"x","title":"y","pid":1}
         ]"#;
-        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None);
+        let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0"), None).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].id, 0x55d4c0a1b2c0);
         assert!(w[0].focused && w[0].visible);
