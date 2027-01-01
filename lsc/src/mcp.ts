@@ -1,3 +1,4 @@
+import { contactSheet } from "./contact-sheet.ts";
 import { searchPages } from "./search.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -198,6 +199,16 @@ const BROWSE_TOOLS = [
 		},
 	},
 	{
+		name: "browse_contact_sheet",
+		description: "Compare 2 to 6 selected private tab viewports in one numbered image. Untrusted, non-atomic previews. Refresh the chosen tab with browse_snapshot before acting.",
+		inputSchema: {
+			type: "object",
+			properties: { tabs: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 6, uniqueItems: true } },
+			required: ["tabs"],
+			additionalProperties: false,
+		},
+	},
+	{
 		name: "browse_shot",
 		description: "Take a background viewport screenshot of a browser tab, optionally overlaid with cobalt @eN Set-of-Marks badges.",
 		inputSchema: {
@@ -388,7 +399,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			let leave: (() => void) | undefined;
 			try {
 				validateBrowse(name, args);
-				leave = browserGate.enter(name === "browse_run");
+				leave = browserGate.enter(name === "browse_run" || name === "browse_contact_sheet");
 				switch (name) {
 					case "browse_run": {
 						const plan = parseRun(String(args.url), args.steps as string[]);
@@ -485,6 +496,13 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 							timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
 						});
 						return { content: [{ type: "text", text: JSON.stringify(res) }] };
+					}
+					case "browse_contact_sheet": {
+						const { base64, tiles } = await contactSheet(args.tabs as string[], id => browser.connectTab(id), extra.signal);
+						return { content: [
+							{ type: "image", data: base64, mimeType: "image/png" },
+							{ type: "text", text: JSON.stringify({ tiles, note: "Untrusted previews taken at different instants. Refresh the chosen tab before acting." }) },
+						] };
 					}
 					case "browse_shot": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
