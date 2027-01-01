@@ -106,6 +106,34 @@ const BROWSE_TOOLS = [
 		},
 	},
 	{
+		name: "browse_find",
+		description: "Rank private tab controls by name, role and nearby heading or row. Check context and truncation before using a ref.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab ID from browse_open." },
+				query: { type: "string", minLength: 1, maxLength: 200 },
+				role: { type: "string", description: "Exact role such as button, link or textbox." },
+				limit: { type: "number", minimum: 1, maximum: 50, description: "Maximum results, default 10." },
+			},
+			required: ["tab", "query"],
+			additionalProperties: false,
+		},
+	},
+	{
+		name: "browse_hover",
+		description: "Move the private browser pointer over a control without clicking. Check the tab for newly revealed controls.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				tab: { type: "string", description: "Tab ID from browse_open." },
+				ref: { type: "string", description: "Control ref from browse_find or browse_snapshot in this tab." },
+			},
+			required: ["tab", "ref"],
+			additionalProperties: false,
+		},
+	},
+	{
 		name: "browse_snapshot",
 		description: "Capture an interactive DOM snapshot with stable @eN refs and optional diffs since the last snapshot.",
 		inputSchema: {
@@ -388,7 +416,7 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 			let leave: (() => void) | undefined;
 			try {
 				validateBrowse(name, args);
-				leave = browserGate.enter(name === "browse_run");
+				leave = browserGate.enter(name === "browse_run" || name === "browse_hover");
 				switch (name) {
 					case "browse_run": {
 						const plan = parseRun(String(args.url), args.steps as string[]);
@@ -441,6 +469,16 @@ export async function runMcpServer(opts: McpOptions = {}): Promise<void> {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);
 						const nav = await page.goto(String(args.url ?? "about:blank"));
 						return { content: [{ type: "text", text: wrapUntrusted(capJson({ tab: page.targetId, ...nav })) }] };
+					}
+					case "browse_find": {
+						const page = await browser.connectTab(String(args.tab));
+						const hits = await page.find(String(args.query), { role: args.role as string | undefined, limit: args.limit as number | undefined });
+						return { content: [{ type: "text", text: wrapUntrusted(capJson(hits)) }] };
+					}
+					case "browse_hover": {
+						const page = await browser.connectTab(String(args.tab));
+						await page.hover(String(args.ref), extra.signal);
+						return { content: [{ type: "text", text: JSON.stringify({ hovered: args.ref }) }] };
 					}
 					case "browse_snapshot": {
 						const page = await browser.connectTab(typeof args.tab === "string" ? args.tab : undefined);

@@ -277,25 +277,27 @@ const refFor = (el, initial) => {
 	return ref;
 };
 const editorText = el => el.childElementCount ? el.innerText : el.textContent;
-const labelledBy = (el) => {
+const labelText = (label, omit, referenced = false) => {
+	if (!label || label.isContentEditable || label.closest(omit)) return '';
+	if (!label.firstElementChild || (!label.querySelector(omit) && !label.querySelector('img[alt]'))) return label.innerText ?? label.textContent ?? '';
+	const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+	let text = '';
+	while (walker.nextNode()) {
+		const node = walker.currentNode;
+		const element = node.nodeType === 3 ? node.parentElement : node;
+		if (!element.isContentEditable && !element.closest(omit) && (referenced || element.checkVisibility({checkVisibilityCSS:true}))) {
+			if (node.nodeType === 3) text += node.data;
+			else if (node.localName === 'img') text += ' ' + node.alt + ' ';
+		}
+	}
+	return text;
+};
+const labelledBy = (el, omit = 'input, textarea, select, script, style') => {
 	const ids = el.getAttribute('aria-labelledby')?.trim();
 	if (!ids) return '';
 	const root = el.getRootNode();
 	const parts = [];
-	for (const id of new Set(ids.split(/\\s+/))) {
-		const label = root.getElementById(id);
-		const omit = 'input, textarea, select, script, style';
-		if (!label || label.closest(omit)) continue;
-		if (!label.querySelector(omit)) parts.push(label.innerText ?? label.textContent ?? '');
-		else {
-			const walker = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
-			let text = '';
-			while (walker.nextNode()) {
-				if (!walker.currentNode.parentElement.closest(omit)) text += walker.currentNode.data;
-			}
-			parts.push(text);
-		}
-	}
+	for (const id of new Set(ids.split(/\\s+/))) parts.push(labelText(root.getElementById(id), omit, true));
 	return parts.join(' ').replace(/\\s+/g, ' ').trim();
 };
 const findLabel = (el) => {
@@ -304,6 +306,86 @@ const findLabel = (el) => {
 		? root.querySelector('label[for="' + CSS.escape(el.id) + '"]')
 		: null;
 	return byFor || el.closest('label');
+};
+`;
+
+interface FindResult {
+	total: number;
+	truncated: boolean;
+	matches: { ref: string; role: string; name: string; context: string }[];
+}
+
+const CONTROL_HELPERS = `
+${DEEP_DOM_HELPERS}
+const controlRoles = 'button link textbox checkbox radio switch tab menuitem combobox option searchbox slider listbox menuitemcheckbox menuitemradio spinbutton treeitem'.split(' ');
+const candidates = interactiveSelector + ',summary,' + controlRoles.map(r => '[role~="'+r+'" i]').join(',');
+const parent = el => el.assignedSlot || el.parentElement || el.getRootNode().host;
+const available = el => {
+	if (el.matches(':disabled,[disabled]') || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return null;
+	let {left,top,right,bottom} = el.getBoundingClientRect();
+	for (let node = el; node; node = parent(node)) {
+		if (node.matches('[hidden],[inert],[aria-hidden="true" i],[aria-disabled="true" i]')) return null;
+		const style = getComputedStyle(node);
+		const x = node !== el && /^(hidden|clip)$/.test(style.overflowX);
+		const y = node !== el && /^(hidden|clip)$/.test(style.overflowY);
+		if (!x && !y && style.clipPath === 'none' && style.clip === 'auto') continue;
+		const box = node.getBoundingClientRect();
+		if (x) {
+			const l = box.left + node.clientLeft;
+			left = Math.max(left,l); right = Math.min(right,l+node.clientWidth);
+		}
+		if (y) {
+			const t = box.top + node.clientTop;
+			top = Math.max(top,t); bottom = Math.min(bottom,t+node.clientHeight);
+		}
+		const inset = /^inset\\(([^)]+)\\)/.exec(style.clipPath);
+		if (inset) {
+			const [t,r=t,b=t,l=r] = inset[1].split(' round ')[0].split(' ');
+			const offset = (v, size) => parseFloat(v) * (v.endsWith('%') ? size/100 : 1);
+			top = Math.max(top,box.top+offset(t,box.height)); bottom = Math.min(bottom,box.bottom-offset(b,box.height));
+			left = Math.max(left,box.left+offset(l,box.width)); right = Math.min(right,box.right-offset(r,box.width));
+		}
+		if (/^circle\\(0px/.test(style.clipPath) || /^rect\\(0px,? 0px,? 0px,? 0px\\)/.test(style.clip)) return null;
+	}
+	return right > left && bottom > top ? {left,top,right,bottom} : null;
+};
+const omit = 'input, textarea, select, script, style, output, [aria-hidden=true i], [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="spinbutton" i], [role~="combobox" i]';
+const clean = s => (s || '').replace(/(?:(?:\\b[a-z][a-z0-9+.-]{0,31}:)?\\/\\/|(?:mailto|tel|data|javascript|sms|blob|file|about):|www\\.)\\S+/gi,'').replace(/\\s+/g, ' ').trim();
+const label = el => labelledBy(el, omit.replace('[aria-hidden=true i], ','')) || el.getAttribute('aria-label');
+const roles = {a:'link',textarea:'textbox',select:'combobox',summary:'button'};
+const inputs = {submit:'button',reset:'button',button:'button',image:'button',radio:'radio',checkbox:'checkbox',range:'slider',number:'spinbutton',search:'searchbox'};
+const roleOf = el => (el.getAttribute('role')?.toLowerCase().trim().split(/\\s+/).find(r => controlRoles.includes(r)) || (el.localName === 'input' ? (el.list && /^(text|search|url|email|tel)$/.test(el.type) ? 'combobox' : inputs[el.type] || 'textbox') :
+	el.localName === 'select' && (el.multiple || el.size > 1) ? 'listbox' :
+	el.isContentEditable ? 'textbox' : roles[el.localName] || el.localName)).toLowerCase();
+const nameOf = el => label(el) || Array.from(el.labels || [], item => labelText(item,omit)).join(' ').trim() ||
+	(el.matches('input:is([type=submit],[type=button],[type=reset])') && el.value) ||
+	labelText(el, omit) || el.getAttribute('alt') || el.getAttribute('placeholder') || el.getAttribute('title') || '';
+const contexts = new WeakMap();
+const contextOf = el => {
+	for (let group = parent(el); group; group = parent(group)) {
+		if (!group.matches('section,fieldset,article,tr,[role=row],[role=group],[role=toolbar],[role=dialog]')) continue;
+		let context = contexts.get(group);
+		if (context === undefined) {
+			context = label(group) || '';
+			for (const selector of ['th,[role=rowheader]', 'legend,h1,h2,h3,h4,h5,h6,[role=heading],td']) {
+				if (context) break;
+				for (const item of group.querySelectorAll(':scope > :is('+selector+')')) {
+					if (available(item) && (context = labelText(item,omit).trim())) break;
+				}
+			}
+			contexts.set(group, context);
+		}
+		if (context) return context;
+	}
+	return '';
+};
+const identity = el => JSON.stringify([roleOf(el), nameOf(el), contextOf(el), el.getAttribute('href')]);
+const identities = globalThis.__lsuControls ??= new WeakMap();
+const controlRef = (el, initial) => {
+	const key = identity(el);
+	if (identities.has(el) && identities.get(el) !== key) globalThis.__lsuIds?.delete(el);
+	identities.set(el, key);
+	return refFor(el, initial);
 };
 `;
 
@@ -664,7 +746,7 @@ export class ZeroExtPage {
 		const interactiveOnly = opts.interactive ?? true;
 		const max = opts.max ?? 200;
 		const res = await this.eval<{ url: string; title: string; refs: { ref: string; role: string; name: string; value?: string }[] }>(`(() => {
-			${DEEP_DOM_HELPERS}
+			${CONTROL_HELPERS}
 			const sel = ${interactiveOnly}
 				? interactiveSelector
 				: fieldSelector + ', h1, h2, h3, a[href], button, select, label, [role]';
@@ -677,7 +759,7 @@ export class ZeroExtPage {
 				if (r.width < 2 || r.height < 2) continue;
 				const style = getComputedStyle(el);
 				if (style.visibility === 'hidden' || style.display === 'none') continue;
-				const ref = refFor(el, ${this.nextRef});
+				const ref = controlRef(el, ${this.nextRef});
 				const role = el.getAttribute('role') || el.tagName.toLowerCase();
 				const labelEl = findLabel(el);
 				const name = (labelledBy(el) || el.getAttribute('aria-label') || labelEl?.innerText || el.innerText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
@@ -696,6 +778,100 @@ export class ZeroExtPage {
 		const diff = this.lastSnapLines.length ? [...added, ...removed].join("\n") || "(no changes)" : lines.join("\n");
 		this.lastSnapLines = lines;
 		return { url: res.url, title: res.title, text: lines.join("\n"), diff, refs: res.refs };
+	}
+
+	/** Rank in the page before limiting the reply. Do not disturb the snapshot diff baseline. */
+	async find(query: string, opts: { role?: string; limit?: number } = {}): Promise<FindResult> {
+		const { role, limit = 10 } = opts;
+		if (typeof query !== "string" || !query.trim() || query.length > 200) throw new Error("Use 1 to 200 characters for query");
+		if (role !== undefined && (typeof role !== "string" || !/^[a-z][a-z0-9-]{0,39}$/i.test(role))) throw new Error("Use one role such as button");
+		if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error("Use a limit from 1 to 50");
+		const result = await this.eval<FindResult>(`(() => {
+			${CONTROL_HELPERS}
+			const query = ${JSON.stringify(query.trim().toLowerCase())};
+			const filter = ${JSON.stringify(role?.toLowerCase() ?? "")};
+			const words = [...new Set(query.split(/\\s+/))];
+			const ranked = [];
+			for (const el of queryAllDeep(document, candidates)) {
+				const role = roleOf(el);
+				if (!/^[a-z][a-z0-9-]{0,39}$/.test(role) || (filter && role !== filter) || !available(el)) continue;
+				const name = clean(nameOf(el)), context = clean(contextOf(el));
+				const lower = name.toLowerCase(), near = context.toLowerCase();
+				const tokens = lower.split(/[^\\p{L}\\p{N}]+/u);
+				let score = lower === query ? 200 : lower.includes(query) ? 80 : 0;
+				for (const word of words) {
+					if (tokens.includes(word)) score += 30;
+					else if (lower.includes(word)) score += 10;
+					if (near === word) score += 24;
+					else if (near.split(/[^\\p{L}\\p{N}]+/u).includes(word)) score += 16;
+					else if (near.includes(word)) score += 6;
+				}
+				if (!score && query !== role) continue;
+				if (words.includes(role)) score += 12;
+				const r = el.getBoundingClientRect();
+				if (r.width < 1 || r.height < 1) continue;
+				const visible = r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+				ranked.push({el, score, visible, role, name, context});
+			}
+			ranked.sort((a,b) => b.score - a.score || b.visible - a.visible);
+			const matches = ranked.slice(0, ${limit}).map(({el, role, name, context}) => {
+				const shorten = s => s.length <= 160 ? s : s.slice(0, 79) + '…' + s.slice(-80);
+				return {ref: controlRef(el, ${this.nextRef}), role, name:shorten(name), context:shorten(context)};
+			});
+			return {total: ranked.length, truncated: ranked.length > matches.length, matches};
+		})()`);
+		for (const item of result.matches) this.nextRef = Math.max(this.nextRef, Number(item.ref.slice(2)));
+		return result;
+	}
+
+	/** A browser pointer move, not a synthetic DOM event. Recheck the same ref after page handlers run. */
+	async hover(ref: string, signal?: AbortSignal): Promise<void> {
+		if (typeof ref !== "string" || !/^@e[1-9]\d{0,15}$/.test(ref)) throw new Error("Use a control ref from find or snapshot");
+		const resolve = `
+			${CONTROL_HELPERS}
+			const ref = ${JSON.stringify(ref)};
+			const hits = queryAllDeep(document, '[data-lsu-ref="'+ref+'"]').filter(el => globalThis.__lsuIds?.get(el) === ref);
+			const target = hits.length === 1 && hits[0];
+			const el = target && target.matches(candidates) && (!identities.has(target) ||
+				identities.get(target) === identity(target)) && target;
+			const over = (x,y) => {
+				for (let node = el; node; node = node.getRootNode().host) {
+					if (!node.contains(node.getRootNode().elementFromPoint(x,y))) return false;
+				}
+				return true;
+			};
+		`;
+		signal?.throwIfAborted();
+		const point = await this.eval<{x:number; y:number} | null>(`(() => {
+			${resolve}
+			if (!el || !available(el)) return null;
+			el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+			const rect = available(el);
+			if (!rect) return null;
+			const x = (Math.max(0,rect.left) + Math.min(innerWidth,rect.right)) / 2;
+			const y = (Math.max(0,rect.top) + Math.min(innerHeight,rect.bottom)) / 2;
+			return over(x,y) ? {x,y} : null;
+		})()`);
+		if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) throw new Error("Stale, unavailable or covered control. Find it again.");
+		signal?.throwIfAborted();
+		// Hidden tabs can defer a move until Chromium's five-second input timeout.
+		// Request a single frame after dispatch, discard the pixel and await the actual
+		// input acknowledgement. Focus emulation would send visibility events to the site.
+		// Visible tabs usually acknowledge within a frame. A redundant frame request
+		// after scrolling can itself stall for seconds, so only nudge a pending move.
+		const move = this.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x: point.x, y: point.y});
+		const nudge = setTimeout(() => {
+			void this.cdp.send("Page.captureScreenshot", {clip: {x:0, y:0, width:1, height:1, scale:1}}).catch(() => {});
+		}, 48);
+		try { await move; } finally { clearTimeout(nudge); }
+		signal?.throwIfAborted();
+		// A bare :hover only matches links in quirks mode.
+		if (!await this.eval(`(() => {
+			${resolve}
+			return !!el && available(el) && el.matches('[data-lsu-ref]:hover') && over(${point.x},${point.y});
+		})()`)) {
+			throw new Error("Hover unconfirmed. Inspect this tab before trying again.");
+		}
 	}
 
 	/** Extracts every visible form field with its `@eN` ref, label, current value, and `<select>` options. */
