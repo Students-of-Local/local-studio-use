@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { findChromiumBinaries } from "./browser.ts";
-import { COMMAND_NAME, HANDS_COMMAND, MCP_SERVER_NAME, type ComputerReport, computerReport, handsHowTo } from "./computer.ts";
+import { COMMAND_NAME, HANDS_COMMAND, MCP_SERVER_NAME, type ComputerReport, computerReport, handsHowTo, linuxReadiness } from "./computer.ts";
 import { banner, c, sym } from "./ui.ts";
 
 const LEGACY_SERVER_NAMES = ["local-studio-computer", "local-studio-browser"] as const;
@@ -31,6 +31,7 @@ export interface DoctorResult {
 	platform: NodeJS.Platform;
 	arch: string;
 	computer: ComputerReport;
+	readiness?: ReturnType<typeof linuxReadiness>;
 	browsers: { name: string; path: string }[];
 	lss: LssReport;
 	harnesses: HarnessEntry[];
@@ -196,6 +197,7 @@ export function doctorGrantHint(
 	computer: Pick<ComputerReport, "grants" | "missing">,
 	env: NodeJS.ProcessEnv = process.env,
 ): string | null {
+	if (platform === "linux") return linuxReadiness(computer).message;
 	const failedGrants = computer.grants.filter((g) => !g.ok);
 	if (!computer.missing.length && !failedGrants.length) return null;
 	if (platform === "darwin") {
@@ -208,9 +210,6 @@ export function doctorGrantHint(
 		if (scope) parts.push(scope);
 		if (forSsh) parts.push("ssh");
 		return `Run '${parts.join(" ")}' to pop up the drag-and-drop icon beside System Settings.`;
-	}
-	if (platform === "linux" && failedGrants.some((g) => g.name === "Apps")) {
-		return `Run '${COMMAND_NAME} grant --apply' to check and enable desktop accessibility.`;
 	}
 	if (computer.missing.length) {
 		return `Run '${COMMAND_NAME} grant' to grant OS permissions.`;
@@ -232,13 +231,15 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 		};
 	});
 
-	const ok = Boolean(computer.helper && computer.answered && computer.missing.length === 0);
+	const readiness = process.platform === "linux" ? linuxReadiness(computer) : undefined;
+	const ok = readiness?.ok ?? Boolean(computer.helper && computer.answered && computer.missing.length === 0);
 	const report: DoctorResult = {
 		ok,
 		node: process.version,
 		platform: process.platform,
 		arch: process.arch,
 		computer,
+		readiness,
 		browsers,
 		lss,
 		harnesses,
@@ -252,7 +253,10 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 	process.stdout.write(`${banner("Doctor")}\n`);
 	process.stdout.write(`  ${sym.ok} Runtime: Node ${report.node} (${report.platform}/${report.arch})\n`);
 
-	if (!computer.helper) {
+	if (readiness) {
+		if (computer.helper) process.stdout.write(`  Native helper: ${computer.helper}\n`);
+		process.stdout.write(`  ${ok ? sym.ok : sym.fail} ${readiness.message}\n`);
+	} else if (!computer.helper) {
 		process.stdout.write(`  ${sym.fail} Native helper (${HANDS_COMMAND}): not found\n`);
 		process.stdout.write(`    ${c.dim(handsHowTo())}\n`);
 	} else if (!computer.answered) {
@@ -273,7 +277,7 @@ export async function runDoctor(opts: { json?: boolean } = {}): Promise<number> 
 	if (browsers.length) {
 		process.stdout.write(`  ${sym.ok} Zero-extension browsers (${browsers.length}): ${browsers.map((b) => b.name).join(", ")}\n`);
 	} else {
-		process.stdout.write(`  ${sym.warn} Zero-extension CDP browsers: none found (OS computer use still drives Safari/Firefox)\n`);
+		process.stdout.write(`  ${sym.warn} Zero-extension CDP browsers: none found${readiness ? "" : " (OS computer use still drives Safari/Firefox)"}\n`);
 	}
 
 	if (lss.installed) {

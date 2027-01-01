@@ -466,10 +466,14 @@ const CLICK_ACTIONS: &[&str] = &[
 
 impl Engine {
     pub fn new(connector: bool) -> Engine {
+        Self::with_backend(connector, Backend::detect())
+    }
+
+    fn with_backend(connector: bool, backend: Backend) -> Engine {
         Engine {
             connector,
             probes: std::sync::OnceLock::new(),
-            backend: Backend::detect(),
+            backend,
             atspi: None,
             snaps: HashMap::new(),
             latest: None,
@@ -484,8 +488,9 @@ impl Engine {
         self.probes.get_or_init(|| {
             let (send, recv) = std::sync::mpsc::sync_channel::<Probe>(1);
             let connector = self.connector;
+            let backend = self.backend.clone();
             std::thread::spawn(move || {
-                let mut reader = Engine::new(connector);
+                let mut reader = Engine::with_backend(connector, backend);
                 for probe in recv { probe(&mut reader); }
             });
             send
@@ -534,7 +539,19 @@ impl Engine {
         };
         let rows: Vec<Value> = [("Apps", apps), ("Windows", windows), ("Screenshots", shot::available(&self.backend, self.mode()))]
             .into_iter()
-            .map(|(name, r)| json!({"name": name, "ok": r.is_ok(), "text": r.unwrap_or_else(|e| e)}))
+            .map(|(name, r)| {
+                let ok = r.is_ok();
+                let mut row = json!({"name": name, "ok": ok, "text": r.unwrap_or_else(|e| e)});
+                if name == "Windows" && !ok {
+                    row["reason"] = match &self.backend {
+                        Backend::Hyprland(_) => "hyprland_unavailable",
+                        Backend::AtspiOnly(d) if d.to_lowercase().contains("hyprland") => "hyprland_unavailable",
+                        Backend::AtspiOnly(_) => "accessibility_only",
+                        _ => "ipc_unavailable",
+                    }.into();
+                }
+                row
+            })
             .collect();
         json!({"missing": missing, "grants": rows})
     }
