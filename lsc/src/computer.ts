@@ -627,7 +627,7 @@ export class ComputerClient {
 	async grantReport(timeout = GRANTS_TIMEOUT_MS): Promise<GrantReport> {
 		try {
 			const res = (await this.request("hands/grants", {}, timeout)) as GrantReport;
-			if (process.platform === "linux" && !Array.isArray(res?.missing)) return { grants: [], missing: [] };
+			if (process.platform === "linux" && !Array.isArray(res?.missing)) return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: [], incomplete: true };
 			return { grants: Array.isArray(res?.grants) ? res.grants : [], missing: Array.isArray(res?.missing) ? res.missing : [], program: res?.program };
 		} catch (err) {
 			if ((err as { code?: number }).code === NO_METHOD) return { grants: [], missing: [] };
@@ -871,6 +871,7 @@ export class LocalComputer {
 }
 
 interface GrantReport {
+	incomplete?: boolean;
 	grants: Grant[];
 	missing: MissingGrant[];
 	program?: { name: string; path: string };
@@ -902,11 +903,11 @@ export function linuxReadiness(report: GrantReport & Partial<ComputerReport>) {
 			? `Cannot reach the desktop session bus. ${recheck}`
 			: `AT-SPI is unavailable. Check that at-spi2-core is installed and running. ${recheck}`);
 	}
-	if (!apps || apps.reason !== undefined || missing.some(name => !["windows", "screenshots"].includes(name))) {
+	if (!apps || typeof apps.text !== "string" || !apps.text.trim() || report.incomplete || apps.reason !== undefined || missing.some(name => !["windows", "screenshots"].includes(name))) {
 		return result("unknown", `Desktop access unverified. Check the native helper version. ${recheck}`);
 	}
-	const capture = shot?.ok && shot.reason === undefined && !missing.includes("screenshots") ? "Screenshots available." : "Screenshots unavailable or unverified (optional).";
-	if (!missing.includes("windows")) {
+	const capture = shot?.ok && typeof shot.text === "string" && shot.text.trim() && shot.reason === undefined && !missing.includes("screenshots") ? "Screenshots available." : "Screenshots unavailable or unverified (optional).";
+	if (!missing.includes("windows") && typeof windows?.text === "string" && windows.text.trim()) {
 		if (windows?.ok && windows.reason === undefined) return result("ready", `AT-SPI and window listing available. ${capture}`);
 		if (windows?.ok === false && windows.reason === "accessibility_only") {
 			return result("accessibility_only", `Accessibility-only desktop. Only windows exposed through AT-SPI can be listed. ${capture}`);

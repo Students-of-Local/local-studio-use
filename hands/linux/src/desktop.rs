@@ -1,10 +1,12 @@
 //! Windows and workspaces from the window manager: Hyprland and Sway over their IPC sockets, X11 through EWMH, and on
 //! GNOME and KDE under Wayland nothing (they offer no window list to other programs), where AT-SPI's frames stand in.
 
+use serde::Deserialize;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::sync::{Arc, OnceLock};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,9 +32,13 @@ pub struct WmWindow {
     pub dialog: bool,
 }
 
+// A probe worker and the main engine share the first connected socket and process identity.
+#[derive(Clone, Debug)]
+pub struct Hypr(PathBuf, Arc<OnceLock<(u64, u64, (u32, u64))>>);
+
 #[derive(Clone, Debug)]
 pub enum Backend {
-    Hyprland(PathBuf),
+    Hyprland(Hypr),
     Sway(PathBuf),
     X11(String),
     /// No window manager Local Studio can ask: GNOME or KDE on Wayland, or anything else. The name is XDG_CURRENT_DESKTOP.
@@ -65,10 +71,10 @@ fn hypr_pin(root: &Path, sig: &str) -> Backend {
     if Path::new(sig).file_name() != Some(sig.as_ref()) {
         return Backend::AtspiOnly("Hyprland".into());
     }
-    Backend::Hyprland(root.join(sig).join(".socket.sock"))
+    Backend::Hyprland(Hypr(root.join(sig).join(".socket.sock"), Arc::default()))
 }
 
-fn discover_hypr(root: &Path) -> io::Result<Option<PathBuf>> {
+fn discover_hypr(root: &Path) -> io::Result<Option<Hypr>> {
     let deadline = Instant::now() + Duration::from_millis(250);
     match root.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -79,13 +85,13 @@ fn discover_hypr(root: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 // Only a complete scan proves uniqueness. An unresponsive peer could be another session.
-fn unique_hypr(entries: impl Iterator<Item = io::Result<PathBuf>>, deadline: Instant) -> io::Result<Option<PathBuf>> {
+fn unique_hypr(entries: impl Iterator<Item = io::Result<PathBuf>>, deadline: Instant) -> io::Result<Option<Hypr>> {
     let mut found = None;
     for (index, dir) in entries.enumerate() {
         if index >= 32 || Instant::now() >= deadline {
             return Err(ErrorKind::TimedOut.into());
         }
-        let sock = dir?.join(".socket.sock");
+        let sock = Hypr(dir?.join(".socket.sock"), Arc::default());
         let reply = match hypr_request(&sock, "j/version", deadline) {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => continue,
             other => other?,
@@ -118,16 +124,20 @@ impl Backend {
         let wayland = env("WAYLAND_DISPLAY");
         let display = env("DISPLAY");
         // Check Hyprland/Sway sockets when WM env vars were stripped (e.g. a service or MCP host with WAYLAND_DISPLAY set).
-        let hyprland = env("XDG_CURRENT_DESKTOP").is_some_and(|s| s.to_lowercase().contains("hyprland"));
+        let desktop = env("XDG_CURRENT_DESKTOP");
+        let named = |wm| desktop.as_ref().is_some_and(|d| d.split(':').any(|s| s.eq_ignore_ascii_case(wm)));
+        let hyprland = named("Hyprland");
         if wayland.is_some() || display.is_none() || hyprland {
-            match discover_hypr(&rt.join("hypr")) {
-                Ok(Some(sock)) => return Backend::Hyprland(sock),
-                Ok(None) if !hyprland => {}
-                _ => return Backend::AtspiOnly("Hyprland".into()),
+            if desktop.is_none() || hyprland {
+                match discover_hypr(&rt.join("hypr")) {
+                    Ok(Some(sock)) => return Backend::Hyprland(sock),
+                    Ok(None) if !hyprland => {}
+                    _ => return Backend::AtspiOnly("Hyprland".into()),
+                }
             }
-            if let Some(sock) = only(&rt, |n| n.starts_with("sway-ipc.") && n.ends_with(".sock")) {
-                if UnixStream::connect(&sock).is_ok() {
-                    return Backend::Sway(sock);
+            if desktop.is_none() || named("sway") {
+                if let Some(sock) = only(&rt, |n| n.starts_with("sway-ipc.") && n.ends_with(".sock")) {
+                    if UnixStream::connect(&sock).is_ok() { return Backend::Sway(sock); }
                 }
             }
         }
@@ -136,7 +146,7 @@ impl Backend {
                 return Backend::X11(d);
             }
         }
-        Backend::AtspiOnly(env("XDG_CURRENT_DESKTOP").unwrap_or_else(|| "unknown".into()))
+        Backend::AtspiOnly(desktop.unwrap_or_else(|| "unknown".into()))
     }
 
     pub fn name(&self) -> String {
@@ -158,6 +168,17 @@ impl Backend {
             Backend::Sway(s) => sway_windows(s),
             Backend::X11(d) => x11::windows(d),
             Backend::AtspiOnly(_) => Ok(vec![]),
+        }
+    }
+
+    // Grants only need a valid list. Focus and monitor queries can each take several seconds.
+    pub fn check_windows(&self) -> Result<(), String> {
+        if let Backend::Hyprland(s) = self {
+            let clients = hypr_request(s, "j/clients", Instant::now() + Duration::from_millis(300))
+                .map_err(|e| e.to_string())?;
+            parse_hypr_clients(&clients, None).map(drop)
+        } else {
+            self.windows().map(drop)
         }
     }
 
@@ -294,12 +315,12 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn hypr(sock: &Path, cmd: &str) -> Result<String, String> {
+fn hypr(sock: &Hypr, cmd: &str) -> Result<String, String> {
     hypr_request(sock, cmd, Instant::now() + Duration::from_secs(3))
         .map_err(|e| format!("hyprland socket: {e}"))
 }
 
-fn hypr_request(sock: &Path, cmd: &str, deadline: Instant) -> io::Result<String> {
+fn hypr_request(Hypr(sock, pin): &Hypr, cmd: &str, deadline: Instant) -> io::Result<String> {
     use async_io::{block_on, Async, Timer};
     use futures_util::future::{select, Either};
 
@@ -309,11 +330,17 @@ fn hypr_request(sock: &Path, cmd: &str, deadline: Instant) -> io::Result<String>
             return Err(ErrorKind::InvalidInput.into());
         }
     }
-    if !sock.symlink_metadata()?.file_type().is_socket() {
+    let meta = sock.symlink_metadata()?;
+    if !meta.file_type().is_socket() || pin.get().is_some_and(|p| (p.0, p.1) != (meta.dev(), meta.ino())) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let exchange = async {
+    let exchange = async move {
         let s = Async::<UnixStream>::connect(sock).await?;
+        let peer = peer_process(s.get_ref()).ok_or(ErrorKind::InvalidData)?;
+        let identity = (meta.dev(), meta.ino(), peer);
+        if pin.get_or_init(|| identity) != &identity {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let mut bytes = cmd.as_bytes();
         while !bytes.is_empty() {
             let n = s.write_with(|mut stream| stream.write(bytes)).await?;
@@ -342,30 +369,20 @@ fn hypr_request(sock: &Path, cmd: &str, deadline: Instant) -> io::Result<String>
 fn parse_hypr_clients(json: &str, active: Option<&str>) -> Result<Vec<WmWindow>, String> {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     v.as_array()
-        .map(|a| {
+        .and_then(|a| {
             a.iter()
                 .filter(|c| c["mapped"].as_bool() != Some(false))
-                .filter_map(|c| {
+                .map(|c| {
                     let addr = c["address"].as_str()?;
-                    let id = i64::from_str_radix(addr.trim_start_matches("0x"), 16).ok()?;
+                    let id = i64::from_str_radix(addr.strip_prefix("0x")?, 16).ok().filter(|id| *id > 0)?;
                     let ws = c["workspace"]["name"].as_str().map(str::to_string);
                     let hidden = c["hidden"].as_bool() == Some(true)
                         || ws.as_deref().is_some_and(|w| w.starts_with("special:"));
-                    let at = c["at"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
-                    let size = c["size"].as_array().map(|p| {
-                        (
-                            p[0].as_i64().unwrap_or(0) as i32,
-                            p[1].as_i64().unwrap_or(0) as i32,
-                        )
-                    });
+                    let [x, y] = <[i32; 2]>::deserialize(&c["at"]).ok()?;
+                    let [w, h] = <[i32; 2]>::deserialize(&c["size"]).ok()?;
                     Some(WmWindow {
                         id,
-                        pid: c["pid"].as_i64().unwrap_or(0).max(0) as u32,
+                        pid: u32::try_from(c["pid"].as_i64()?.max(0)).ok()?,
                         title: c["title"].as_str().unwrap_or("").to_string(),
                         app: c["class"]
                             .as_str()
@@ -374,7 +391,7 @@ fn parse_hypr_clients(json: &str, active: Option<&str>) -> Result<Vec<WmWindow>,
                             .to_string(),
                         workspace: ws,
                         visible: !hidden,
-                        rect: at.zip(size).map(|((x, y), (w, h))| (x, y, w, h)),
+                        rect: Some((x, y, w, h)),
                         focused: active == Some(addr),
                         dialog: false,
                     })
@@ -384,7 +401,7 @@ fn parse_hypr_clients(json: &str, active: Option<&str>) -> Result<Vec<WmWindow>,
         .ok_or_else(|| "invalid Hyprland client list".to_string())
 }
 
-fn hypr_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
+fn hypr_windows(sock: &Hypr) -> Result<Vec<WmWindow>, String> {
     let clients = hypr(sock, "j/clients")?;
     let active: Value = serde_json::from_str(&hypr(sock, "j/activewindow").unwrap_or_default())
         .unwrap_or(Value::Null);
@@ -446,8 +463,11 @@ pub fn sway_claim_pid(sock: &Path, pid: u32) -> Result<(), String> {
 /// The process behind Sway's IPC socket (the kernel's peer credentials, not anything Sway says), with its start time
 /// so a later process given the same pid isn't taken for it.
 pub fn sway_process(sock: &Path) -> Option<(u32, u64)> {
+    peer_process(&UnixStream::connect(sock).ok()?)
+}
+
+fn peer_process(s: &UnixStream) -> Option<(u32, u64)> {
     use std::os::fd::AsRawFd;
-    let s = UnixStream::connect(sock).ok()?;
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let r = unsafe {
@@ -857,7 +877,7 @@ mod tests {
             dir.join(".socket.sock")
         }
 
-        fn serve(&mut self, name: &str, reply: &'static str) -> PathBuf {
+        fn serve(&mut self, name: &str, reply: &'static str, clients: &'static str) -> PathBuf {
             let sock = self.endpoint(name);
             let listener = UnixListener::bind(&sock).unwrap();
             self.1.push((sock.clone(), std::thread::spawn(move || {
@@ -866,7 +886,7 @@ mod tests {
                     let mut buf = [0; 64];
                     let n = s.read(&mut buf).unwrap();
                     if n == 0 { break; }
-                    let response = if &buf[..n] == b"j/version" { reply } else { "[]" };
+                    let response = if &buf[..n] == b"j/version" { reply } else { clients };
                     let _ = s.write_all(response.as_bytes());
                 }
             })));
@@ -891,17 +911,20 @@ mod tests {
         let mut sessions = Sessions::new();
         let root = sessions.0.clone();
         drop(UnixListener::bind(sessions.endpoint("dead")).unwrap());
-        assert_eq!(discover_hypr(&root).unwrap(), None);
-        let live = sessions.serve("live", VERSION);
+        assert!(discover_hypr(&root).unwrap().is_none());
+        let live = sessions.serve("live", VERSION, "[]");
         for n in 0..30 { sessions.endpoint(&n.to_string()); }
-        assert_eq!(discover_hypr(&root).unwrap(), Some(live.clone()));
+        assert_eq!(discover_hypr(&root).unwrap().unwrap().0, live);
         sessions.endpoint("extra");
         assert!(discover_hypr(&root).is_err());
-        sessions.serve("late", VERSION);
+        let late = UnixListener::bind(sessions.endpoint("beyond")).unwrap();
+        sessions.serve("late", VERSION, "[]");
+        late.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_millis(250);
         let entries = (0..31).map(|i| Ok(root.join(i.to_string())));
-        let overflow = entries.chain([Ok(root.join("live")), Ok(root.join("late"))]);
+        let overflow = entries.chain([Ok(root.join("live")), Ok(root.join("beyond"))]);
         assert_eq!(unique_hypr(overflow, deadline).unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(late.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         for next in [Ok(root.join("late")), Err(ErrorKind::PermissionDenied.into())] {
             assert!(unique_hypr([Ok(root.join("live")), next].into_iter(), deadline).is_err());
         }
@@ -911,8 +934,8 @@ mod tests {
     fn hyprland_rejects_indeterminate_peers_in_either_order() {
         use std::os::fd::AsRawFd;
         let mut sessions = Sessions::new();
-        sessions.serve("live", VERSION);
-        sessions.serve("bad", "{}");
+        sessions.serve("live", VERSION, "[]");
+        sessions.serve("bad", "{}", "[]");
         let silent = UnixListener::bind(sessions.endpoint("silent")).unwrap();
         let busy = UnixListener::bind(sessions.endpoint("busy")).unwrap();
         assert_eq!(unsafe { libc::listen(busy.as_raw_fd(), 0) }, 0);
@@ -924,7 +947,7 @@ mod tests {
                 let entries = pair.into_iter().map(|name| Ok(sessions.0.join(name)));
                 let start = Instant::now();
                 assert!(unique_hypr(entries, start + Duration::from_millis(100)).is_err());
-                assert!(start.elapsed() < Duration::from_secs(1));
+                assert!(start.elapsed() < Duration::from_millis(250));
             }
         }
         silent.set_nonblocking(true).unwrap();
@@ -949,13 +972,74 @@ mod tests {
         drop(UnixListener::bind(&endpoint).unwrap());
         assert!(backend.windows().is_err());
         fs::remove_file(&endpoint).unwrap();
-        sessions.serve("original", VERSION);
+        sessions.serve("original", VERSION, "[]");
         assert!(backend.windows().unwrap().is_empty());
         fs::rename(&endpoint, endpoint.with_extension("old")).unwrap();
         sessions.1[0].0.set_extension("old");
         assert!(backend.windows().is_err());
         assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
         assert!(!hypr_pin(&sessions.0, "../other").has_wm());
+        let replacement = UnixListener::bind(&endpoint).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert!(backend.windows().is_err());
+        assert_eq!(replacement.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn desktop_detection_and_grants() {
+        if let Ok(case) = std::env::var("LSU_HYPR_TEST") {
+            let mut engine = crate::engine::Engine::new(false);
+            match case.as_str() {
+                "GNOME" => assert_eq!(Backend::detect().name(), "atspi-only (GNOME)"),
+                "sway" => assert_eq!(Backend::detect().name(), "sway"),
+                "Hyprland" => {
+                    let path = runtime_dir().join("hypr/live/.socket.sock");
+                    let old = path.with_extension("old");
+                    fs::rename(&path, &old).unwrap();
+                    let other = UnixListener::bind(runtime_dir().join("hypr/stale/.socket.sock")).unwrap();
+                    other.set_nonblocking(true).unwrap();
+                    let row = &engine.grants()["grants"][1]; // starts the probe worker after disconnect
+                    fs::rename(old, path).unwrap();
+                    assert_eq!(row["reason"], "hyprland_unavailable");
+                    assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+                }
+                _ => {
+                    let start = Instant::now();
+                    let row = &engine.grants()["grants"][1];
+                    assert_eq!(row["ok"], case == "live");
+                    if case != "live" { assert_eq!(row["reason"], "hyprland_unavailable"); }
+                    assert!(start.elapsed() < Duration::from_millis(1700));
+                }
+            }
+            return;
+        }
+        let mut sessions = Sessions::new();
+        let run = |root: &Path, desktop: &str, pin: &str| {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap()).env_clear()
+                .args(["--exact", "desktop::tests::desktop_detection_and_grants"])
+                .env("XDG_RUNTIME_DIR", root).env("WAYLAND_DISPLAY", "wayland-test")
+                .env("XDG_CURRENT_DESKTOP", desktop).env("HYPRLAND_INSTANCE_SIGNATURE", pin)
+                .env("LSU_HYPR_TEST", if pin.is_empty() { desktop } else { pin }).status().unwrap().success());
+        };
+        sessions.endpoint("hypr/stale");
+        sessions.serve("hypr/live", VERSION, "[]");
+        run(&sessions.0, "Hyprland", "missing");
+        run(&sessions.0, "Hyprland", "");
+        let silent = UnixListener::bind(sessions.endpoint("hypr/silent")).unwrap();
+        silent.set_nonblocking(true).unwrap();
+        run(&sessions.0, "GNOME", "");
+        for i in 0..33 { sessions.endpoint(&format!("hypr/{i}")); }
+        let _sway = UnixListener::bind(sessions.0.join("sway-ipc.test.sock")).unwrap();
+        run(&sessions.0, "sway", "");
+        assert_eq!(silent.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        sessions.serve("hypr/malformed", VERSION, "[{}]");
+        run(&sessions.0, "Hyprland", "malformed");
+        run(&sessions.0, "Hyprland", "live");
+        run(&sessions.0, "Hyprland", "silent");
+        let mut cmd = String::new();
+        silent.accept().unwrap().0.read_to_string(&mut cmd).unwrap();
+        assert_eq!(cmd, "j/clients");
+        assert_eq!(silent.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -982,7 +1066,15 @@ mod tests {
            "workspace":{"id":-98,"name":"special:local-studio"},"class":"gnome-calculator","title":"Calculator","pid":4300},
           {"address":"0x1","mapped":false,"workspace":{"id":1,"name":"1"},"class":"x","title":"y","pid":1}
         ]"#;
-        assert!(parse_hypr_clients("not a list", None).is_err());
+        for invalid in ["not a list", "[{}]", r#"[{"address":"invalid"}]"#] {
+            assert!(parse_hypr_clients(invalid, None).is_err());
+        }
+        for field in ["[10,20]", "[800,600]"] {
+            for short in ["[]", "[10]"] {
+                assert!(parse_hypr_clients(&json.replace(field, short), None).is_err());
+            }
+        }
+        assert!(parse_hypr_clients("[]", None).unwrap().is_empty());
         let w = parse_hypr_clients(json, Some("0x55d4c0a1b2c0")).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!(w[0].id, 0x55d4c0a1b2c0);

@@ -29,13 +29,16 @@ test("Linux doctor and one live MCP session agree on each desktop capability and
 	const client = new Client({ name: "desktop-check", version: "1" });
 	t.after(() => client.close());
 	await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "mcp", "--tools", "computer"], env }));
-	const apps = { name: "Apps", ok: true }, windows = { name: "Windows", ok: true }, shot = { name: "Screenshots", ok: true };
+	const apps = { name: "Apps", ok: true, text: "AT-SPI" }, windows = { name: "Windows", ok: true, text: "hyprland" }, shot = { name: "Screenshots", ok: true, text: "export" };
 	const all = [apps, windows, shot];
-	const failed = { name: "Windows", ok: false };
+	const failed = { ...windows, ok: false };
 	let calls = 0;
 	for (const [grants, missing, state, hint] of [
 		[null, [], "unknown", /unverified/i],
 		[all, null, "unknown", /unverified/i],
+		[[{ ...apps, text: undefined }, windows], [], "unknown", /unverified/i],
+		[[{ ...apps, text: 1 }, windows], [], "unknown", /unverified/i],
+		[[{ ...apps, ok: false, text: "no session bus" }], null, "blocked", /logged-in desktop/i],
 		[[windows], [], "unknown", /unverified/i],
 		[[...all, { ...apps, ok: false }], [], "unknown", /unverified/i],
 		[[{ ...apps, reason: "unknown" }, windows], [], "unknown", /unverified/i],
