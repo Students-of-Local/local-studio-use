@@ -906,16 +906,21 @@ export function linuxReadiness(report: GrantReport & Partial<ComputerReport>) {
 	if (!apps || typeof apps.text !== "string" || !apps.text.trim() || report.incomplete || apps.reason !== undefined || missing.some(name => !["windows", "screenshots"].includes(name))) {
 		return result("unknown", `Desktop access unverified. Check the native helper version. ${recheck}`);
 	}
-	const capture = shot?.ok && typeof shot.text === "string" && shot.text.trim() && shot.reason === undefined && !missing.includes("screenshots") ? "Screenshots available." : "Screenshots unavailable or unverified (optional).";
+	const screenshots = missing.includes("screenshots") || shot?.ok === false ? "unavailable"
+		: shot?.ok && typeof shot.text === "string" && shot.text.trim() && shot.reason === undefined ? "available" : "unverified";
+	const capture = screenshots === "available" ? "Screenshots available." : `Screenshots ${screenshots} (optional).`;
+	const desktop = (state: "ready" | "accessibility_only" | "degraded", summary: string, next = "") => ({
+		...result(state, [summary, capture, next].filter(Boolean).join(" ")), screenshots,
+	});
 	if (!missing.includes("windows") && typeof windows?.text === "string" && windows.text.trim()) {
-		if (windows?.ok && windows.reason === undefined) return result("ready", `AT-SPI and window listing available. ${capture}`);
+		if (windows?.ok && windows.reason === undefined) return desktop("ready", "AT-SPI and window listing available.");
 		if (windows?.ok === false && windows.reason === "accessibility_only") {
-			return result("accessibility_only", `Accessibility-only desktop. Only windows exposed through AT-SPI can be listed. ${capture}`);
+			return desktop("accessibility_only", "Accessibility-only desktop. Only windows exposed through AT-SPI can be listed.");
 		}
 	}
 	const why = windows?.reason === "hyprland_unavailable" ? "Hyprland IPC unavailable"
 		: windows?.reason === "ipc_unavailable" ? "Window manager IPC unavailable" : "Window access unverified";
-	return result("degraded", `AT-SPI connected. ${why}. Reconnect LSU from the active desktop session. ${recheck}`);
+	return desktop("degraded", `AT-SPI connected. ${why}.`, `Reconnect LSU from the active desktop session. ${recheck}`);
 }
 
 export async function computerReport(budget = REPORT_BUDGET_MS): Promise<ComputerReport> {

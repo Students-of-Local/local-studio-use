@@ -38,10 +38,32 @@ pub struct WmWindow {
 #[derive(Clone, Debug)]
 pub struct Hypr(PathBuf, Arc<OnceLock<(u64, u64, (u32, u64))>>);
 
+// All Sway requests, including the hold subprocess, address the same kernel socket
+// object. A new listener at the original pathname cannot inherit this selection.
+#[derive(Clone, Debug)]
+pub struct SwayEndpoint {
+    _socket: Arc<std::fs::File>,
+    address: PathBuf,
+}
+
+impl SwayEndpoint {
+    fn open(path: &Path) -> io::Result<Self> {
+        let socket = socket_handle(path)?;
+        if !socket.metadata()?.file_type().is_socket() { return Err(ErrorKind::InvalidInput.into()); }
+        let address = format!("/proc/{}/fd/{}", std::process::id(), socket.as_raw_fd()).into();
+        Ok(Self { _socket: Arc::new(socket), address })
+    }
+}
+
+impl std::ops::Deref for SwayEndpoint {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.address }
+}
+
 #[derive(Clone, Debug)]
 pub enum Backend {
     Hyprland(Hypr),
-    Sway(PathBuf),
+    Sway(SwayEndpoint),
     X11(String),
     /// No window manager Local Studio can ask: GNOME or KDE on Wayland, or anything else. The name is XDG_CURRENT_DESKTOP.
     AtspiOnly(String),
@@ -64,22 +86,34 @@ fn discover_until<T: Send + 'static>(deadline: Instant, scan: impl FnOnce() -> T
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().filter(|_| Instant::now() < deadline)
 }
 
-fn discover_sway(rt: &Path, deadline: Instant) -> io::Result<Option<PathBuf>> {
+// Read through EOF before probing. Entry 33 only establishes overflow.
+fn inventory(mut entries: impl Iterator<Item = io::Result<PathBuf>>, deadline: Instant) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    while Instant::now() < deadline {
+        let next = entries.next();
+        if Instant::now() >= deadline { break; }
+        let Some(path) = next else { return Ok(paths); };
+        if paths.len() == 32 { break; }
+        paths.push(path?);
+    }
+    Err(ErrorKind::TimedOut.into())
+}
+
+fn discover_sway(rt: &Path, deadline: Instant) -> io::Result<Option<SwayEndpoint>> {
+    unique_sway(rt.read_dir()?.map(|e| e.map(|entry| entry.path())), deadline)
+}
+
+fn unique_sway(entries: impl Iterator<Item = io::Result<PathBuf>>, deadline: Instant) -> io::Result<Option<SwayEndpoint>> {
     let mut found = None;
-    for entry in rt.read_dir()? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+    for path in inventory(entries, deadline)? {
+        if Instant::now() >= deadline { return Err(ErrorKind::TimedOut.into()); }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         if !name.starts_with("sway-ipc.") || !name.ends_with(".sock") { continue; }
-        if !entry.file_type()?.is_socket() || found.is_some() { return Err(ErrorKind::InvalidData.into()); }
-        found = Some(entry.path());
+        if found.is_some() { return Err(ErrorKind::InvalidData.into()); }
+        found = Some(SwayEndpoint::open(&path)?);
     }
-    if let Some(sock) = &found {
-        match sway_probe(sock, 7, deadline) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(None),
-            result => result?,
-        }
-    }
+    if Instant::now() >= deadline { return Err(ErrorKind::TimedOut.into()); }
+    if let Some(sock) = &found { sway_probe(sock, 7, deadline)?; }
     Ok(found)
 }
 
@@ -103,12 +137,8 @@ fn discover_hypr(root: &Path, deadline: Instant) -> io::Result<Option<Hypr>> {
 // Only a complete scan proves uniqueness. An unresponsive peer could be another session.
 fn unique_hypr(entries: impl Iterator<Item = io::Result<PathBuf>>, deadline: Instant) -> io::Result<Option<Hypr>> {
     let mut found = None;
-    for (index, dir) in entries.enumerate() {
-        let dir = dir?;
-        if index == 32 && found.is_none() { return Err(ErrorKind::FileTooLarge.into()); }
-        if index >= 32 || Instant::now() >= deadline {
-            return Err(ErrorKind::TimedOut.into());
-        }
+    for dir in inventory(entries, deadline)? {
+        if Instant::now() >= deadline { return Err(ErrorKind::TimedOut.into()); }
         let sock = Hypr(dir.join(".socket.sock"), Arc::default());
         let reply = match hypr_request(&sock, "j/version", deadline) {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => continue,
@@ -134,27 +164,34 @@ impl Backend {
         if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty()) {
             return hypr_pin(&rt.join("hypr"), sig.to_str().unwrap_or_default());
         }
-        if let Some(s) = env("SWAYSOCK") { return Backend::Sway(s.into()); }
+        let sway_path = env("SWAYSOCK");
         let desktop = env("XDG_CURRENT_DESKTOP");
         let named = |wm| desktop.as_ref().is_some_and(|d| d.split(':').any(|s| s.eq_ignore_ascii_case(wm)));
         let (hypr, sway) = (named("Hyprland"), named("sway"));
-        if !hypr && !sway && env("WAYLAND_DISPLAY").is_none() {
-            if let Some(d) = env("DISPLAY") { return Backend::X11(d); }
-        }
-        if !hypr && !sway {
-            if let Some(name) = desktop { return Backend::AtspiOnly(name); }
-        }
         let deadline = Instant::now() + Duration::from_millis(250);
         let unavailable = move || Backend::AtspiOnly(if hypr { "Hyprland" } else { "IPC unavailable" }.into());
         discover_until(deadline, move || {
+            if let Some(path) = &sway_path {
+                match SwayEndpoint::open(Path::new(path)) {
+                    Ok(endpoint) => return Backend::Sway(endpoint),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => return unavailable(),
+                }
+            }
+            if !hypr && !sway {
+                if env("WAYLAND_DISPLAY").is_none() {
+                    if let Some(d) = env("DISPLAY") { return Backend::X11(d); }
+                }
+                if let Some(name) = desktop { return Backend::AtspiOnly(name); }
+            }
+            if Instant::now() >= deadline { return unavailable(); }
             let other = if hypr { Ok(None) } else { discover_sway(&rt, deadline) };
+            if other.is_err() || Instant::now() >= deadline { return unavailable(); }
             let candidate = if sway { Ok(None) } else { discover_hypr(&rt.join("hypr"), deadline) };
             match (candidate, other) {
                 (Ok(Some(sock)), Ok(None)) => Backend::Hyprland(sock),
                 (Ok(None), Ok(Some(sock))) => Backend::Sway(sock),
-                // No Hyprland peer was found before the scan filled. Sway independently answered GET_VERSION.
-                (Err(e), Ok(Some(sock))) if e.kind() == ErrorKind::FileTooLarge => Backend::Sway(sock),
-                (Ok(None), Ok(None)) if !sway && !hypr => Backend::AtspiOnly("unknown".into()),
+                (Ok(None), Ok(None)) if !sway && !hypr && sway_path.is_none() => Backend::AtspiOnly("unknown".into()),
                 (Err(_), Ok(None)) => Backend::AtspiOnly("Hyprland".into()),
                 _ => unavailable(),
             }
@@ -363,7 +400,7 @@ fn hypr_checked(Hypr(sock, pin): &Hypr, handle: std::fs::File, cmd: &str, deadli
     }
     let exchange = async move {
         let s = Async::<UnixStream>::connect(fd_path(&handle)).await?;
-        let now = socket_handle(sock)?.metadata()?;
+        let now = socket_handle(sock).and_then(|f| f.metadata()).map_err(|_| ErrorKind::InvalidData)?;
         if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) { return Err(ErrorKind::InvalidData.into()); }
         if Instant::now() >= deadline { return Err(ErrorKind::TimedOut.into()); }
         let peer = peer_process(s.get_ref()).ok_or(ErrorKind::InvalidData)?;
@@ -490,7 +527,7 @@ fn sway_probe(sock: &Path, kind: u32, deadline: Instant) -> io::Result<()> {
             }
         }
         let v: Value = serde_json::from_slice(&body)?;
-        if (kind == 7 && sway_version_of(&v).is_some()) || (kind == 4 && v["type"] == "root" && v["nodes"].is_array()) {
+        if (kind == 7 && sway_version_of(&v).is_some()) || (kind == 4 && valid_sway_tree(&v)) {
             Ok(())
         } else { Err(ErrorKind::InvalidData.into()) }
     })
@@ -577,6 +614,16 @@ fn sway_ok(sock: &Path, cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn valid_sway_tree(tree: &Value) -> bool {
+    fn children(node: &Value) -> bool {
+        let valid = |n: &Value| matches!(n["type"].as_str(), Some("output" | "workspace" | "con" | "floating_con" | "dockarea"))
+            && children(n);
+        node["nodes"].as_array().is_some_and(|a| a.iter().all(valid))
+            && node.get("floating_nodes").is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(valid)))
+    }
+    tree["type"] == "root" && children(tree)
+}
+
 /// Sway's windows from a GET_TREE reply and the visible workspaces' names (also what the unit tests feed in).
 pub fn parse_sway_tree(tree: &Value, visible: &[String]) -> Vec<WmWindow> {
     fn walk(n: &Value, ws: Option<&str>, visible: &[String], out: &mut Vec<WmWindow>) {
@@ -627,6 +674,7 @@ pub fn parse_sway_tree(tree: &Value, visible: &[String]) -> Vec<WmWindow> {
 
 fn sway_windows(sock: &Path) -> Result<Vec<WmWindow>, String> {
     let tree: Value = serde_json::from_slice(&sway(sock, 4, "")?).map_err(|e| e.to_string())?;
+    if !valid_sway_tree(&tree) { return Err("invalid Sway window tree".into()); }
     let wss: Value = serde_json::from_slice(&sway(sock, 1, "")?).map_err(|e| e.to_string())?;
     let visible: Vec<String> = wss
         .as_array()
@@ -1040,6 +1088,22 @@ mod tests {
     }
 
     #[test]
+    fn disappearing_connected_socket_is_not_a_dead_discovery_candidate() {
+        let sessions = Sessions::new();
+        let path = sessions.endpoint("vanished");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = socket_handle(&path).unwrap();
+        // /proc/self/fd still reaches the original peer after the pathname moves.
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        let target = Hypr(path, Arc::default());
+        let err = hypr_checked(&target, handle, "j/version", Instant::now() + Duration::from_secs(1)).unwrap_err();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap().0.read(&mut [0; 1]).unwrap(), 0);
+        assert!(target.1.get().is_none());
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn replaced_socket_receives_nothing_and_streaming_clients_are_bounded() {
         let sessions = Sessions::new();
         let path = sessions.endpoint("live");
@@ -1089,8 +1153,91 @@ mod tests {
     }
 
     #[test]
+    fn both_scans_stop_at_lookahead_or_expiry_before_contacting_a_candidate() {
+        let sessions = Sessions::new();
+        let path = sessions.0.join("sway-ipc.test.sock");
+        let sway = UnixListener::bind(&path).unwrap();
+        let hypr = UnixListener::bind(sessions.endpoint("live")).unwrap();
+        for pos in [0, 32] {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut seen = 0;
+            let paths = (0..100).map(|i| {
+                seen += 1;
+                Ok(if i == pos { path.clone() } else { sessions.0.join(i.to_string()) })
+            });
+            assert!(unique_sway(paths, deadline).is_err());
+            assert_eq!(seen, 33);
+            let dirs = (0..33).map(|i| Ok(sessions.0.join(if i == pos { "live".into() } else { i.to_string() })));
+            assert_eq!(unique_hypr(dirs, deadline).unwrap_err().kind(), ErrorKind::TimedOut);
+        }
+        let start = Instant::now();
+        let mut seen = 0;
+        let delayed = (0..100).map(|_| {
+            seen += 1;
+            if seen == 1 { std::thread::sleep(Duration::from_millis(60)); }
+            Ok(path.clone())
+        });
+        assert!(unique_sway(delayed, start + Duration::from_millis(30)).is_err());
+        assert_eq!(seen, 1);
+        for socket in [sway, hypr] {
+            socket.set_nonblocking(true).unwrap();
+            assert_eq!(socket.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        }
+    }
+
+    fn reply_once(listener: UnixListener, body: &'static str) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut header = [0; 14];
+            s.read_exact(&mut header).unwrap();
+            header[6..10].copy_from_slice(&(body.len() as u32).to_ne_bytes());
+            s.write_all(&header).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+        })
+    }
+
+    #[test]
+    fn sway_replacement_never_receives_probes_or_window_operations() {
+        let dir = Sessions::new();
+        let sock = dir.0.join("sway-ipc.test.sock");
+        let server = reply_once(UnixListener::bind(&sock).unwrap(), r#"{"major":1,"minor":11}"#);
+        let target = discover_sway(&dir.0, Instant::now() + Duration::from_secs(1)).unwrap().unwrap();
+        server.join().unwrap();
+        let backend = Backend::Sway(target);
+        fs::remove_file(&sock).unwrap();
+        let replacement = UnixListener::bind(&sock).unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        assert!(backend.clone().check_windows().is_err());
+        assert_eq!(replacement.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(backend.windows().is_err());
+        assert!(!backend.focus(7));
+        assert_eq!(replacement.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn sway_tree_rejects_invalid_children_and_floating_collections() {
+        let dir = Sessions::new();
+        for body in [r#"{"type":"root","nodes":[null]}"#, r#"{"type":"root","nodes":[42]}"#,
+            r#"{"type":"root","nodes":[{"type":"output","nodes":[],"floating_nodes":[{}]}]}"#,
+            r#"{"type":"root","nodes":[],"floating_nodes":{}}"#] {
+            let path = dir.0.join("tree");
+            let server = reply_once(UnixListener::bind(&path).unwrap(), body);
+            let result = sway_probe(&path, 4, Instant::now() + Duration::from_secs(1));
+            server.join().unwrap();
+            fs::remove_file(path).unwrap();
+            assert!(result.is_err(), "{body}");
+        }
+    }
+
+    #[test]
     fn sway_detection_and_repeated_grants() {
         if let Ok(case) = std::env::var("LSU_SWAY_TEST") {
+            match case.as_str() {
+                "stale-x11" => return assert_eq!(Backend::detect().name(), "x11"),
+                "stale-gnome" => return assert_eq!(Backend::detect().name(), "atspi-only (GNOME)"),
+                "stale-hypr" => return assert_eq!(Backend::detect().name(), "hyprland"),
+                _ => {}
+            }
             struct Bus;
             #[zbus::interface(name = "org.a11y.Bus")]
             impl Bus {
@@ -1103,7 +1250,7 @@ mod tests {
                 let report = engine.grants();
                 let rows = &report["grants"];
                 assert_eq!(rows[0]["ok"], true, "{report}");
-                if matches!(case.as_str(), "named" | "stripped") {
+                if matches!(case.as_str(), "named" | "stripped" | "pinned") {
                     assert_eq!(rows[1]["text"], "sway lists its windows");
                 } else {
                     assert_eq!(rows[1]["reason"], "ipc_unavailable", "{report}");
@@ -1121,13 +1268,21 @@ mod tests {
                 .env("XDG_RUNTIME_DIR", &root).env("WAYLAND_DISPLAY", "wayland-test")
                 .env("LSU_SWAY_TEST", case).arg(std::env::current_exe().unwrap())
                 .args(["--exact", "desktop::tests::sway_detection_and_repeated_grants"]);
-            if case == "silent" { cmd.env("SWAYSOCK", &sock); }
-            if !matches!(case, "stripped" | "both") { cmd.env("XDG_CURRENT_DESKTOP", "sway"); }
+            if case.starts_with("stale-") { cmd.env("SWAYSOCK", root.join("absent")); }
+            match case {
+                "stale-x11" => { cmd.env_remove("WAYLAND_DISPLAY").env("DISPLAY", ":123"); }
+                "stale-gnome" => { cmd.env("XDG_CURRENT_DESKTOP", "GNOME"); }
+                "stale-hypr" => { cmd.env("XDG_CURRENT_DESKTOP", "Hyprland"); }
+                "silent" | "pinned" => { cmd.env("SWAYSOCK", &sock); }
+                "missing" | "refused" | "ambiguous" | "named" | "named-overflow" => { cmd.env("XDG_CURRENT_DESKTOP", "sway"); }
+                _ => {}
+            }
             if !cmd.status().unwrap().success() { failures.push(case); }
         };
         run("missing");
         drop(UnixListener::bind(&sock).unwrap());
         run("refused");
+        run("stripped-refused");
         fs::remove_file(&sock).unwrap();
         let listener = UnixListener::bind(&sock).unwrap();
         run("silent");
@@ -1151,13 +1306,19 @@ mod tests {
                 s.write_all(body.as_bytes()).unwrap();
             }
         })));
+        run("stripped");
         for i in 0..33 { sessions.endpoint(&format!("hypr/{i}")); }
         run("named");
-        run("stripped");
+        run("hypr-overflow");
         fs::rename(sessions.0.join("hypr"), sessions.0.join("old")).unwrap();
         sessions.endpoint("hypr/stale");
         sessions.serve("hypr/live", VERSION, "[]");
         run("both");
+        for case in ["stale-x11", "stale-gnome", "stale-hypr"] { run(case); }
+        for i in 0..33 { fs::create_dir(root.join(i.to_string())).unwrap(); }
+        run("named-overflow");
+        run("stripped-overflow");
+        run("pinned");
         assert!(failures.is_empty(), "{failures:?}");
     }
 
@@ -1276,6 +1437,7 @@ mod tests {
             ]}]}"#,
         )
         .unwrap();
+        assert!(valid_sway_tree(&tree));
         let w = parse_sway_tree(&tree, &["1".to_string()]);
         assert_eq!(w.len(), 2);
         assert_eq!(

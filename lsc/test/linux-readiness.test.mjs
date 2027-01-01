@@ -33,7 +33,7 @@ test("Linux doctor and one live MCP session agree on each desktop capability and
 	const all = [apps, windows, shot];
 	const failed = { ...windows, ok: false };
 	let calls = 0;
-	for (const [grants, missing, state, hint] of [
+	for (const [grants, missing, state, hint, screenshots] of [
 		[null, [], "unknown", /unverified/i],
 		[all, null, "unknown", /unverified/i],
 		[[{ ...apps, text: undefined }, windows], [], "unknown", /unverified/i],
@@ -47,16 +47,17 @@ test("Linux doctor and one live MCP session agree on each desktop capability and
 		[all, [{ grant: "accessibility", message: "no accessibility bus" }], "blocked", /at-spi2-core/i],
 		[[{ ...apps, ok: false, text: "org.a11y.Bus didn't answer" }], [], "blocked", /at-spi2-core/i],
 		[all, ["unknown"], "unknown", /unverified/i],
-		[[apps], [], "degraded", /window.*unverified/i],
-		[[apps, failed], [], "degraded", /window.*unverified/i],
-		[[apps, { ...failed, reason: "ipc_unavailable" }], [], "degraded", /manager IPC.*lsu doctor/i],
-		[[apps, { ...failed, reason: "hyprland_unavailable" }], [], "degraded", /Hyprland.*IPC.*lsu doctor/i],
-		[all, [{ grant: "Windows" }], "degraded", /window.*unverified/i],
-		[[apps, { ...failed, reason: "accessibility_only" }], [], "accessibility_only", /accessibility.only/i],
-		[[apps, windows], [], "ready", /screenshots.*optional/i],
-		[[apps, windows, { ...shot, ok: false }], [], "ready", /screenshots.*optional/i],
-		[all, [{ grant: "Screenshots" }], "ready", /screenshots.*optional/i],
-		[all, [], "ready", /screenshots available/i],
+		[[apps], [], "degraded", /window access unverified/i, "unverified"],
+		[[apps, failed, { ...shot, ok: false }], [], "degraded", /window access unverified/i, "unavailable"],
+		[[apps, { ...failed, reason: "ipc_unavailable" }, { ...shot, text: "" }], [], "degraded", /manager IPC.*lsu doctor/i, "unverified"],
+		[[apps, { ...failed, reason: "hyprland_unavailable" }, shot], [], "degraded", /Hyprland.*IPC.*lsu doctor/i, "available"],
+		[all, [{ grant: "Windows" }], "degraded", /window access unverified/i, "available"],
+		[all, ["Windows", "Screenshots"], "degraded", /window access unverified/i, "unavailable"],
+		[[apps, { ...failed, reason: "accessibility_only" }], [], "accessibility_only", /accessibility.only/i, "unverified"],
+		[[apps, windows], [], "ready", /screenshots.*optional/i, "unverified"],
+		[[apps, windows, { ...shot, ok: false }], [], "ready", /screenshots.*optional/i, "unavailable"],
+		[all, [{ grant: "Screenshots" }], "ready", /screenshots.*optional/i, "unavailable"],
+		[all, [], "ready", /screenshots available/i, "available"],
 	]) {
 		writeFileSync(join(dir, "state"), JSON.stringify(grants ? { result: { grants, missing, program: { name: "Fixture", path: "/opt/fixture" } } } : { error: { code: -32601, message: "unsupported" } }));
 		const run = args => spawnSync(process.execPath, [cli, "doctor", ...args], { env, encoding: "utf8", timeout: 5000 });
@@ -69,6 +70,8 @@ test("Linux doctor and one live MCP session agree on each desktop capability and
 		assert.equal(text.status, json.status);
 		assert.equal(report.readiness.state, state);
 		assert.match(report.readiness.message, hint);
+		if (screenshots) assert.ok(report.readiness.message.includes(`Screenshots ${screenshots}`), report.readiness.message);
+		assert.equal(report.readiness.screenshots, screenshots);
 		assert.ok(text.stdout.includes(report.readiness.message));
 		const status = await client.callTool({ name: "computer_status", arguments: {} });
 		assert.equal(status.content[0].text, report.readiness.message);
