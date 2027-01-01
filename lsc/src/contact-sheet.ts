@@ -48,7 +48,7 @@ export async function contactSheet(tabs: string[], connect: (id: string) => Prom
 	const width = 1280 * scale, height = 800 * scale;
 	signal.throwIfAborted();
 	// Drain the entire bounded group before the MCP handler releases its exclusive browser gate.
-	const results = await Promise.allSettled(pages.map(async p => p.thumbnail(scale)));
+	const results = await Promise.allSettled(pages.map(async p => p.thumbnail(scale, signal)));
 	signal.throwIfAborted();
 	const sheet = new PNG({ width: cols * (width + gap) + gap, height: rows * (height + band + gap) + gap });
 	sheet.data.fill(Buffer.from("101928ff", "hex"));

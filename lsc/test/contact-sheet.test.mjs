@@ -11,11 +11,21 @@ import { promisify } from "node:util";
 import { PNG } from "pngjs";
 
 const cli = join(process.env.LSC_CLI_OUT_DIR || join(import.meta.dirname, "../dist"), "index.js");
-const code = buildSync({stdin:{resolveDir:import.meta.dirname,contents:'export * from "../src/contact-sheet.ts"; export * from "../src/browser-run.ts"'},
+const code = buildSync({stdin:{resolveDir:import.meta.dirname,contents:'export * from "../src/contact-sheet.ts"; export * from "../src/browser-run.ts"; export * from "../src/browser.ts"; export * from "../src/mcp.ts"'},
 	bundle:true,platform:"node",packages:"external",format:"cjs",write:false});
 const fixture = {};
-new Function("module","require",code.outputFiles[0].text)(fixture,createRequire(import.meta.url));
-const {contactSheet,BrowserGate} = fixture.exports;
+const require = createRequire(import.meta.url);
+let call;
+class Server {
+	setRequestHandler(schema, handler) {
+		if (schema === require("@modelcontextprotocol/sdk/types.js").CallToolRequestSchema) call = handler;
+	}
+	connect() {}
+}
+new Function("module","require","process",code.outputFiles[0].text)(fixture,
+	name => name === "@modelcontextprotocol/sdk/server/index.js" ? {Server} : require(name),
+	{...process,once() {},stdin:{once() {}}});
+const {contactSheet,ZeroExtBrowser,ZeroExtPage,runMcpServer} = fixture.exports;
 const ids = [..."abcdef"];
 const png = (width,height) => PNG.sync.write(new PNG({width,height})).toString("base64");
 const read = base64 => PNG.sync.read(Buffer.from(base64,"base64"));
@@ -31,7 +41,9 @@ test("reject malformed or unresolved selections before capturing even the first 
 		await assert.rejects(contactSheet(tabs,connect,new AbortController().signal));
 		assert.equal(captures,0);
 	}
-	for (const image of ["bad",png(320,200),png(640,400).slice(0,80),"A".repeat(2_000_001)]) {
+	const valid = png(640,400);
+	await assert.rejects(contactSheet(["a","b"],async targetId=>({targetId,thumbnail:async()=>valid.padEnd(2_000_004,"A")}),new AbortController().signal),/Oversized tab preview/);
+	for (const image of ["bad",png(320,200),valid.slice(0,80)]) {
 		await assert.rejects(contactSheet(["a","b"],async targetId=>({targetId,thumbnail:async()=>image}),new AbortController().signal));
 	}
 });
@@ -54,23 +66,39 @@ test("all six captures overlap once and preserve order even when settled in reve
 	assert.deepEqual(tiles.map(t=>[t.tab,pixel(image,t.x,t.y)]),ids.map((id,i)=>[id,i+1]));
 });
 
-for (const cancel of [false,true]) test("drain pending captures before releasing browser gate, cancel="+cancel, async () => {
-	const gate = new BrowserGate(), stop = new AbortController(), slow = Promise.withResolvers();
-	const calls = [];
-	const leave = gate.enter(true);
-	const pending = contactSheet(["a","b"],async targetId=>({targetId,thumbnail:async()=>{
-		calls.push(targetId);
-		if (targetId==="b") return slow.promise;
-		if (cancel) stop.abort();
-		else throw Error("capture failed");
-	}}),stop.signal).finally(leave);
-	const rejected = assert.rejects(pending,cancel?/abort/i:/failed/i);
+for (const cancel of [false,true]) test("MCP drains captures and stops before the next screenshot, cancel="+cancel, async t => {
+	const stop = new AbortController(), metrics = Promise.withResolvers(), slow = Promise.withResolvers();
+	const shots = [], released = [];
+	t.mock.method(ZeroExtBrowser.prototype, "listTabs", async () => []);
+	t.mock.method(ZeroExtBrowser.prototype, "connectTab", async id => new ZeroExtPage(id, {
+		onEvent: () => () => released.push(id),
+		async send(method) {
+			if (method === "Page.getLayoutMetrics") {
+				if (id === "b") await metrics.promise;
+				return {cssVisualViewport:{pageX:0,pageY:0,scale:1}};
+			}
+			assert.equal(method,"Page.captureScreenshot");
+			shots.push(id);
+			if (id === "a") return slow.promise;
+			throw Error("capture failed");
+		},
+	},async()=>{}));
+	await runMcpServer({tools:"browse"});
+	const run = (name,args={}) => call({params:{name,arguments:args}}, {signal:name==="browse_tabs" ? new AbortController().signal : stop.signal});
+	const pending = run("browse_contact_sheet", {tabs:["a","b"]});
 	await setImmediate();
-	assert.deepEqual(calls,["a","b"]);
-	assert.throws(()=>gate.enter(false),/busy/i);
-	slow.resolve(png(640,400));
-	await rejected;
-	gate.enter(false)();
+	assert.deepEqual(shots,["a"]);
+	if (cancel) stop.abort();
+	metrics.resolve();
+	await setImmediate();
+	assert.match((await run("browse_tabs")).content[0].text,/busy/i);
+	assert.deepEqual(released,["b"]);
+	slow.resolve({data:png(640,400)});
+	const response = await pending;
+	assert.ok(response.isError && !response.content.some(c=>c.type==="image"));
+	assert.deepEqual(shots,cancel?["a"]:["a","b"]);
+	assert.deepEqual(released,["b","a"]);
+	assert.ok(!(await run("browse_tabs")).isError);
 });
 
 test("MCP previews only selected scrolled viewports, maps pixels to tabs and leaves page state alone", async t => {
@@ -109,7 +137,11 @@ test("MCP previews only selected scrolled viewports, maps pixels to tabs and lea
 		document.body.style="margin:0;width:1450px;height:1800px";
 		document.body.innerHTML='<div style="position:absolute;left:80px;top:900px;width:1280px;height:800px;background:${i?"red":"blue"}"><button aria-label="Choose" style="all:unset;position:absolute;left:400px;top:300px;width:100px;height:60px" onclick="document.title=123"></button><div style="width:32px;height:32px;background:#f0f;box-shadow:1248px 0 #0ff,0 768px #fa0,1248px 768px #abc"></div></div>';
 		scrollTo(80,900); [scrollX,scrollY]`);
-	const state = tab => evaluate(tab,"[scrollX,scrollY,innerWidth,innerHeight,document.querySelectorAll('*').length,document.title]");
+	for (const id of [...tabs,omitted]) await evaluate(id,`
+		window.transitions = 0;
+		for (const type of ["focus","blur","visibilitychange"]) addEventListener(type,()=>transitions++,true);
+		true`);
+	const state = tab => evaluate(tab,"[scrollX,scrollY,innerWidth,innerHeight,document.querySelectorAll('*').length,document.hasFocus(),document.visibilityState,transitions,document.title]");
 	const before = await Promise.all([...tabs,undefined].map(state));
 	const response = await ok(name,{tabs});
 	assert.deepEqual(response.map(c=>c.type),["image","text"]);

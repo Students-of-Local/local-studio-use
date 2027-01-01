@@ -963,7 +963,8 @@ export class ZeroExtPage {
 	}
 
 	/** Ask the compositor for a scaled viewport. Clip coordinates are relative to the document. */
-	async thumbnail(scale: number): Promise<string> {
+	async thumbnail(scale: number, signal: AbortSignal): Promise<string> {
+		signal.throwIfAborted();
 		let changed = false;
 		const off = this.cdp.onEvent((method, params) => {
 			if (method === "Page.frameNavigated" && !(params.frame as {parentId?: string}).parentId) changed = true;
@@ -972,6 +973,7 @@ export class ZeroExtPage {
 			const { cssVisualViewport: view } = await this.cdp.send<{
 				cssVisualViewport: { pageX: number; pageY: number; scale: number };
 			}>("Page.getLayoutMetrics");
+			signal.throwIfAborted();
 			if (view.scale !== 1 || changed) throw new Error("Viewport changed");
 			const { data } = await this.cdp.send<{ data: string }>("Page.captureScreenshot", {
 				format: "png", captureBeyondViewport: false, optimizeForSpeed: true,
