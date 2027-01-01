@@ -1,3 +1,5 @@
+import { buildSync } from "esbuild";
+import { createRequire } from "node:module";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import assert from "node:assert/strict";
@@ -101,6 +103,18 @@ test("Search activates the unique button inside an HTML search region exactly on
 		await click("Search");
 		assert.deepEqual((await state()).clicks, ["go"]);
 	}
+	await setup('<search><button><span hidden>Search</span></button></search>');
+	await refused();
+	await setup('<search>' + button + '</search><dialog>Wait</dialog>');
+	await evaluate('document.querySelector("dialog").showModal();true');
+	await refused();
+	await evaluate('document.querySelector("dialog").close();true');
+	for (const html of ['<search role="form" aria-label="Site tools">' + button + '</search>',
+		'<search><a role="button" tabindex="0" id="go" onclick="regionActions++">Search</a></search>']) {
+		await setup(html);
+		await click("Search");
+		assert.deepEqual((await state()).clicks, ["go"]);
+	}
 	await setup('<div id="slotHost"><search>' + button + '</search></div>');
 	await evaluate(`document.querySelector("#slotHost").attachShadow({mode:"open"}).innerHTML = '<div inert><slot></slot></div>'`);
 	await refused();
@@ -130,4 +144,40 @@ test("Search activates the unique button inside an HTML search region exactly on
 	assert.deepEqual((await state()).clicks, ["go"]);
 	await setup(region);
 	await refused(ref);
+});
+
+test("a region listener installed immediately before activation refuses direct and batch Search", async t => {
+	const { outputFiles } = buildSync({ entryPoints: [join(import.meta.dirname, "../src/browser.ts")],
+		bundle: true, platform: "node", format: "cjs", packages: "external", write: false });
+	const module = { exports: {} };
+	new Function("module", "exports", "require", outputFiles[0].text)(module, module.exports, createRequire(import.meta.url));
+	const { ZeroExtBrowser, findChromiumBinaries } = module.exports;
+	if (!findChromiumBinaries().length) return t.skip("No Chromium binary");
+	const browser = new ZeroExtBrowser();
+	t.after(() => browser.shutdown());
+	const server = createServer((_, response) => {
+		response.setHeader("Content-Type", "text/html");
+		response.end('<search><button>Search</button></search><script>window.actions=0; document.addEventListener("click",()=>actions++,true)</script>');
+	});
+	await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const url = new URL("http://127.0.0.1:" + server.address().port);
+	const page = await browser.openTab(url.href);
+	const send = page.cdp.send.bind(page.cdp);
+	for (const batch of [false,true]) {
+		await page.goto(url.href);
+		let inserted = false;
+		page.cdp.send = async (method, params, ...args) => {
+			if (method === "Runtime.callFunctionOn" && !inserted) {
+				inserted = true;
+				await send("Runtime.evaluate", {expression:'document.querySelector("search").addEventListener("click",()=>actions++)'});
+			}
+			return send(method, params, ...args);
+		};
+		const click = doc => doc.click("Search");
+		await assert.rejects(batch ? page.inDocument(url, false, new AbortController().signal, () => {}, click) : click(page), /[Ss]earch/);
+		assert.equal(inserted, true);
+		assert.equal(await page.eval("actions"), 0);
+		page.cdp.send = send;
+	}
 });

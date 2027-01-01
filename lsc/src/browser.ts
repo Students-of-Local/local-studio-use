@@ -749,34 +749,47 @@ export class ZeroExtPage {
 		})()`);
 	}
 
-	// A listener registered with addEventListener is invisible to DOM properties.
-	// Inspect only the region itself across JS worlds, then bind the usual resolver to that exact node.
+	// The inspector's listener lookup sees only its own JS world. Pin the region in
+	// the guarded document, then resolve that same DOM node in the site's world.
+	// Check listeners synchronously in the activation call, without a protocol gap.
 	private async searchClick<T>(expression: string): Promise<T> {
 		const guard = this.batch;
+		const objectGroup = "lsu-search-" + randomBytes(12).toString("hex");
+		type Remote = { objectId?: string; description?: string };
 		guard?.check();
-		const { result } = await this.cdp.send<{ result: { objectId?: string } }>("Runtime.evaluate", {
-			uniqueContextId: guard?.uniqueContextId,
-			expression: `(() => { ${DEEP_DOM_HELPERS}
-				return queryAllDeep(document, 'search')[0] ?? null;
-			})()`,
-		});
-		const objectId = result.objectId;
-		if (!objectId) return this.eval<T>(expression);
 		try {
-			const {listeners} = await this.cdp.send<{listeners:{type:string}[]}>("DOMDebugger.getEventListeners", {
-				objectId, depth: 1, pierce: true,
+			const { result, exceptionDetails } = await this.cdp.send<{ result: Remote; exceptionDetails?: unknown }>("Runtime.evaluate", {
+				uniqueContextId: guard?.uniqueContextId, objectGroup,
+				expression: `(() => { ${DEEP_DOM_HELPERS}
+					return queryAllDeep(document, 'search')[0] ?? null;
+				})()`,
 			});
-			if (listeners.some(l => l.type === "click")) throw new Error("Ambiguous search control");
+			if (exceptionDetails) throw new Error("Search region unavailable");
+			if (!result.objectId) return this.eval<T>(expression);
+			let objectId = result.objectId;
+			if (guard) {
+				const { node } = await this.cdp.send<{ node: { backendNodeId: number } }>("DOM.describeNode", { objectId });
+				const { object } = await this.cdp.send<{ object: Remote }>("DOM.resolveNode", { backendNodeId: node.backendNodeId, objectGroup });
+				if (!object.objectId) throw new Error("Search region changed");
+				objectId = object.objectId;
+			}
+			const { result: inspect } = await this.cdp.send<{ result: Remote }>("Runtime.evaluate", {
+				expression: "getEventListeners", includeCommandLineAPI: true, objectGroup,
+			});
+			if (!inspect.objectId || inspect.description !== "function getEventListeners() { [native code] }") {
+				throw new Error("Cannot verify search listeners");
+			}
 			guard?.check();
 			const check = guard ? `if (location.origin !== ${JSON.stringify(guard.origin)}) throw Error("Document changed");` : "";
 			const reply = await this.cdp.send<{result:{value?:T}; exceptionDetails?:unknown}>("Runtime.callFunctionOn", {
-				objectId, functionDeclaration: `function(){ ${check} return ${expression}; }`, returnByValue: true,
+				objectId, arguments: [{ objectId: inspect.objectId }], returnByValue: true,
+				functionDeclaration: `function(listeners){ ${check} return ${expression}; }`,
 			});
 			guard?.check();
 			if (reply.exceptionDetails || !reply.result.value) throw new Error("Search control changed");
 			return reply.result.value;
 		} finally {
-			await this.cdp.send("Runtime.releaseObject", {objectId}).catch(() => {});
+			await this.cdp.send("Runtime.releaseObjectGroup", { objectGroup }).catch(() => {});
 		}
 	}
 
@@ -805,7 +818,7 @@ export class ZeroExtPage {
 			if (this instanceof HTMLElement && this.localName === 'search' && this !== region) return {ok:false, err:'Search region changed'};
 			if (region) {
 				const role = (region.getAttribute('role') || '').trim().toLowerCase();
-				if (this !== region || !visible(region) || !['','search','group','none','presentation','region','generic'].includes(role) ||
+				if (this !== region || !visible(region) || !['','search','group','none','presentation','region','generic','form','navigation','main','banner','complementary','contentinfo'].includes(role) ||
 					region.matches('[tabindex], [onclick]') || region.isContentEditable || region.onclick) {
 					return {ok:false, err:'Ambiguous search control'};
 				}
@@ -817,7 +830,7 @@ export class ZeroExtPage {
 				const matching = cands.filter(e => {
 					const aria = e.getAttribute('aria-label');
 					const value = e.matches('input[type="submit"], input[type="button"], input[type="reset"], button') ? e.value : '';
-					const text = e.matches('input, textarea, select') ? '' : e.innerText || (region ? e.textContent : '');
+					const text = e.matches('input, textarea, select') ? '' : e.innerText || (region && !visible(e) ? e.textContent : '');
 					return [labelledBy(e), aria, text || aria || value]
 						.some(name => typeof name === 'string' && name.trim().toLowerCase() === needle);
 				});
@@ -827,25 +840,29 @@ export class ZeroExtPage {
 			}
 			if (!el) return { ok: false, err: 'Element not found: ' + t };
 			if (region) {
+				const modals = queryAllDeep(document, 'dialog:modal');
 				const available = node => {
+					let inModal = !modals.length;
 					if (!region.contains(node) || !node.checkVisibility({opacityProperty:true, visibilityProperty:true})) return false;
 					for (let root = node; root; root = root.assignedSlot || root.parentElement || root.getRootNode().host) {
+						if (modals.includes(root)) inModal = true;
 						if (root.matches('a[href], [hidden], [inert], [aria-hidden="true" i], [aria-disabled="true" i]')) return false;
 					}
-					return true;
+					return inModal;
 				};
 				const named = el;
 				el = control(el);
 				const button = el instanceof HTMLButtonElement ? el.type !== 'reset' :
 					el instanceof HTMLInputElement ? el.type === 'submit' || el.type === 'button' :
 					// A role alone does not stop an enclosing label or link's default action.
-					el instanceof HTMLElement && el.matches('[role="button"]') && !el.closest('a, area, label, button, select, textarea, summary');
+					el instanceof HTMLElement && el.matches('[role="button"]') && !el.closest('a[href], area, label, button, select, textarea, summary');
 				if (!button || !available(el) || (named !== el && !available(named))) {
 					return {ok:false, err:'Search button is unavailable'};
 				}
 			}
 			const disabled = ':disabled, [aria-disabled=true]';
 			if (!visible(el) || el.matches(disabled) || control(el).matches(disabled)) return {ok:false,err:'Control is unavailable'};
+			if (region && listeners(region).click?.length) return {ok:false, err:'Ambiguous search control'};
 			el.scrollIntoView({ block: 'center', inline: 'center' });
 			el.click();
 			return { ok: true, desc: (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };
