@@ -60,6 +60,23 @@ test("an explicit launcher takes precedence in every format", linux, (t) => {
 	for (const entry of entries()) assert.deepEqual(entry, ["/opt/my tools/lsu", "mcp"]);
 });
 
+test("Codex refusals and unsupported configurations survive registration", linux, t => {
+	const { home, run } = fixture(t);
+	const file = join(home, ".codex/config.toml");
+	for (const text of ['[mcp_servers."local-studio-use" ]', "  [ mcp_servers . 'local-studio-browser' ]", '[mcp_servers.local-studio-use.env]']) {
+		const existing = text + "\nenabled = false\n";
+		writeFileSync(file, existing);
+		run([process.execPath, cli, "setup"]);
+		assert.equal(readFileSync(file, "utf8"), existing);
+	}
+	rmSync(file);
+	mkdirSync(file);
+	rmSync(join(home, ".gemini/settings.json"));
+	const result = JSON.parse(run([process.execPath, cli, "setup", "--json"]));
+	assert.ok(result.skipped.some(s => s.startsWith("Codex")));
+	assert.ok(result.updated.some(s => s.startsWith("Gemini")));
+});
+
 function installer(t) {
 	const f = fixture(t);
 	const bin = join(f.home, "bin");
@@ -78,6 +95,10 @@ function installer(t) {
 out="\${!#}/release"
 mkdir -p "$out"
 printf '%s\\n' '#!/bin/bash' 'if [[ $1 == --version ]]; then echo "local-studio-computer fixture"; else exit 1; fi' > "$out/local-studio-computer"`);
+	tool("mv", `if [[ $1 == -T ]]; then
+   [[ $(dirname "$(dirname "$3")") == "$(dirname "$4")" ]] || exit 86
+fi
+exec /usr/bin/mv "$@"`);
 	const env = { CLI: cli, PATH: bin + ":/usr/bin:/bin" };
 	return { ...f, dest, setup, install: (args = [], extra = {}, status = 1) => f.run([setup, ...args], { ...env, ...extra }, "", status) };
 }
@@ -99,9 +120,15 @@ test("Linux setup is opt-in, keeps the old pair on failure and updates existing 
 	const { home, install, dest, run, entries, initialize } = installer(t);
 	const config = join(home, ".codex/config.toml");
 	// The test helper fails doctor. The checked CLI stays installed for browser use.
-	assert.match(install(), /Installed .*lsu/);
+	assert.match(install(), /Installed .*lsu[\s\S]*Local Studio Use Doctor/);
 	assert.equal(existsSync(config), false);
 	const first = readlinkSync(dest);
+	rmSync(dest);
+	symlinkSync(first + "\n", dest);
+	install();
+	assert.equal(readlinkSync(dest), first + "\n");
+	rmSync(dest);
+	symlinkSync(first, dest);
 	install([], { FAIL_BUILD: "1" }, 42);
 	assert.equal(readlinkSync(dest), first);
 	install(["--mcp"]);
@@ -121,4 +148,25 @@ test("Linux setup is opt-in, keeps the old pair on failure and updates existing 
 	initialize(registered);
 	rmSync(dest);
 	assert.equal(existsSync(config), true);
+});
+
+
+test("installed launcher preserves explicit commands", desktop, t => {
+	const { run, install, dest, entries } = installer(t);
+	install();
+	run([dest, "setup", "--command", "/opt/other lsu"]);
+	for (const entry of entries()) assert.deepEqual(entry, ["/opt/other lsu", "mcp"]);
+});
+
+test("check each required tool and the Node version before building", desktop, t => {
+	const { home } = fixture(t), setup = join(root, "setup-linux.sh");
+	const bin = join(home, "bin");
+	for (const missing of ["node", "npm", "cargo", "cc", "flock", "Node.js 22"]) {
+		const result = spawnSync(setup, [], { env: { HOME:home, PATH:bin }, encoding:"utf8" });
+		assert.equal(result.status, 1);
+		assert.ok(result.stderr.includes(missing === "Node.js 22" ? "Use Node.js 22" : "Missing " + missing), result.stderr);
+		if (missing === "Node.js 22") break;
+		if (missing === "node") writeFileSync(join(bin, missing), '#!/bin/bash\necho /bin/false\n', {mode:0o700});
+		else symlinkSync("/bin/true", join(bin, missing));
+	}
 });

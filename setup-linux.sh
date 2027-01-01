@@ -32,7 +32,7 @@ exec 9<"$store"
 flock -n 9 || fail "Another setup is running."
 previous=
 if [[ -L $dest ]]; then
-    previous=$(readlink -- "$dest")
+    IFS= read -r -d "" previous < <(readlink -z -- "$dest") || fail "Cannot read $dest."
     parent=${previous%/lsu}
     [[ ${parent%/*} == "$store" && ${parent##*/} =~ ^release\.[a-zA-Z0-9]{10}$ && $previous == "$parent/lsu" &&
         ! -L $parent && ! -L $previous && ! -L $parent/.lsu-release && -f $parent/.lsu-release && -f $previous && -x $previous ]] ||
@@ -43,7 +43,9 @@ fi
 
 release=$(mktemp -d "$store/release.XXXXXXXXXX")
 activated=false
+switch=
 cleanup() {
+    if [[ -n $switch ]]; then rm -f -- "$switch/next"; rmdir -- "$switch"; fi
     if [[ $activated == false && $(readlink -- "$dest" || :) != "$release/lsu" ]]; then
         rm -rf -- "$release"
     fi
@@ -68,7 +70,10 @@ install -m 700 "$work/target/release/local-studio-computer" "$release/local-stud
 rm -rf -- "$work"
 {
     echo '#!/bin/bash'
-    printf 'if [[ ${1-} == setup ]]; then set -- "$@" --command %q; fi\n' "$dest"
+    echo 'if [[ ${1-} == setup ]]; then custom=false'
+    echo '    for arg in "$@"; do [[ $arg != --command ]] || custom=true; done'
+    printf '    if [[ ${custom-} != true ]]; then set -- "$@" --command %q; fi\n' "$dest"
+    echo 'fi'
     printf 'exec %q %q "$@"\n' "$node" "$release/index.mjs"
 } >"$release/lsu"
 chmod 700 "$release/lsu"
@@ -76,9 +81,11 @@ chmod 700 "$release/lsu"
 "$release/lsu" --version | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+' || fail "CLI did not start."
 touch "$release/.lsu-release"
 if [[ -n $previous ]]; then
-    ln -s -- "$release/lsu" "$release/next"
-    [[ $(readlink -- "$dest") == "$previous" ]] || fail "Launcher changed during setup."
-    mv -T -- "$release/next" "$dest"
+    # Rename within the launcher filesystem even when the data directory is mounted elsewhere.
+    switch=$(mktemp -d "$bin/.lsu.XXXXXXXXXX")
+    ln -s -- "$release/lsu" "$switch/next"
+    IFS= read -r -d "" current < <(readlink -z -- "$dest") && [[ $current == "$previous" ]] || fail "Launcher changed during setup."
+    mv -T -- "$switch/next" "$dest"
     printf 'To roll back, run ln -sfnT -- %q %q\n' "$previous" "$dest"
 else
     ln -sT -- "$release/lsu" "$dest"

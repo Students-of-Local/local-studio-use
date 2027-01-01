@@ -323,7 +323,22 @@ export function runSetup(opts: { json?: boolean; command?: string } = {}): numbe
 			continue;
 		}
 		if (target.format === "toml") {
-			let raw = existsSync(target.configPath) ? readFileSync(target.configPath, "utf8") : "";
+			let raw: string;
+			try {
+				raw = existsSync(target.configPath) ? readFileSync(target.configPath, "utf8") : "";
+			} catch {
+				skipped.push(target.name + " (unreadable configuration)");
+				continue;
+			}
+			// Only edit the simple table syntax our legacy migrator understands.
+			// Never append a duplicate server or migrate a section with ambiguous boundaries.
+			if ([MCP_SERVER_NAME, ...LEGACY_SERVER_NAMES].some(name => tomlHasSubtable(raw, name)) || raw.split(/\r?\n/).some(line =>
+				/"""|'''/.test(line) ||
+				(/mcp_servers/.test(line) && !/^\[mcp_servers\.(?:[a-zA-Z0-9_-]+|"[a-zA-Z0-9_-]+"|'[a-zA-Z0-9_-]+')(?:\.[a-zA-Z0-9_-]+)*\]\s*(?:#.*)?$/.test(line)) ||
+				(/^\s*\[/.test(line) && (!line.startsWith("[") || line.includes("\\"))))) {
+				skipped.push(target.name + " (unsupported TOML preserved)");
+				continue;
+			}
 			const hasCurrent = tomlHasServer(raw, MCP_SERVER_NAME);
 			const presentLegacy = LEGACY_SERVER_NAMES.filter((name) => tomlHasServer(raw, name));
 			const migratableLegacy = presentLegacy.filter((name) => tomlIsDefaultLegacy(raw, name));
